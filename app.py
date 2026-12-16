@@ -37,7 +37,7 @@ from agents import (
     apply_patches, extract_code, format_contract_compact,
     inject_android_constraints, list_ollama_models,
     escalation_json_content, normalize_android_spec, parse_escalation_response,
-    sanity_problem, use_patch_mode,
+    sanity_problem, sanitize_code_output, use_patch_mode,
 )
 from config import (
     CONTEXT_CHAR_BUDGET, GEMINI_MODELS, IGNORED_DIRS, MAX_ATTEMPTS, PROJECT_TYPES,
@@ -349,11 +349,10 @@ def _should_use_incremental(step: dict, contract: Optional[dict], initial_code: 
 
 
 def _plan_increment_batches(contract: Optional[dict]) -> list[list[str]]:
-    """Loturi de câte 2 exporturi (~40-80 de linii noi per apel)."""
+    """Câte UN simbol per increment, în ordinea contractului (design Liviu:
+    scrie o funcție, o termină, recitește fișierul, mai scrie una)."""
     exports = list((contract or {}).get("exports") or [])
-    if not exports:
-        return []
-    return [exports[i:i + 2] for i in range(0, len(exports), 2)]
+    return [[str(e)] for e in exports]
 
 
 _DEF_START_RE = re.compile(r"^\s*(?:async\s+)?(?:def|class|fun|function|interface|struct)\s+(\w+)")
@@ -389,12 +388,64 @@ def _find_remaining_stubs(rel: str, code: str, contract: Optional[dict],
                         break
                     window_lines.append(follow)
                 window = "\n".join(window_lines)
-                if any(marker in window for marker in _STUB_MARKERS) or re.search(r"^\s*pass\s*$", window, re.M):
+                if (any(marker in window for marker in _STUB_MARKERS)
+                        or re.search(r"^\s*pass\s*$", window, re.M)
+                        or re.search(r"^\s*\.\.\.\s*$", window, re.M)):
                     remaining.append(str(export))
                 break
         else:
             remaining.append(str(export))
     return remaining
+
+
+def _defined_symbol_names(rel: str, code: str) -> set[str]:
+    """Numele simbolurilor definite efectiv în fișier (AST pentru Python, semnături altfel)."""
+    suffix = Path(rel).suffix.lower()
+    names: set[str] = set()
+    if suffix == ".py":
+        try:
+            tree = ast.parse(code)
+        except SyntaxError:
+            return names
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                names.add(node.name)
+        return names
+    for sig in _extract_signatures(rel, code):
+        for m in re.finditer(r"\b([A-Za-z_]\w*)\s*\(", sig):
+            names.add(m.group(1))
+        m = re.search(r"(?:class|interface|struct|enum)\s+(\w+)", sig)
+        if m:
+            names.add(m.group(1))
+    return names
+
+
+def _missing_exports(rel: str, code: str, contract: Optional[dict]) -> list[str]:
+    """Exporturile din contract care NU sunt definite nicăieri în fișier (verificare programatică)."""
+    exports = list((contract or {}).get("exports") or [])
+    if not exports:
+        return []
+    defined = _defined_symbol_names(rel, code)
+    return [str(e) for e in exports if _symbol_name_from_export(str(e)) not in defined]
+
+
+def _increment_progress(rel: str, code: str, contract: Optional[dict],
+                        current_export: str) -> tuple[list[str], list[str]]:
+    """(gata, rămas) din contract, pe starea reală a fișierului curent.
+
+    „Gata" = export definit și fără corp placeholder; „rămas" = lipsă sau stub,
+    în ordinea contractului. Simbolul curent e mereu în „rămas" (se scrie acum)."""
+    exports = [str(e) for e in ((contract or {}).get("exports") or [])]
+    if not exports:
+        return [], [str(current_export)] if current_export else []
+    stubs = set(_find_remaining_stubs(rel, code, contract))
+    missing = set(_missing_exports(rel, code, contract))
+    done = [e for e in exports if e not in stubs and e not in missing]
+    remaining = [e for e in exports if e in stubs or e in missing]
+    if current_export and str(current_export) not in remaining:
+        remaining = [str(current_export)] + remaining
+        done = [e for e in done if e != str(current_export)]
+    return done, remaining
 
 
 # --------------------------------------------------------------------------- #
@@ -969,11 +1020,14 @@ class PipelineWorker(QThread):
     # ----- generare incrementală (Faza 3): schelet -> loturi -> asamblare -- #
     def _run_incremental_scaffold(self, step: dict, contract: Optional[dict],
                                   pmap: str) -> Optional[str]:
-        """Asamblează un fișier mare în pași mici: schelet verificat, apoi loturi de 1-2 simboluri.
+        """Asamblează un fișier mare în pași mici: schelet verificat, apoi câte un simbol.
 
-        Returnează codul asamblat (posibil parțial, dacă un lot eșuează de două ori —
-        bucla standard de review îl judecă mai departe) sau None la eșec total
-        (fallback la fluxul normal de generare)."""
+        Cod: fiecare increment recitește fișierul, scrie o singură piesă și e verificat
+        de sintaxă imediat (respins + restaurat la eșec, max 3 reîncercări per simbol);
+        la final, completitudinea exporturilor e verificată programatic. XML: secțiuni
+        de câte 2 ID-uri, verificate de bună-formare (PR #3).
+        Returnează codul asamblat (posibil parțial — bucla standard de review îl judecă
+        mai departe) sau None la eșec total (fallback la fluxul normal de generare)."""
         rel = step["path"]
         target = safe_join(self.project_dir, rel)
         deps = step.get("depends_on", [])
@@ -1061,37 +1115,41 @@ class PipelineWorker(QThread):
                 self.console.emit(f"⚠ Scheletul {rel} tot nu trece verificarea; trec la generarea normală.")
                 return None
 
-        # Loturi: simboluri de cod sau secțiuni XML (ID-uri). Fiecare lot e jurnalizat;
-        # un lot eșuat de două ori oprește asamblarea, dar codul parțial merge la review.
+        # Incrementuri: cod = câte UN simbol, cu recitire + verificare de sintaxă după
+        # fiecare (design Liviu); XML = secțiuni de câte 2 ID-uri, verificate ca în PR #3.
         batches = _plan_xml_batches(step, contract) if is_xml else _plan_increment_batches(contract)
         steps_done = 0
 
-        def _run_batch(batch: list[str], batch_no: int) -> bool:
+        def _accept_increment(batch: list[str], batch_no: int, new_code: str) -> None:
             nonlocal code
+            code = new_code
+            atomic_write_verified(target, code)
+            self.code_set.emit(f"{rel} — lotul {batch_no}", code)
+            _record_attempt_artifact(
+                self.project_dir, rel, batch_no, code, "increment",
+                "Lot implementat: " + ", ".join(batch), 70)
+            _update_attempt_journal(
+                self.project_dir, rel,
+                AttemptRecord(attempt=batch_no, code=code, sanity_ok=True, syntax_ok=True,
+                              verdict="INCREMENT", score=70),
+                AttemptRecord(attempt=batch_no, code=code, sanity_ok=True, syntax_ok=True,
+                              verdict="INCREMENT", score=70),
+            )
+
+        def _run_xml_batch(batch: list[str], batch_no: int) -> bool:
             batch_feedback: Optional[str] = None
             for _retry in range(2):
                 self._check()
                 try:
-                    if is_xml:
-                        new_code = self.qwen.implement_xml_section(
-                            rel, batch, code, self.project_type,
-                            project_files=list_project_files(self.project_dir),
-                            context=self._context_for(rel, deps, probe_text=code),
-                            project_map=pmap, contract=contract,
-                            feedback=batch_feedback,
-                            on_token=self._on_token, cancel=self.cancel,
-                            attempt=_retry + 1,
-                        )
-                    else:
-                        new_code = self.qwen.implement_increment(
-                            rel, batch, code, self.project_type,
-                            project_files=list_project_files(self.project_dir),
-                            context=self._context_for(rel, deps, probe_text=code),
-                            project_map=pmap, contract=contract,
-                            feedback=batch_feedback,
-                            on_token=self._on_token, cancel=self.cancel,
-                            attempt=_retry + 1,
-                        )
+                    new_code = self.qwen.implement_xml_section(
+                        rel, batch, code, self.project_type,
+                        project_files=list_project_files(self.project_dir),
+                        context=self._context_for(rel, deps, probe_text=code),
+                        project_map=pmap, contract=contract,
+                        feedback=batch_feedback,
+                        on_token=self._on_token, cancel=self.cancel,
+                        attempt=_retry + 1,
+                    )
                 except (AgentError, PatchError) as exc:
                     self._flush()
                     self.console.emit(f"⚠ Lotul {batch_no} pentru {rel} a eșuat: {exc}")
@@ -1105,49 +1163,188 @@ class PipelineWorker(QThread):
                 if prob:
                     batch_feedback = f"Sanity check failed: {prob}"
                     continue
-                if is_xml:
-                    # Fiecare secțiune XML e verificată (bună-formare) imediat după umplere.
-                    try:
-                        ET.fromstring(new_code)
-                    except ET.ParseError as exc:
-                        batch_feedback = (
-                            f"The XML is not well-formed after this section: {exc}. "
-                            "Fix the XML structure (close every tag, quote every attribute) "
-                            "for the assigned IDs only."
-                        )
-                        continue
-                code = new_code
-                atomic_write_verified(target, code)
-                self.code_set.emit(f"{rel} — lotul {batch_no}", code)
-                _record_attempt_artifact(
-                    self.project_dir, rel, batch_no, code, "increment",
-                    "Lot implementat: " + ", ".join(batch), 70)
-                _update_attempt_journal(
-                    self.project_dir, rel,
-                    AttemptRecord(attempt=batch_no, code=code, sanity_ok=True, syntax_ok=True,
-                                  verdict="INCREMENT", score=70),
-                    AttemptRecord(attempt=batch_no, code=code, sanity_ok=True, syntax_ok=True,
-                                  verdict="INCREMENT", score=70),
-                )
+                # Fiecare secțiune XML e verificată (bună-formare) imediat după umplere.
+                try:
+                    ET.fromstring(new_code)
+                except ET.ParseError as exc:
+                    batch_feedback = (
+                        f"The XML is not well-formed after this section: {exc}. "
+                        "Fix the XML structure (close every tag, quote every attribute) "
+                        "for the assigned IDs only."
+                    )
+                    continue
+                _accept_increment(batch, batch_no, new_code)
                 return True
             return False
 
+        def _run_code_increment(batch: list[str], batch_no: int,
+                                extra_feedback: Optional[str] = None) -> bool:
+            """Un simbol: recitește fișierul, scrie piesa, verifică sintaxa, restaurează la eșec.
+
+            Max 3 reîncercări per simbol, fiecare cu feedback punctual (eroarea exactă).
+            Niciodată nu se continuă pe cod stricat: candidatul respins nu rămâne pe disc."""
+            nonlocal code
+            export = str(batch[0]) if batch else ""
+            symbol = _symbol_name_from_export(export) if export else "?"
+            batch_feedback = extra_feedback
+            for retry in range(3):
+                self._check()
+                # Recitire: fișierul de pe disc e sursa de adevăr înainte de fiecare piesă.
+                try:
+                    disk_code = target.read_text(encoding="utf-8", errors="replace")
+                    if disk_code.strip():
+                        code = disk_code
+                except OSError:
+                    pass
+                code_before = code
+                done, remaining = _increment_progress(rel, code, contract, export)
+                try:
+                    new_code = self.qwen.implement_increment(
+                        rel, batch, code, self.project_type,
+                        project_files=list_project_files(self.project_dir),
+                        context=self._context_for(rel, deps, probe_text=code),
+                        project_map=pmap, contract=contract,
+                        feedback=batch_feedback,
+                        on_token=self._on_token, cancel=self.cancel,
+                        attempt=retry + 1,
+                        done_symbols=done, remaining_symbols=remaining,
+                    )
+                except IdenticalCodeError:
+                    self._flush()
+                    self.console.emit(
+                        f"⚠ Incrementul pentru {symbol} nu a modificat nimic "
+                        f"(reîncercare {retry + 1}/3).")
+                    batch_feedback = (
+                        f"You did not modify anything. Replace the stub of `{symbol}` "
+                        "with its complete implementation now, using SEARCH/REPLACE blocks."
+                    )
+                    continue
+                except (AgentError, PatchError) as exc:
+                    self._flush()
+                    self.console.emit(f"⚠ Incrementul pentru {symbol} a eșuat: {exc}")
+                    batch_feedback = (
+                        f"Previous increment attempt failed: {exc}. "
+                        f"Implement ONLY `{symbol}` now with SEARCH/REPLACE blocks."
+                    )
+                    continue
+                self._flush()
+                if sanitize_code_output(new_code, rel) == sanitize_code_output(code_before, rel):
+                    self.console.emit(
+                        f"⚠ Incrementul pentru {symbol} nu a modificat nimic "
+                        f"(reîncercare {retry + 1}/3).")
+                    batch_feedback = (
+                        f"You did not modify anything. Replace the stub of `{symbol}` "
+                        "with its complete implementation now, using SEARCH/REPLACE blocks."
+                    )
+                    continue
+                prob = sanity_problem(new_code, rel)
+                if prob:
+                    self.console.emit(f"⚠ Increment respins pentru {symbol}: {prob}")
+                    batch_feedback = f"Sanity check failed: {prob}"
+                    continue
+                # Verificare de sintaxă după fiecare increment: candidatul se scrie,
+                # se verifică, iar la eșec se restaurează starea de dinainte.
+                atomic_write_verified(target, new_code)
+                result = check_syntax_only(self.project_dir, rel, self.console.emit, self.cancel)
+                if not result.ok:
+                    atomic_write_verified(target, code_before)
+                    self.console.emit(
+                        f"⚠ Increment respins pentru {symbol}: sintaxă invalidă; "
+                        "am restaurat versiunea anterioară.")
+                    batch_feedback = (
+                        f"Your increment broke the file syntax:\n{result.as_log(1500)}\n"
+                        f"Fix ONLY `{symbol}`; keep the rest of the file untouched."
+                    )
+                    continue
+                # Simbolul curent trebuie să existe și să nu mai fie stub după increment.
+                still_stub = export in _find_remaining_stubs(rel, new_code, contract, step)
+                still_missing = export in _missing_exports(rel, new_code, contract)
+                if still_stub or still_missing:
+                    atomic_write_verified(target, code_before)
+                    if still_missing:
+                        batch_feedback = (
+                            f"The symbol `{symbol}` is still MISSING from the file. "
+                            "Add it now with a SEARCH/REPLACE patch anchored on a neighboring line."
+                        )
+                    else:
+                        batch_feedback = (
+                            f"The placeholder of `{symbol}` is still there. "
+                            "Replace its stub body with the complete implementation."
+                        )
+                    self.console.emit(
+                        f"⚠ Increment respins pentru {symbol}: "
+                        f"{'simbolul lipsește încă' if still_missing else 'stub-ul a rămas'}; "
+                        "am restaurat versiunea anterioară.")
+                    continue
+                _accept_increment(batch, batch_no, new_code)
+                return True
+            self.console.emit(
+                f"⚠ Simbolul {symbol} a eșuat după 3 reîncercări; trec mai departe "
+                "(sweep-ul de completitudine + review decid).")
+            return False
+
+        if is_xml:
+            for batch_no, batch in enumerate(batches, 1):
+                steps_done += 1
+                self.agent_log.emit(f"🧩 {rel}: lotul {batch_no}/{len(batches)} ({', '.join(batch)})", "task")
+                if not _run_xml_batch(batch, batch_no):
+                    self.console.emit(f"⚠ Asamblarea {rel} s-a oprit la lotul {batch_no}; codul parțial merge la review.")
+                    return code
+
+            stubs = _find_remaining_stubs(rel, code, contract, step)
+            while stubs and steps_done < len(batches) + 2:
+                steps_done += 1
+                self.agent_log.emit(f"🧩 {rel}: lot suplimentar pentru stub-uri rămase ({', '.join(stubs[:2])})", "task")
+                if not _run_xml_batch(stubs[:2], steps_done):
+                    break
+                stubs = _find_remaining_stubs(rel, code, contract, step)
+
+            self.agent_log.emit(f"🧩 {rel}: asamblare incrementală terminată ({len(code.splitlines())} linii).", "ok")
+            return code
+
+        # Cod: câte un simbol pe rând, în ordinea contractului. Un simbol eșuat nu
+        # oprește asamblarea — sweep-ul de completitudine îl reîncearcă țintit.
         for batch_no, batch in enumerate(batches, 1):
             steps_done += 1
-            self.agent_log.emit(f"🧩 {rel}: lotul {batch_no}/{len(batches)} ({', '.join(batch)})", "task")
-            if not _run_batch(batch, batch_no):
-                self.console.emit(f"⚠ Asamblarea {rel} s-a oprit la lotul {batch_no}; codul parțial merge la review.")
-                return code
+            self.agent_log.emit(f"🧩 {rel}: simbolul {batch_no}/{len(batches)} ({', '.join(batch)})", "task")
+            _run_code_increment(batch, batch_no)
 
-        stubs = _find_remaining_stubs(rel, code, contract, step)
-        while stubs and steps_done < len(batches) + 2:
-            steps_done += 1
-            self.agent_log.emit(f"🧩 {rel}: lot suplimentar pentru stub-uri rămase ({', '.join(stubs[:2])})", "task")
-            if not _run_batch(stubs[:2], steps_done):
-                break
+        # Verificare de completitudine: fiecare export din contract trebuie să existe
+        # efectiv în fișier și să nu fie stub. Lipsurile primesc incrementuri țintite.
+        exports_order = [str(e) for e in ((contract or {}).get("exports") or [])]
+        for sweep_round in range(3):
+            missing = _missing_exports(rel, code, contract)
             stubs = _find_remaining_stubs(rel, code, contract, step)
+            todo = [e for e in exports_order if e in missing or e in stubs]
+            if not todo:
+                break
+            self.agent_log.emit(
+                f"🧩 {rel}: completare țintită (runda {sweep_round + 1}): {', '.join(todo)}", "task")
+            progressed = False
+            for export in todo:
+                steps_done += 1
+                extra = None
+                if export in missing:
+                    extra = (
+                        f"The symbol `{_symbol_name_from_export(export)}` is MISSING from the file. "
+                        "Add it now with a SEARCH/REPLACE patch anchored on a neighboring line."
+                    )
+                if _run_code_increment([export], steps_done, extra_feedback=extra):
+                    progressed = True
+            if not progressed:
+                break
 
-        self.agent_log.emit(f"🧩 {rel}: asamblare incrementală terminată ({len(code.splitlines())} linii).", "ok")
+        missing = _missing_exports(rel, code, contract)
+        stubs = _find_remaining_stubs(rel, code, contract, step)
+        if missing or stubs:
+            incomplete = ", ".join([*missing, *[s for s in stubs if s not in missing]])
+            self.agent_log.emit(
+                f"⚠ {rel}: asamblare terminată cu exporturi incomplete ({incomplete}); "
+                "review-ul decide.", "warn")
+        else:
+            self.agent_log.emit(
+                f"🧩 {rel}: asamblare incrementală terminată ({len(code.splitlines())} linii), "
+                "toate exporturile prezente.", "ok")
         return code
 
     # ----- un fișier: Qwen scrie -> salvare -> validare -> Gemini verifică -- #

@@ -1112,15 +1112,17 @@ NEED_FILE: path/to/file.ext:SymbolName
 - If the contract itself is ambiguous and no file can resolve it, output ONLY:
 ASK_GEMINI: <one precise question>"""
 
-QWEN_INCREMENT_SYSTEM = """You are an expert software engineer IMPLEMENTING the next assigned symbol(s) in an existing skeleton file.
+QWEN_INCREMENT_SYSTEM = """You are an expert software engineer IMPLEMENTING exactly ONE assigned symbol in an existing skeleton file — one small piece at a time, like writing one function, finishing it, then looking at the file again before the next.
 Rules:
-- Implement ONLY the symbol(s) listed in the CURRENT BATCH (1-2 functions/methods, ~40-80 new lines total).
-- Output ONLY SEARCH/REPLACE blocks that replace the placeholder body of the assigned symbol(s).
+- Implement ONLY the symbol marked CURRENT SYMBOL. Nothing else.
+- The prompt lists symbols ALREADY WRITTEN (finished and verified) and symbols STILL TO WRITE. Never rewrite, repeat, or modify an already-written symbol. Never implement a still-to-write symbol early.
+- First re-read the CURRENT FILE content in the prompt: see exactly what is already there, then write only the missing piece.
+- Output ONLY SEARCH/REPLACE blocks that replace the placeholder body of the CURRENT SYMBOL. If the symbol is missing entirely, insert it with a patch anchored on a neighboring line.
 - SEARCH blocks must copy the existing placeholder lines exactly, starting at line start, preserving indentation.
-- Do NOT implement other TODO symbols yet. Do NOT change signatures, imports, or unrelated code.
+- Do NOT change signatures, imports, or unrelated code. Do NOT output the full file.
 - Use ONLY names/signatures from the FILE CONTRACT, context, and peer signatures.
-- Keep every requirement R1, R2, ... for the batch symbols satisfied; write comments in Romanian, identifiers in English.
-- No explanations, no full-file rewrite."""
+- Keep every requirement R1, R2, ... for the current symbol satisfied; write comments in Romanian, identifiers in English.
+- No explanations."""
 
 QWEN_XML_SKELETON_SYSTEM = """You are an expert Android engineer creating the SKELETON of a large XML layout file.
 Rules:
@@ -1161,6 +1163,24 @@ Rules:
 
 _FENCE_RE = re.compile(r"```[ \t]*[\w+#.\-]*[ \t]*\n(.*?)```", re.S)
 
+_LONE_MARKER_WORDS = {"REPLACE", "SEARCH"}
+
+
+def _is_lone_marker_line(line: str) -> bool:
+    """Linie întreagă care e doar un marcaj de patch (rest de SEARCH/REPLACE rătăcit în cod).
+
+    Doar linia întreagă (după strip) egală cu marcajul contează: o linie de cod
+    legitimă nu e niciodată doar „REPLACE"; cuvintele în interiorul codului sau
+    al șirurilor (ex. `x = "REPLACE"`, `REPLACE = {}`) nu sunt marcaje."""
+    stripped = line.strip()
+    if not stripped:
+        return False
+    if stripped in _LONE_MARKER_WORDS:
+        return True
+    if stripped.startswith("<<<<<<<") or stripped.startswith(">>>>>>>"):
+        return True
+    return len(stripped) >= 7 and stripped.strip("=") == ""
+
 
 def sanitize_code_output(code: str, rel: str = "") -> str:
     """Curăță reziduuri conversaționale și normalizări de final de linie fără a atinge indentarea."""
@@ -1175,6 +1195,8 @@ def sanitize_code_output(code: str, rel: str = "") -> str:
             lines.pop(0)
         if lines and lines[-1].strip() == "```":
             lines.pop()
+        # Resturi de marcaj SEARCH/REPLACE pe linie întreagă: eliminare sigură.
+        lines = [ln for ln in lines if not _is_lone_marker_line(ln)]
     cleaned = "\n".join(line.rstrip(" \t") for line in lines)
     return (cleaned + "\n") if cleaned else ""
 
@@ -1275,6 +1297,12 @@ def apply_patches(original: str, raw: str, rel: str = "") -> str:
     for i, (search_block, replace_block) in enumerate(patches, 1):
         if not search_block.strip():
             raise PatchError(f"blocul {i}: SEARCH gol")
+        # Un marcaj rătăcit (linie întreagă „REPLACE"/„SEARCH"/„=======") în textul de
+        # înlocuire e un patch malformat: îl respingem precis, nu-l lăsăm să strice fișierul.
+        for rline in replace_block.split("\n"):
+            if _is_lone_marker_line(rline):
+                raise PatchError(
+                    f"blocul {i}: REPLACE conține un marcaj de patch rătăcit ({rline.strip()[:20]!r})")
 
         # 1. Potrivire exactă la început de linie (preferată; evită potriviri în mijlocul unei linii)
         exact_starts = [
@@ -1310,6 +1338,11 @@ def sanity_problem(code: str, rel: str = "") -> Optional[str]:
         return "Codul generat este gol."
     if re.search(r"^(<<<<<<<|>>>>>>>|=======)", code, re.M):
         return "Răspunsul conține tag-uri SEARCH/REPLACE sau markere de conflict."
+    if not rel.endswith(".md"):
+        for line in code.splitlines():
+            if _is_lone_marker_line(line):
+                return (f"Răspunsul conține un marcaj de patch rătăcit pe o linie separată: "
+                        f"{line.strip()[:40]!r}.")
     if "```" in code and not rel.endswith(".md"):
         return "Răspunsul conține fence-uri markdown (```)."
     if re.match(r"\s*(NEED_FILE|ASK_GEMINI):", code):
@@ -1495,6 +1528,62 @@ def _estimated_lines(contract: Optional[dict], previous_code: Optional[str]) -> 
         if exports:
             return len(exports) * 20
     return 80
+
+
+def _export_symbol_name(export: str) -> str:
+    """Numele simbolului dintr-o semnătură de export (def/fun/class/... sau nume(...))."""
+    m = re.search(r"(?:def|fun|function|class|interface|struct)\s+(\w+)", export or "")
+    if m:
+        return m.group(1)
+    m = re.search(r"\b(\w+)\s*\(", export or "")
+    return m.group(1) if m else (export or "").strip()[:60]
+
+
+_INCREMENT_DEF_RE = re.compile(
+    r"^\s*(?:async\s+)?(?:def|class|fun|function|interface|struct|enum)\s+(\w+)")
+
+
+def _increment_file_view(rel: str, code: str, current_symbol: str, limit: int = 18000) -> str:
+    """Fișierul curent pentru promptul de increment — modelul îl recitește înainte de fiecare piesă.
+
+    Întreg, dacă încape în buget; altfel antetul + semnăturile părților deja scrise +
+    corpul stub-ului curent (ca modelul să vadă ce există fără să repete linii)."""
+    if len(code) <= limit:
+        return code
+    lines = code.splitlines()
+    header: list[str] = []
+    sig_lines: list[str] = []
+    stub_block: list[str] = []
+    in_stub = False
+    stub_indent = 0
+    for line in lines:
+        m = _INCREMENT_DEF_RE.match(line)
+        indent = len(line) - len(line.lstrip())
+        if m:
+            sig_lines.append(line.rstrip())
+            if m.group(1) == current_symbol:
+                in_stub = True
+                stub_indent = indent
+                stub_block = [line]
+                continue
+            if in_stub and indent <= stub_indent:
+                in_stub = False
+        elif in_stub:
+            if line.strip() and indent <= stub_indent and not line.lstrip().startswith(("@", "#")):
+                in_stub = False
+            else:
+                stub_block.append(line)
+                continue
+        if not sig_lines and len(header) < 40:
+            header.append(line)
+    parts: list[str] = []
+    if header:
+        parts.append("\n".join(header))
+    if sig_lines:
+        parts.append("# --- semnături (părți deja scrise) ---\n" + "\n".join(sig_lines))
+    if stub_block:
+        parts.append("# --- stub-ul simbolului curent ---\n" + "\n".join(stub_block))
+    return _clip_middle("\n\n".join(parts), limit)
 
 
 class QwenWorker:
@@ -1953,18 +2042,40 @@ class QwenWorker:
                             feedback: Optional[str] = None,
                             on_token: Optional[Callable[[str], None]] = None,
                             cancel: Optional[threading.Event] = None,
-                            attempt: int = 1) -> str:
-        """Implementează lotul curent (1-2 simboluri) prin patch SEARCH/REPLACE pe placeholder-e."""
+                            attempt: int = 1,
+                            done_symbols: Optional[list[str]] = None,
+                            remaining_symbols: Optional[list[str]] = None) -> str:
+        """Implementează UN simbol (batch[0]) prin patch pe placeholder, cu recitire + liste gata/rămas.
+
+        Promptul arată explicit ce e deja scris (nu se rescrie/repetă) și ce a rămas,
+        cu simbolul curent marcat, plus conținutul curent al fișierului — modelul scrie
+        o piesă, o termină, apoi recitește fișierul înainte de următoarea."""
         contract_text = format_contract_compact(contract) if contract else ""
-        batch_text = "\n".join(f"  - {b}" for b in batch)
+        current_export = str(batch[0]) if batch else ""
+        current_symbol = _export_symbol_name(current_export)
+        done = [str(d) for d in (done_symbols or []) if str(d) != current_export]
+        remaining = [str(r) for r in (remaining_symbols or [])]
+        if current_export and current_export not in remaining:
+            remaining.insert(0, current_export)
+        if not remaining and current_export:
+            remaining = [current_export]
+        done_text = "\n".join(f"  - {d}" for d in done) or "  (none yet)"
+        remaining_lines = []
+        for item in remaining:
+            mark = "  ← CURRENT SYMBOL — write this one now" if item == current_export else ""
+            remaining_lines.append(f"  - {item}{mark}")
+        remaining_text = "\n".join(remaining_lines) or "  (none)"
         feedback_text = f"\nFixes to apply:\n{feedback}\n" if feedback else ""
         files_text = ", ".join(project_files or []) or "(none)"
-        prompt = f"""Implement the CURRENT BATCH of symbols in `{rel}` ({project_type}).
+        prompt = f"""Implement the CURRENT SYMBOL in `{rel}` ({project_type}) — one small piece at a time.
 
 {contract_text}
 
-CURRENT BATCH (implement ONLY these):
-{batch_text}
+ALREADY WRITTEN (finished and verified — do NOT rewrite, repeat, or modify these):
+{done_text}
+
+STILL TO WRITE (in order):
+{remaining_text}
 {feedback_text}
 Project files: {files_text}
 Peer signatures:
@@ -1973,12 +2084,12 @@ Peer signatures:
 Context files:
 {_format_context(context or {})}
 
-Current file:
+CURRENT FILE (re-read it carefully before writing — implement only the CURRENT SYMBOL, replace only its placeholder):
 ```
-{_clip_middle(current_code, 18000)}
+{_increment_file_view(rel, current_code, current_symbol)}
 ```
 
-Return ONLY SEARCH/REPLACE blocks replacing the placeholder bodies of the CURRENT BATCH symbols."""
+Return ONLY SEARCH/REPLACE blocks replacing the placeholder body of the CURRENT SYMBOL. Do not touch any other symbol."""
         model = self._pick_model(
             is_patch=True, attempt=attempt,
             estimated_lines=len(current_code.splitlines()),
