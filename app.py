@@ -3,17 +3,19 @@ from __future__ import annotations
 
 import html
 import json
+import os
 import sys
 import zipfile
 import threading
 import time
 import traceback
 import re
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from runner import (
     deploy_and_capture_android, export_windows_exe, open_android_studio,
     prepare_android_project, run_gradle_build, validate_file,
 )
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 from remote_api import RemoteAPIServer
@@ -26,7 +28,7 @@ from PyQt6.QtWidgets import (
     QPushButton, QRadioButton, QScrollArea, QSpinBox, QSplitter, QTextEdit, QVBoxLayout, QListWidget, QWidget,
 )
 
-from agents import AgentError, GeminiArchitect, QwenWorker, list_ollama_models, sanity_problem
+from agents import AgentError, GeminiArchitect, IdenticalCodeError, QwenWorker, list_ollama_models, sanity_problem
 from config import (
     GEMINI_MODELS, MAX_ATTEMPTS, PROJECT_TYPES, Cancelled, Settings,
     list_project_files, safe_join,
@@ -56,11 +58,165 @@ def load_state(project_dir: str) -> Optional[dict]:
         return None
 
 
+def atomic_write_verified(target: Path, content: str) -> None:
+    """Scrie atomic prin fișier temporar + fsync + os.replace, apoi recitește și verifică conținutul."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.parent / f".{target.name}.{os.getpid()}.tmp"
+    try:
+        with tmp.open("w", encoding="utf-8", newline="\n") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, target)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+    verified = target.read_text(encoding="utf-8")
+    if verified != content:
+        raise RuntimeError(f"Verificarea post-scriere a eșuat pentru {target.name}: conținut diferit pe disc.")
+
+
 def save_state(project_dir: str, state: dict) -> None:
     path = Path(project_dir) / STATE_FILENAME
-    tmp = Path(project_dir) / f"{STATE_FILENAME}.tmp"
-    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    atomic_write_verified(path, json.dumps(state, ensure_ascii=False, indent=2))
+
+
+# --------------------------------------------------------------------------- #
+# Istoricul încercărilor: versionare, scor, jurnal (Pasul 10 & Pasul 7)
+# --------------------------------------------------------------------------- #
+HISTORY_DIRNAME = ".autodev/history"
+
+
+def _history_dir_for(project_dir: str, rel: str) -> Path:
+    base = Path(project_dir).resolve()
+    history_root = (base / HISTORY_DIRNAME).resolve()
+    hist = (history_root / rel).resolve()
+    if hist != history_root and history_root not in hist.parents:
+        raise ValueError(f"Cale istoric nesigură: {rel}")
+    hist.mkdir(parents=True, exist_ok=True)
+    return hist
+
+
+def _record_attempt_artifact(
+    project_dir: str,
+    rel: str,
+    attempt: int,
+    code: str,
+    status: str,
+    reason: str,
+    score: int,
+) -> Path:
+    """Salvează codul și metadatele fiecărei încercări (inclusiv cele respinse) în .autodev/history."""
+    hist_dir = _history_dir_for(project_dir, rel)
+    suffix = Path(rel).suffix or ".txt"
+    code_path = hist_dir / f"attempt_{attempt}{suffix}"
+    meta_path = hist_dir / f"attempt_{attempt}.meta.json"
+
+    atomic_write_verified(code_path, code)
+    meta = {
+        "file": rel,
+        "attempt": attempt,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "status": status,  # rejected_sanity | validation_failed | review_refa | accepted | identical_code | escalated | generation_failed
+        "score": score,
+        "lines": len(code.splitlines()),
+        "reason": reason,
+    }
+    atomic_write_verified(meta_path, json.dumps(meta, ensure_ascii=False, indent=2))
+    return code_path
+
+
+_NUMBERED_ITEM_RE = re.compile(r"^\s*(?:\d+[\.\)]|[-*]\s*R\d+\s*:)", re.M)
+
+
+@dataclass
+class AttemptRecord:
+    attempt: int
+    code: str
+    sanity_ok: bool
+    syntax_ok: bool
+    verdict: str
+    score: int
+    unmet_issues: list[str] = field(default_factory=list)
+    raw_notes: str = ""
+
+
+def _extract_unmet_issues(notes: str, max_items: int = 5) -> list[str]:
+    """Extrage lista punctuală de corecții numerotate din review (fără text introductiv)."""
+    if not notes or not notes.strip():
+        return []
+    lines = [ln.strip() for ln in notes.strip().splitlines() if ln.strip()]
+    numbered = [ln for ln in lines if _NUMBERED_ITEM_RE.match(ln)]
+    if numbered:
+        return numbered[:max_items]
+    return lines[:max_items]
+
+
+def _compute_attempt_score(
+    sanity_ok: bool,
+    syntax_ok: bool,
+    verdict: str,
+    unmet_issues: list[str],
+) -> int:
+    """Calculează un scor determinist pentru a compara încercările aceluiași fișier."""
+    if not sanity_ok:
+        return -1000
+    if verdict == "OK" and syntax_ok:
+        return 1000
+    score = 100 if syntax_ok else 0
+    score -= 10 * len(unmet_issues)
+    return score
+
+
+def _update_attempt_journal(
+    project_dir: str,
+    rel: str,
+    record: AttemptRecord,
+    best: Optional[AttemptRecord],
+) -> dict:
+    """Salvează pe disc jurnalul structurat al încercărilor (pentru audit/UI, NU se injectează brut în prompt)."""
+    hist_dir = _history_dir_for(project_dir, rel)
+    journal_path = hist_dir / "journal.json"
+    entries: list[dict] = []
+    if journal_path.is_file():
+        try:
+            existing = json.loads(journal_path.read_text(encoding="utf-8"))
+            if isinstance(existing.get("entries"), list):
+                entries = existing["entries"]
+        except (OSError, ValueError):
+            entries = []
+
+    entries.append({
+        "attempt": record.attempt,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "sanity_ok": record.sanity_ok,
+        "syntax_ok": record.syntax_ok,
+        "verdict": record.verdict,
+        "score": record.score,
+        "unmet_issues": record.unmet_issues,
+    })
+    journal = {
+        "file": rel,
+        "best_attempt": best.attempt if best else None,
+        "best_score": best.score if best else None,
+        "entries": entries,
+    }
+    atomic_write_verified(journal_path, json.dumps(journal, ensure_ascii=False, indent=2))
+    return journal
+
+
+def _build_clean_retry_feedback(unmet_issues: list[str], fallback_log: str) -> str:
+    """Construiește feedback curat, fără istoricul eșecurilor anterioare (previne context poisoning)."""
+    if unmet_issues:
+        bullets = "\n".join(f"- {item.lstrip('-* ')}" for item in unmet_issues[:5])
+        return f"Fix ONLY these exact issues in the current version:\n{bullets}"
+    trimmed = fallback_log.strip()[-2000:] if fallback_log else ""
+    return f"Fix the validation error below:\n{trimmed}" if trimmed else "Fix all remaining errors."
+
 
 COLORS = {
     "info": "#9aa7b8", "plan": "#c792ea", "task": "#e5c07b", "ok": "#7fd18b",
@@ -269,47 +425,138 @@ class PipelineWorker(QThread):
         target = safe_join(self.project_dir, rel)
         architect = self.session.architect
         assert architect is not None
-        previous = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else None
-        last_code = previous
+
+        initial_code = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else None
+        best_record: Optional[AttemptRecord] = (
+            AttemptRecord(
+                attempt=0,
+                code=initial_code,
+                sanity_ok=True,
+                syntax_ok=True,
+                verdict="INITIAL",
+                score=50,
+            )
+            if initial_code and initial_code.strip()
+            else None
+        )
         feedback: Optional[str] = None
+        escalated = False
 
         for attempt in range(1, MAX_ATTEMPTS + 1):
             self._check()
+            current_base = best_record.code if best_record else None
+
             if attempt == 1:
                 self.agent_log.emit(f"📝 Sarcină pentru Qwen → {rel}\n{step['requirements']}", "task")
             else:
-                self.agent_log.emit(f"🔁 Refacere {rel} (încercarea {attempt}/{MAX_ATTEMPTS}) cu corecțiile lui Gemini.", "task")
+                self.agent_log.emit(
+                    f"🔁 Refacere {rel} (încercarea {attempt}/{MAX_ATTEMPTS}) pe baza versiunii #{best_record.attempt if best_record else 0}.",
+                    "task",
+                )
 
             title = f"{rel} — încercarea {attempt}/{MAX_ATTEMPTS}"
             self.code_set.emit(title, "")
             deps = step.get("depends_on", [])
             pmap = build_project_map(self.project_dir, exclude={rel, *deps})
-            code = self.qwen.write_file(
-                rel, step["description"], step["requirements"], self.project_type,
-                project_files=list_project_files(self.project_dir),
-                context=self._context_for(rel, deps),
-                project_map=pmap,
-                on_need_file=self._read_requested_file,
-                on_ask_gemini=lambda q: self._ask_gemini_hint(rel, q, step["requirements"]),
-                previous_code=last_code, feedback=feedback,
-                on_token=self._on_token, cancel=self.cancel,
-            )
+
+            try:
+                code = self.qwen.write_file(
+                    rel, step["description"], step["requirements"], self.project_type,
+                    project_files=list_project_files(self.project_dir),
+                    context=self._context_for(rel, deps),
+                    project_map=pmap,
+                    on_need_file=self._read_requested_file,
+                    on_ask_gemini=lambda q: self._ask_gemini_hint(rel, q, step["requirements"]),
+                    previous_code=current_base, feedback=feedback,
+                    on_token=self._on_token, cancel=self.cancel,
+                )
+            except IdenticalCodeError as exc:
+                self._flush()
+                self.console.emit(f"⚠ {exc}")
+                rec = AttemptRecord(
+                    attempt=attempt,
+                    code=current_base or "",
+                    sanity_ok=False,
+                    syntax_ok=False,
+                    verdict="IDENTICAL",
+                    score=-1000,
+                    unmet_issues=[str(exc)],
+                )
+                _record_attempt_artifact(self.project_dir, rel, attempt, current_base or "", "identical_code", str(exc), -1000)
+                _update_attempt_journal(self.project_dir, rel, rec, best_record)
+
+                if not escalated and current_base:
+                    escalated = True
+                    self.agent_log.emit(f"🆘 Escaladare la Gemini pentru {rel} (Qwen a repetat cod identic)…", "warn")
+                    ref_fix = architect.escalate_fix(
+                        rel,
+                        step["description"],
+                        step["requirements"],
+                        current_base,
+                        feedback or "Previous attempt produced identical code.",
+                        self.project_type,
+                        self.cancel,
+                    )
+                    feedback = (
+                        "MANDATORY REFERENCE FIX FROM ARCHITECT (apply these exact changes using SEARCH/REPLACE):\n"
+                        f"{ref_fix}"
+                    )
+                    continue
+
+                report = (
+                    f"Raport escaladare `{rel}`: Qwen a produs cod identic chiar și după intervenția Gemini. "
+                    f"Se păstrează cea mai bună versiune (încercarea #{best_record.attempt if best_record else 'N/A'})."
+                )
+                self.agent_log.emit(f"🛑 {report}", "err")
+                self.chat_message.emit("AutoDev (Escaladare)", report)
+                break
+            except AgentError as exc:
+                # Generare eșuată (trunchiată / buclă / Ollama): o tratăm ca încercare respinsă,
+                # nu ca oprire a întregului pipeline — mai avem încercări rămase.
+                self._flush()
+                self.console.emit(f"✘ Generare eșuată (încercarea {attempt}/{MAX_ATTEMPTS}): {exc}")
+                rec = AttemptRecord(
+                    attempt=attempt,
+                    code="",
+                    sanity_ok=False,
+                    syntax_ok=False,
+                    verdict="GENERATION_FAILED",
+                    score=-1000,
+                    unmet_issues=[str(exc)],
+                )
+                _record_attempt_artifact(self.project_dir, rel, attempt, "", "generation_failed", str(exc), -1000)
+                _update_attempt_journal(self.project_dir, rel, rec, best_record)
+                feedback = _build_clean_retry_feedback(
+                    [f"Previous generation failed: {exc}. Write a shorter, simpler, complete version."], ""
+                )
+                continue
+
             self._flush()
             self.code_set.emit(title, code)
-            if self.qwen.last_truncated:
-                self.console.emit("⚠ Răspunsul lui Qwen a atins limita QWEN_NUM_PREDICT și poate fi incomplet.")
 
             prob = sanity_problem(code, rel)
             if self.qwen.last_truncated or self.qwen.last_looped:
                 prob = prob or "răspunsul a fost tăiat sau blocat într-o buclă; scrie o versiune mai scurtă și simplă"
+
             if prob:
                 self.console.emit(f"✘ Răspuns respins înainte de salvare: {prob}")
-                feedback = f"Sanity check failed: {prob}. Rewrite the entire file correctly."
-                continue  # nu salvăm și nu schimbăm last_code
+                rec = AttemptRecord(
+                    attempt=attempt,
+                    code=code,
+                    sanity_ok=False,
+                    syntax_ok=False,
+                    verdict="REJECTED_SANITY",
+                    score=-1000,
+                    unmet_issues=[prob],
+                )
+                _record_attempt_artifact(self.project_dir, rel, attempt, code, "rejected_sanity", prob, -1000)
+                _update_attempt_journal(self.project_dir, rel, rec, best_record)
+                feedback = _build_clean_retry_feedback([f"Sanity check failed: {prob}"], "")
+                continue
 
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(code, encoding="utf-8")
-            self.console.emit(f"💾 Salvat: {rel} ({len(code.splitlines())} linii)")
+            # Scriem candidatul atomic pentru a-l putea valida pe disc
+            atomic_write_verified(target, code)
+            self.console.emit(f"💾 Candidat scris atomic: {rel} ({len(code.splitlines())} linii)")
 
             result = validate_file(self.project_type, self.project_dir, rel,
                                    self.session.entry_file, self.console.emit, self.cancel)
@@ -322,15 +569,54 @@ class PipelineWorker(QThread):
                 self.project_type, attempt, self.cancel)
             if verdict == "OK" and not result.ok:
                 verdict = "REFA"
-                notes = f"Verificarea automată a eșuat, deci fișierul nu poate fi acceptat.\n{result.as_log(3000)}"
-            self.agent_log.emit(f"Verdict {rel}: {verdict}" + (f"\n{notes}" if notes else ""),
-                                "ok" if verdict == "OK" else "warn")
+                notes = f"1. Verificarea automată a eșuat:\n{result.as_log(2500)}"
+
+            unmet = [] if verdict == "OK" else _extract_unmet_issues(notes, max_items=5)
+            score = _compute_attempt_score(True, result.ok, verdict, unmet)
+            rec = AttemptRecord(
+                attempt=attempt,
+                code=code,
+                sanity_ok=True,
+                syntax_ok=result.ok,
+                verdict=verdict,
+                score=score,
+                unmet_issues=unmet,
+                raw_notes=notes,
+            )
+
+            status_label = "accepted" if verdict == "OK" else ("review_refa" if result.ok else "validation_failed")
+            _record_attempt_artifact(self.project_dir, rel, attempt, code, status_label, notes or result.summary, score)
+
+            if best_record is None or score >= best_record.score:
+                best_record = rec
+            else:
+                # Restaurăm imediat versiunea mai bună pe disc ca să nu păstrăm o regresie
+                atomic_write_verified(target, best_record.code)
+                self.console.emit(
+                    f"↩ Versiunea #{attempt} (scor {score}) este mai slabă decât #{best_record.attempt} "
+                    f"(scor {best_record.score}); am restaurat #{best_record.attempt}."
+                )
+
+            _update_attempt_journal(self.project_dir, rel, rec, best_record)
+
+            self.agent_log.emit(
+                f"Verdict {rel}: {verdict} (scor {score})" + (f"\n{notes}" if notes else ""),
+                "ok" if verdict == "OK" else "warn",
+            )
             if verdict == "OK":
                 return True
-            feedback = notes or result.as_log(3000)
-            last_code = code
 
-        self.agent_log.emit(f"⚠ {rel}: limita de {MAX_ATTEMPTS} încercări a fost atinsă; păstrez ultima versiune.", "err")
+            feedback = _build_clean_retry_feedback(unmet, result.as_log(2500))
+
+        if best_record and best_record.attempt > 0:
+            atomic_write_verified(target, best_record.code)
+            self.agent_log.emit(
+                f"⚠ {rel}: limita de {MAX_ATTEMPTS} încercări atinsă; păstrez cea mai bună versiune "
+                f"(încercarea #{best_record.attempt}, scor {best_record.score}).",
+                "err",
+            )
+        else:
+            self.agent_log.emit(f"⚠ {rel}: nicio versiune validă generată în {MAX_ATTEMPTS} încercări.", "err")
         return False
 
     def _save_progress(self, steps: list[dict], completed: list[str], done: bool = False) -> None:
@@ -365,7 +651,7 @@ class PipelineWorker(QThread):
         return failed
 
     def _maybe_push(self, commit_message: str) -> str:
-        if not (self.auto_push and self.project_type == "Python"):
+        if not self.auto_push:
             return ""
         self._check()
         self.console.emit("🚀 Upload pe GitHub…")
@@ -842,7 +1128,7 @@ class MainWindow(QMainWindow):
         self.dir_edit.setReadOnly(True)
         self.dir_edit.setPlaceholderText("Alege folderul proiectului…")
         self.dir_button = QPushButton("Alege folder…")
-        self.push_check = QCheckBox("Auto GitHub Push (Python)")
+        self.push_check = QCheckBox("Auto GitHub Push")
         self.settings_button = QPushButton("Setări")
         self.resume_button = QPushButton("▶ Continuă")
         self.resume_button.setEnabled(False)
@@ -987,7 +1273,6 @@ class MainWindow(QMainWindow):
         self.attach_button.clicked.connect(self._attach_files)
         self.clear_attach_btn.clicked.connect(self._clear_attachments)
         self.export_button.clicked.connect(self._export_exe)
-        self.export_button.clicked.connect(self._export_exe)
         self.audit_button.clicked.connect(self._audit_project)
 
     def _restore(self) -> None:
@@ -997,6 +1282,13 @@ class MainWindow(QMainWindow):
         self.type_combo.setCurrentText(self.settings.last_type)
         if self.settings.last_dir and Path(self.settings.last_dir).is_dir():
             self.dir_edit.setText(self.settings.last_dir)
+            # Dacă proiectul restaurat era deja finalizat, sesiunea pornește în modul feedback.
+            state = load_state(self.settings.last_dir)
+            if state and state.get("done"):
+                self.session.project_dir = self.settings.last_dir
+                self.session.project_type = str(state.get("project_type") or self.settings.last_type)
+                self.session.entry_file = str(state.get("entry_file", "") or "")
+                self.session.built = True
         self.push_check.setChecked(self.qsettings.value("auto_push", False, type=bool))
         self.push_check.toggled.connect(lambda v: self.qsettings.setValue("auto_push", v))
         self._on_type_changed(self.type_combo.currentText())
@@ -1058,7 +1350,7 @@ class MainWindow(QMainWindow):
             self._update_resume_button()
 
     def _on_type_changed(self, project_type: str) -> None:
-        self.push_check.setEnabled(project_type == "Python")
+        self.push_check.setEnabled(project_type in PROJECT_TYPES)
         self.export_button.setEnabled(project_type in {"Python", "C++", "Java"})
         self._persist_choice()
 
@@ -1124,7 +1416,6 @@ class MainWindow(QMainWindow):
         self.attach_button.setEnabled(not running)
         self.clear_attach_btn.setEnabled((not running) and bool(self.attached_files))
         self.clarify_check.setEnabled(not running)
-        self.export_button.setEnabled((not running) and self.type_combo.currentText() in {"Python", "C++", "Java"})
         self.stop_button.setEnabled(running)
         if running:
             self.resume_button.setEnabled(False)
@@ -1148,6 +1439,11 @@ class MainWindow(QMainWindow):
             return False
         self.session = Session(architect=architect, api_key=keys_sig, gemini_model=gmodel,
                                project_dir=project_dir, project_type=project_type)
+        # Proiect deja finalizat într-o sesiune anterioară: următorul mesaj e feedback, nu build nou.
+        state = load_state(project_dir)
+        if state and state.get("done"):
+            self.session.built = True
+            self.session.entry_file = str(state.get("entry_file", "") or "")
         return True
 
     def _attach_files(self) -> None:
@@ -1300,7 +1596,7 @@ class MainWindow(QMainWindow):
     def _start_pipeline(self, mode: str, full_prompt: str, project_type: str) -> None:
         self.cancel = threading.Event()
         worker = PipelineWorker(self.settings, self.session, mode, full_prompt,
-                                self.push_check.isChecked() and project_type == "Python", self.cancel)
+                                self.push_check.isChecked(), self.cancel)
         worker.chat_message.connect(self._chat_add)
         worker.agent_log.connect(self._on_agent_log)
         worker.code_set.connect(self._on_code_set)
@@ -1367,7 +1663,7 @@ class MainWindow(QMainWindow):
 
         self.cancel = threading.Event()
         worker = PipelineWorker(self.settings, self.session, "resume", "",
-                                self.push_check.isChecked() and project_type == "Python", self.cancel)
+                                self.push_check.isChecked(), self.cancel)
         worker.chat_message.connect(self._chat_add)
         worker.agent_log.connect(self._on_agent_log)
         worker.code_set.connect(self._on_code_set)
@@ -1435,13 +1731,24 @@ class MainWindow(QMainWindow):
     def _on_remote_feedback(self, message: str) -> None:
         if self.worker is not None and self.worker.isRunning():
             return
-        self.input.setPlainText(message)
+        current = self.input.toPlainText().strip()
+        if current:
+            # Nu pierdem draft-ul local: adăugăm mesajul remote după textul existent.
+            self.input.setPlainText(current + "\n\n" + message)
+        else:
+            self.input.setPlainText(message)
         self._send()
 
     def closeEvent(self, event) -> None:  # noqa: N802 - convenția Qt
+        self.cancel.set()
         if self.worker is not None and self.worker.isRunning():
-            self.cancel.set()
             self.worker.wait(4000)
+        clarify_worker = getattr(self, "clarify_worker", None)
+        if clarify_worker is not None and clarify_worker.isRunning():
+            clarify_worker.wait(4000)
+        export_worker = getattr(self, "_export_worker", None)
+        if export_worker is not None and export_worker.isRunning():
+            export_worker.wait(4000)
         self.remote_api.stop()
         super().closeEvent(event)
 

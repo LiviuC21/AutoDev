@@ -529,6 +529,29 @@ Rules:
 - Do NOT write the whole file."""
         return self._generate(prompt, json_mode=False, use_history=False, cancel=cancel)
 
+    # ----- escaladare: Qwen blocat pe cod identic -------------------------- #
+    def escalate_fix(self, rel: str, description: str, requirements: str, current_code: str,
+                     issues: str, project_type: str,
+                     cancel: Optional[threading.Event] = None) -> str:
+        """Generează blocurile SEARCH/REPLACE sau funcția corectată când Qwen se blochează pe cod identic."""
+        prompt = f"""The local model (Qwen) got stuck producing identical code and failed to fix `{rel}` ({project_type}).
+
+Role: {description}
+Requirements:
+{_clip(requirements, 4000)}
+
+Issues that MUST be fixed:
+{_clip(issues, 2500)}
+
+Current file content:
+```
+{_clip_middle(current_code, 18000)}
+```
+
+Task: Provide ONLY the exact corrected function(s) or SEARCH/REPLACE block(s) needed to fix the listed issues.
+Do NOT rewrite unrelated parts of the file. Reply in ENGLISH with concise technical code blocks only."""
+        return self._generate(prompt, json_mode=False, use_history=False, cancel=cancel)
+
 # ----- review vizual (Vision) ------------------------------------------ #
     def review_screenshot(self, image_path: Path, app_goal: str,
                           cancel: Optional[threading.Event] = None) -> tuple[str, str]:

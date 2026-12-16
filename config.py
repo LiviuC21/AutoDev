@@ -30,7 +30,7 @@ PROJECT_TYPES = ("Python", "Android", "Web", "C++", "Java")
 
 IGNORED_DIRS = {
     ".git", ".venv", "venv", "__pycache__", "node_modules", "build",
-    ".gradle", ".idea", ".mypy_cache", ".pytest_cache",
+    ".gradle", ".idea", ".mypy_cache", ".pytest_cache", ".autodev",
 }
 
 
