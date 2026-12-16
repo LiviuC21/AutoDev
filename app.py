@@ -11,6 +11,7 @@ import threading
 import time
 import traceback
 import re
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from runner import (
@@ -35,7 +36,8 @@ from agents import (
     AgentError, GeminiArchitect, IdenticalCodeError, PatchError, QwenWorker,
     apply_patches, extract_code, format_contract_compact,
     inject_android_constraints, list_ollama_models,
-    normalize_android_spec, sanity_problem,
+    escalation_json_content, normalize_android_spec, parse_escalation_response,
+    sanity_problem, use_patch_mode,
 )
 from config import (
     CONTEXT_CHAR_BUDGET, GEMINI_MODELS, IGNORED_DIRS, MAX_ATTEMPTS, PROJECT_TYPES,
@@ -231,12 +233,106 @@ def _symbol_name_from_export(export: str) -> str:
     return m.group(1) if m else export.strip()[:60]
 
 
-def _should_use_incremental(step: dict, contract: Optional[dict], initial_code: Optional[str]) -> bool:
-    """Fișierele noi mari se generează incremental: schelet, apoi metode în loturi de 1-2."""
+def _base_invalid_reason(rel: str, code: Optional[str]) -> Optional[str]:
+    """Motivul pentru care baza existentă e invalidă (marcaje de conflict, trunchiată, XML malformat).
+
+    O bază invalidă NU devine „versiunea #0": generarea pornește de la zero, în mod
+    complet, fără patch peste fișierul stricat. Întoarce None dacă baza e utilizabilă."""
+    if not code or not code.strip():
+        return None
+    prob = sanity_problem(code, rel)
+    if prob:
+        return prob
+    if rel.lower().endswith(".xml"):
+        try:
+            ET.fromstring(code)
+        except ET.ParseError as exc:
+            return f"XML malformat în fișierul existent: {exc}"
+    return None
+
+
+def _is_loop_or_truncation(text: str) -> bool:
+    """Eșec de generare de tip buclă repetitivă / trunchiere (după mesajul de eroare)."""
+    lowered = (text or "").lower()
+    return "bucl" in lowered or "trunch" in lowered or "loop" in lowered or "truncat" in lowered
+
+
+def _is_android_layout(rel: str) -> bool:
+    """Layout Android: res/layout*/<nume>.xml (inclusiv calificatori ca layout-land)."""
+    norm = (rel or "").replace("\\", "/")
+    return bool(re.search(r"(^|/)res/layout[^/]*/[^/]+\.xml$", norm))
+
+
+_XML_ID_PATTERNS = (
+    re.compile(r"@\+?id/([A-Za-z0-9_]+)"),
+    re.compile(r"\bR\.id\.([A-Za-z0-9_]+)"),
+    re.compile(r"\bid\s+([A-Za-z][A-Za-z0-9_]*)"),
+)
+_XML_ID_STOPWORDS = {
+    "ids", "id", "layout", "xml", "android", "view", "views", "textview", "button",
+    "linearlayout", "drawerlayout", "section", "sections",
+    "complete", "including", "with", "the", "and", "for", "file", "main",
+}
+
+
+def _xml_required_ids(step: Optional[dict], contract: Optional[dict]) -> list[str]:
+    """ID-urile de view cerute pentru un layout, din contract + sarcină (fără duplicate)."""
+    ids: list[str] = []
+
+    def _add(value: str) -> None:
+        value = (value or "").strip()
+        if value and value not in ids and value.lower() not in _XML_ID_STOPWORDS:
+            ids.append(value)
+
+    def _scan(text: str, plain_tokens: bool = False) -> None:
+        for pattern in _XML_ID_PATTERNS:
+            for match in pattern.findall(text or ""):
+                _add(match)
+        # ID-uri snake_case listate în text („including drawer, status_indicator, ...").
+        for token in re.findall(r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b", text or ""):
+            _add(token)
+        if plain_tokens:
+            for token in re.split(r"[,\s]+", text or ""):
+                token = token.strip("`'\"():;")
+                if re.fullmatch(r"[a-z][a-z0-9_]*", token):
+                    _add(token)
+
+    contract = contract or {}
+    for export in contract.get("exports") or []:
+        _scan(str(export), plain_tokens=True)
+    for key in ("requirements", "constraints"):
+        raw = contract.get(key) or []
+        if isinstance(raw, list):
+            for item in raw:
+                _scan(str(item))
+        else:
+            _scan(str(raw))
+    _scan(str(contract.get("purpose") or ""))
+    step = step or {}
+    _scan(str(step.get("requirements") or ""))
+    _scan(str(step.get("description") or ""))
+    return ids
+
+
+def _plan_xml_batches(step: Optional[dict], contract: Optional[dict]) -> list[list[str]]:
+    """Loturi de câte 2 ID-uri de view pentru umplerea secțiunilor XML."""
+    ids = _xml_required_ids(step, contract)
+    return [ids[i:i + 2] for i in range(0, len(ids), 2)]
+
+
+def _should_use_incremental(step: dict, contract: Optional[dict], initial_code: Optional[str],
+                            base_invalid: bool = False) -> bool:
+    """Fișierele mari se generează incremental: schelet, apoi loturi mici.
+
+    Cod: fișiere noi mari (sau cu baza invalidă, rescrise de la zero).
+    XML: layout-uri Android cu ≥5 ID-uri cerute sau estimate >100 de linii —
+    inclusiv layout-uri existente a căror bază a fost declarată invalidă."""
     rel = str(step.get("path") or "")
-    if Path(rel).suffix.lower() not in INCREMENTAL_SUFFIXES:
+    suffix = Path(rel).suffix.lower()
+    is_xml_layout = suffix == ".xml" and _is_android_layout(rel)
+    if suffix not in INCREMENTAL_SUFFIXES and not is_xml_layout:
         return False
-    if initial_code and initial_code.strip():
+    if initial_code and initial_code.strip() and not base_invalid:
         return False
     contract = contract or step.get("contract") or {}
     exports = contract.get("exports") or []
@@ -245,6 +341,10 @@ def _should_use_incremental(step: dict, contract: Optional[dict], initial_code: 
         estimated = int(step.get("estimated_lines") or contract.get("estimated_lines") or 0)
     except (TypeError, ValueError):
         estimated = 0
+    if is_xml_layout:
+        if not estimated and initial_code:
+            estimated = len(initial_code.splitlines())
+        return len(_xml_required_ids(step, contract)) >= 5 or estimated > 100 or len(reqs) >= 5
     return estimated > 100 or len(exports) >= 4 or len(reqs) >= 5
 
 
@@ -259,11 +359,22 @@ def _plan_increment_batches(contract: Optional[dict]) -> list[list[str]]:
 _DEF_START_RE = re.compile(r"^\s*(?:async\s+)?(?:def|class|fun|function|interface|struct)\s+(\w+)")
 
 
-def _find_remaining_stubs(rel: str, code: str, contract: Optional[dict]) -> list[str]:
+def _find_remaining_stubs(rel: str, code: str, contract: Optional[dict],
+                          step: Optional[dict] = None) -> list[str]:
     """Exporturile încă neimplementate: simbol lipsă sau corp placeholder (TODO/pass gol).
 
-    Fereastra de inspecție se oprește la următoarea definiție, ca markerul placeholder
-    al funcției vecine să nu marcheze fals simbolul curent ca stub."""
+    Pentru layout-uri XML: ID-urile cerute al căror marcaj <!-- SECTION: id --> e
+    încă prezent sau care lipsesc din cod. Pentru cod: fereastra de inspecție se
+    oprește la următoarea definiție, ca markerul placeholder al funcției vecine să
+    nu marcheze fals simbolul curent ca stub."""
+    if _is_android_layout(rel):
+        remaining_xml: list[str] = []
+        for view_id in _xml_required_ids(step, contract):
+            has_marker = f"SECTION: {view_id}" in code or f"SECTION:{view_id}" in code
+            present = f"@+id/{view_id}" in code or f"@id/{view_id}" in code
+            if has_marker or not present:
+                remaining_xml.append(view_id)
+        return remaining_xml
     remaining: list[str] = []
     lines = code.splitlines()
     exports = list((contract or {}).get("exports") or [])
@@ -541,12 +652,57 @@ def _detect_auto_dependencies(project_dir: str, rel: str, probe_text: str = "") 
             for mod in re.findall(r"^\s*(?:from|import)\s+([\w\.]+)", text, re.M):
                 deps.extend(_module_candidates_for_import(root, mod))
 
+    def _is_res_path(cand: str) -> bool:
+        norm = cand.replace("\\", "/")
+        return norm.startswith("res/") or "/res/" in norm
+
+    if suffix == ".xml":
+        # Referințele @color/@string/... aduc fișierele res/values corespunzătoare,
+        # iar @layout/@menu/@drawable aduc fișierul legat (căi reale app/src/main/res/...).
+        values_map = {
+            "color": {"colors.xml"}, "string": {"strings.xml"}, "dimen": {"dimens.xml"},
+            "style": {"styles.xml", "themes.xml"}, "attr": {"attrs.xml"},
+            "bool": {"bools.xml"}, "integer": {"integers.xml"},
+            "array": {"arrays.xml"}, "plurals": {"plurals.xml"},
+        }
+        project_files = list_project_files(project_dir)
+        for rtype, rname in re.findall(
+                r"@(?:\+)?(color|string|dimen|style|layout|drawable|menu|attr|bool|integer|array|plurals)/([\w.]+)", text):
+            if rtype in values_map:
+                for cand in project_files:
+                    norm = cand.replace("\\", "/")
+                    if _is_res_path(norm) and "/values" in norm and Path(norm).name in values_map[rtype]:
+                        deps.append(cand)
+            else:  # layout / menu / drawable: fișierul cu același nume
+                stem = rname.split(".")[0]
+                for cand in project_files:
+                    norm = cand.replace("\\", "/")
+                    if _is_res_path(norm) and f"/{rtype}" in norm and Path(norm).stem == stem:
+                        deps.append(cand)
+
     if suffix in (".kt", ".java"):
         for imp in re.findall(r"^\s*import\s+([\w\.]+)", text, re.M):
             deps.extend(_module_candidates_for_import(root, imp))
-        if "R.layout." in text or "R.id." in text or "R.string." in text:
-            for cand in list_project_files(project_dir):
-                if cand.startswith("res/") or cand.endswith("AndroidManifest.xml"):
+        if re.search(r"\bR\.(layout|id|string|color|dimen|drawable|menu|style|attr)\.", text):
+            project_files = list_project_files(project_dir)
+            # Întâi fișierele referite explicit (layout/menu/drawable + layout-urile cu ID-urile folosite).
+            for rtype in ("layout", "menu", "drawable"):
+                for rname in re.findall(rf"\bR\.{rtype}\.(\w+)", text):
+                    for cand in project_files:
+                        norm = cand.replace("\\", "/")
+                        if _is_res_path(norm) and f"/{rtype}" in norm and Path(norm).stem == rname:
+                            deps.append(cand)
+            for view_id in re.findall(r"\bR\.id\.(\w+)", text):
+                for cand in project_files:
+                    norm = cand.replace("\\", "/")
+                    if _is_res_path(norm) and "/layout" in norm:
+                        try:
+                            if f"@+id/{view_id}" in (root / cand).read_text(encoding="utf-8", errors="replace"):
+                                deps.append(cand)
+                        except OSError:
+                            continue
+            for cand in project_files:
+                if _is_res_path(cand) or cand.endswith("AndroidManifest.xml"):
                     deps.append(cand)
 
     if suffix in (".cpp", ".cc", ".cxx", ".h", ".hpp"):
@@ -821,14 +977,26 @@ class PipelineWorker(QThread):
         rel = step["path"]
         target = safe_join(self.project_dir, rel)
         deps = step.get("depends_on", [])
-        self.agent_log.emit(f"🧩 Generare incrementală pentru {rel}: schelet + loturi de simboluri…", "task")
+        is_xml = _is_android_layout(rel)
+        self.agent_log.emit(
+            f"🧩 Generare incrementală pentru {rel}: schelet + "
+            f"{'secțiuni XML' if is_xml else 'loturi de simboluri'}…", "task")
 
         def _ask(q: str) -> str:
             return self._ask_gemini_hint(rel, q, step["requirements"])
 
+        skeleton_requirements = step["requirements"]
+        if is_xml:
+            required_ids = _xml_required_ids(step, contract)
+            if required_ids:
+                skeleton_requirements += (
+                    "\nRequired view IDs (create a <!-- SECTION: <id> --> marker + placeholder "
+                    "element for each): " + ", ".join(required_ids)
+                )
+
         try:
             code = self.qwen.write_skeleton(
-                rel, step["description"], step["requirements"], self.project_type,
+                rel, step["description"], skeleton_requirements, self.project_type,
                 project_files=list_project_files(self.project_dir),
                 context=self._context_for(rel, deps, probe_text=""),
                 project_map=pmap, contract=contract,
@@ -874,6 +1042,7 @@ class PipelineWorker(QThread):
                     ),
                     on_token=self._on_token, cancel=self.cancel, contract=contract,
                     attempt=2,  # reparare → modelul principal, nu cel rapid
+                    force_full=is_xml,  # scheletul XML se rescrie complet, nu prin patch
                 )
             except AgentError as exc:
                 self._flush()
@@ -892,9 +1061,9 @@ class PipelineWorker(QThread):
                 self.console.emit(f"⚠ Scheletul {rel} tot nu trece verificarea; trec la generarea normală.")
                 return None
 
-        # Loturi de simboluri: fiecare lot e jurnalizat; un lot eșuat de două ori oprește
-        # asamblarea, dar codul parțial merge mai departe în bucla standard de review.
-        batches = _plan_increment_batches(contract)
+        # Loturi: simboluri de cod sau secțiuni XML (ID-uri). Fiecare lot e jurnalizat;
+        # un lot eșuat de două ori oprește asamblarea, dar codul parțial merge la review.
+        batches = _plan_xml_batches(step, contract) if is_xml else _plan_increment_batches(contract)
         steps_done = 0
 
         def _run_batch(batch: list[str], batch_no: int) -> bool:
@@ -903,15 +1072,26 @@ class PipelineWorker(QThread):
             for _retry in range(2):
                 self._check()
                 try:
-                    new_code = self.qwen.implement_increment(
-                        rel, batch, code, self.project_type,
-                        project_files=list_project_files(self.project_dir),
-                        context=self._context_for(rel, deps, probe_text=code),
-                        project_map=pmap, contract=contract,
-                        feedback=batch_feedback,
-                        on_token=self._on_token, cancel=self.cancel,
-                        attempt=_retry + 1,
-                    )
+                    if is_xml:
+                        new_code = self.qwen.implement_xml_section(
+                            rel, batch, code, self.project_type,
+                            project_files=list_project_files(self.project_dir),
+                            context=self._context_for(rel, deps, probe_text=code),
+                            project_map=pmap, contract=contract,
+                            feedback=batch_feedback,
+                            on_token=self._on_token, cancel=self.cancel,
+                            attempt=_retry + 1,
+                        )
+                    else:
+                        new_code = self.qwen.implement_increment(
+                            rel, batch, code, self.project_type,
+                            project_files=list_project_files(self.project_dir),
+                            context=self._context_for(rel, deps, probe_text=code),
+                            project_map=pmap, contract=contract,
+                            feedback=batch_feedback,
+                            on_token=self._on_token, cancel=self.cancel,
+                            attempt=_retry + 1,
+                        )
                 except (AgentError, PatchError) as exc:
                     self._flush()
                     self.console.emit(f"⚠ Lotul {batch_no} pentru {rel} a eșuat: {exc}")
@@ -925,6 +1105,17 @@ class PipelineWorker(QThread):
                 if prob:
                     batch_feedback = f"Sanity check failed: {prob}"
                     continue
+                if is_xml:
+                    # Fiecare secțiune XML e verificată (bună-formare) imediat după umplere.
+                    try:
+                        ET.fromstring(new_code)
+                    except ET.ParseError as exc:
+                        batch_feedback = (
+                            f"The XML is not well-formed after this section: {exc}. "
+                            "Fix the XML structure (close every tag, quote every attribute) "
+                            "for the assigned IDs only."
+                        )
+                        continue
                 code = new_code
                 atomic_write_verified(target, code)
                 self.code_set.emit(f"{rel} — lotul {batch_no}", code)
@@ -948,13 +1139,13 @@ class PipelineWorker(QThread):
                 self.console.emit(f"⚠ Asamblarea {rel} s-a oprit la lotul {batch_no}; codul parțial merge la review.")
                 return code
 
-        stubs = _find_remaining_stubs(rel, code, contract)
+        stubs = _find_remaining_stubs(rel, code, contract, step)
         while stubs and steps_done < len(batches) + 2:
             steps_done += 1
             self.agent_log.emit(f"🧩 {rel}: lot suplimentar pentru stub-uri rămase ({', '.join(stubs[:2])})", "task")
             if not _run_batch(stubs[:2], steps_done):
                 break
-            stubs = _find_remaining_stubs(rel, code, contract)
+            stubs = _find_remaining_stubs(rel, code, contract, step)
 
         self.agent_log.emit(f"🧩 {rel}: asamblare incrementală terminată ({len(code.splitlines())} linii).", "ok")
         return code
@@ -967,21 +1158,48 @@ class PipelineWorker(QThread):
         assert architect is not None
 
         initial_code = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else None
-        best_record: Optional[AttemptRecord] = (
-            AttemptRecord(
-                attempt=0,
-                code=initial_code,
-                sanity_ok=True,
-                syntax_ok=True,
-                verdict="INITIAL",
-                score=50,
-            )
-            if initial_code and initial_code.strip()
-            else None
-        )
-        feedback: Optional[str] = None
-        escalated = False
+        # Baza existentă e verificată înainte de a deveni „versiunea #0": un fișier
+        # stricat (marcaje de conflict, trunchiat, XML malformat) nu e o bază de patch,
+        # ci un artefact de diagnostic — generarea pornește de la zero, în mod complet.
+        base_invalid_reason = _base_invalid_reason(rel, initial_code)
+        base_invalid = base_invalid_reason is not None
         rejection_reasons: list[str] = []  # motivele respingerilor, pentru o eventuală escaladare finală
+        feedback: Optional[str] = None
+        if base_invalid:
+            best_record: Optional[AttemptRecord] = None
+            _record_attempt_artifact(
+                self.project_dir, rel, 0, initial_code or "", "invalid_base",
+                base_invalid_reason or "", -1000)
+            _update_attempt_journal(
+                self.project_dir, rel,
+                AttemptRecord(attempt=0, code=initial_code or "", sanity_ok=False,
+                              syntax_ok=False, verdict="INVALID_BASE", score=-1000,
+                              unmet_issues=[base_invalid_reason or ""]),
+                None)
+            rejection_reasons.append(
+                f"Existing file is invalid and must be rewritten from scratch: {base_invalid_reason}")
+            feedback = _build_clean_retry_feedback(
+                [f"The existing file is invalid ({base_invalid_reason}). "
+                 "Write the COMPLETE file from scratch; do NOT output SEARCH/REPLACE blocks."], "")
+            self.console.emit(
+                f"⚠ {rel}: fișierul existent e invalid ({base_invalid_reason}); "
+                "îl rescriu de la zero, fără patch peste baza stricată.")
+        else:
+            best_record = (
+                AttemptRecord(
+                    attempt=0,
+                    code=initial_code,
+                    sanity_ok=True,
+                    syntax_ok=True,
+                    verdict="INITIAL",
+                    score=50,
+                )
+                if initial_code and initial_code.strip()
+                else None
+            )
+        escalated = False
+        force_full = False  # escaladare de mod: după 2 eșecuri de patch (buclă/trunchiere) → rescriere completă
+        patch_loop_failures = 0
         contract = load_step_contract(self.project_dir, rel) or step.get("contract")
         deps = step.get("depends_on", [])
         # Fișierele vecine nu se schimbă în timpul producerii acestui fișier: hărțile se calculează o dată.
@@ -991,7 +1209,7 @@ class PipelineWorker(QThread):
         # Faza 3: fișierele noi mari se asamblează incremental (schelet + loturi),
         # apoi intră în bucla standard de validare + review ca versiune de pornire (scor 70).
         scaffold_pending = False
-        if _should_use_incremental(step, contract, initial_code):
+        if _should_use_incremental(step, contract, initial_code, base_invalid=base_invalid):
             scaffold_code = self._run_incremental_scaffold(step, contract, pmap)
             if scaffold_code:
                 best_record = AttemptRecord(
@@ -1023,18 +1241,21 @@ class PipelineWorker(QThread):
                 code = best_record.code
                 self.agent_log.emit(f"🧩 {rel}: cod asamblat incremental — trec la validare + review.", "task")
 
+            attempt_patch_mode = use_patch_mode(current_base) and not force_full
             if code is None:
                 try:
                     code = self.qwen.write_file(
                         rel, step["description"], step["requirements"], self.project_type,
                         project_files=list_project_files(self.project_dir),
-                        context=self._context_for(rel, deps, probe_text=current_base or ""),
+                        # Sonda de dependențe folosește și baza invalidă (referințele @color etc.),
+                        # chiar dacă generarea pornește de la zero.
+                        context=self._context_for(rel, deps, probe_text=current_base or (initial_code or "")),
                         project_map=pmap,
                         on_need_file=self._read_requested_file,
                         on_ask_gemini=lambda q: self._ask_gemini_hint(rel, q, step["requirements"]),
                         previous_code=current_base, feedback=feedback,
                         on_token=self._on_token, cancel=self.cancel,
-                        contract=contract, attempt=attempt,
+                        contract=contract, attempt=attempt, force_full=force_full,
                     )
                 except IdenticalCodeError as exc:
                     self._flush()
@@ -1064,10 +1285,24 @@ class PipelineWorker(QThread):
                             self.project_type,
                             self.cancel,
                         )
-                        feedback = (
-                            "MANDATORY REFERENCE FIX FROM ARCHITECT (apply these exact changes using SEARCH/REPLACE):\n"
-                            f"{ref_fix}"
-                        )
+                        # Gemini poate răspunde cu plic JSON (content complet) sau patch clasic.
+                        # Doar plicul JSON se transformă în rescriere completă exactă; patch-ul
+                        # clasic rămâne feedback SEARCH/REPLACE pentru Qwen, ca până acum.
+                        parsed_fix = parse_escalation_response(ref_fix, rel=rel, base_code=current_base)
+                        if (escalation_json_content(ref_fix)
+                                and parsed_fix.strip() and parsed_fix != current_base
+                                and sanity_problem(parsed_fix, rel) is None):
+                            force_full = True
+                            feedback = (
+                                "MANDATORY: The architect provided the complete corrected file below. "
+                                "Return it EXACTLY as the complete file content (no SEARCH/REPLACE blocks):\n"
+                                f"```\n{parsed_fix}\n```"
+                            )
+                        else:
+                            feedback = (
+                                "MANDATORY REFERENCE FIX FROM ARCHITECT (apply these exact changes using SEARCH/REPLACE):\n"
+                                f"{ref_fix}"
+                            )
                         continue
 
                     report = (
@@ -1097,6 +1332,16 @@ class PipelineWorker(QThread):
                     feedback = _build_clean_retry_feedback(
                         [f"Previous generation failed: {exc}. Write a shorter, simpler, complete version."], ""
                     )
+                    if attempt_patch_mode and _is_loop_or_truncation(str(exc)):
+                        patch_loop_failures += 1
+                        if patch_loop_failures >= 2 and not force_full:
+                            force_full = True
+                            self.console.emit(
+                                "⚠ Patch eșuat de 2 ori (buclă/trunchiere); trec la rescriere completă.")
+                            feedback += (
+                                "\nRewrite the COMPLETE file from scratch; "
+                                "do NOT output SEARCH/REPLACE blocks."
+                            )
                     continue
 
             self._flush()
@@ -1121,6 +1366,19 @@ class PipelineWorker(QThread):
                 _record_attempt_artifact(self.project_dir, rel, attempt, code, "rejected_sanity", prob, -1000)
                 _update_attempt_journal(self.project_dir, rel, rec, best_record)
                 feedback = _build_clean_retry_feedback([f"Sanity check failed: {prob}"], "")
+                if attempt_patch_mode and (
+                        getattr(self.qwen, "last_looped", False)
+                        or getattr(self.qwen, "last_truncated", False)
+                        or _is_loop_or_truncation(prob)):
+                    patch_loop_failures += 1
+                    if patch_loop_failures >= 2 and not force_full:
+                        force_full = True
+                        self.console.emit(
+                            "⚠ Patch eșuat de 2 ori (buclă/trunchiere); trec la rescriere completă.")
+                        feedback += (
+                            "\nRewrite the COMPLETE file from scratch; "
+                            "do NOT output SEARCH/REPLACE blocks."
+                        )
                 continue
 
             # Scriem candidatul atomic pentru a-l putea valida pe disc
@@ -1249,15 +1507,9 @@ class PipelineWorker(QThread):
         title = f"{rel} — escaladare Gemini"
         self.code_set.emit(title, "")
 
-        code = ""
-        if base_code:
-            try:
-                code = apply_patches(base_code, ref_fix, rel=rel)
-            except PatchError:
-                # Gemini a întors poate fișierul complet în loc de patch: îl acceptăm dacă trece sanity.
-                code = extract_code(ref_fix, rel=rel)
-        else:
-            code = extract_code(ref_fix, rel=rel)
+        # Răspunsul Gemini poate fi plic JSON cu `content` complet, JSON cu patch,
+        # patch SEARCH/REPLACE clasic sau cod complet — parserul tolerant le acoperă pe toate.
+        code = parse_escalation_response(ref_fix, rel=rel, base_code=base_code)
 
         prob = sanity_problem(code, rel) if code.strip() else "Corecția Gemini este goală."
         if prob:

@@ -1004,7 +1004,10 @@ Rules:
     def escalate_fix(self, rel: str, description: str, requirements: str, current_code: str,
                      issues: str, project_type: str,
                      cancel: Optional[threading.Event] = None) -> str:
-        """Generează blocurile SEARCH/REPLACE sau funcția corectată când Qwen se blochează pe cod identic."""
+        """Generează corecția de referință când Qwen se blochează (cod identic sau nicio versiune validă).
+
+        Răspunsul acceptat de parser (parse_escalation_response): fie blocuri
+        SEARCH/REPLACE, fie un obiect JSON cu câmpul `content` = fișierul complet corectat."""
         prompt = f"""The local model (Qwen) got stuck producing identical code and failed to fix `{rel}` ({project_type}).
 
 Role: {description}
@@ -1019,8 +1022,16 @@ Current file content:
 {_clip_middle(current_code, 18000)}
 ```
 
-Task: Provide ONLY the exact corrected function(s) or SEARCH/REPLACE block(s) needed to fix the listed issues.
-Do NOT rewrite unrelated parts of the file. Reply in ENGLISH with concise technical code blocks only."""
+Task: Fix the listed issues. Reply in ENGLISH using EXACTLY ONE of these two formats:
+(A) SEARCH/REPLACE block(s) that fix the listed issues without rewriting unrelated parts:
+<<<<<<< SEARCH
+<exact existing lines>
+=======
+<replacement lines>
+>>>>>>> REPLACE
+(B) A JSON object with the COMPLETE corrected file content:
+{{"status": "FIXED", "file_path": "{rel}", "content": "<complete corrected file content>"}}
+Use format (B) when the current file content above is empty, invalid, or the fix requires rewriting most of the file. Use format (A) for small, targeted fixes. Do NOT add prose outside the chosen format."""
         return self._generate(prompt, json_mode=False, use_history=False, cancel=cancel)
 
 # ----- review vizual (Vision) ------------------------------------------ #
@@ -1075,7 +1086,7 @@ Rules (mandatory):
 NEED_FILE: path/to/file.ext
 - You may also request a single symbol like:
 NEED_FILE: path/to/file.ext:SymbolName
-- Use at most 4 such request lines. Do NOT ask for files already provided.
+- Use at most 4 such request lines. Do NOT ask for files already provided. Put NEED_FILE lines FIRST, before any code.
 - If the contract itself is ambiguous and no file can resolve it, output ONLY:
 ASK_GEMINI: <one precise question>
 - Output format: return ONLY the complete file code in one fenced code block. No explanations, no markdown prose outside the code block. Never output diffs, SEARCH/REPLACE blocks or partial files.
@@ -1110,6 +1121,29 @@ Rules:
 - Use ONLY names/signatures from the FILE CONTRACT, context, and peer signatures.
 - Keep every requirement R1, R2, ... for the batch symbols satisfied; write comments in Romanian, identifiers in English.
 - No explanations, no full-file rewrite."""
+
+QWEN_XML_SKELETON_SYSTEM = """You are an expert Android engineer creating the SKELETON of a large XML layout file.
+Rules:
+- Output ONLY the complete skeleton XML in one fenced code block.
+- The XML MUST be well-formed: one root element, every tag closed, xmlns:android declared on the root.
+- Use the root element named in the FILE CONTRACT / requirements (e.g. DrawerLayout); if none is named, use a vertical LinearLayout.
+- Include EVERY required view ID from the contract/requirements as a placeholder element with android:id="@+id/<id>", using a sensible element type (Toolbar, TextView, Button, EditText, ProgressBar, NavigationView, containers...).
+- Immediately BEFORE each placeholder element, put a section marker comment exactly like: <!-- SECTION: <id> -->
+- Keep placeholders minimal: layout_width/layout_height and the id only. Do NOT fill in texts, colors, or detailed styling yet.
+- Do NOT reference project resources (@color/, @string/, @dimen/, @style/) unless they appear in the provided context files. Standard Android attributes are fine.
+- Do NOT add IDs that are not required. Do NOT output SEARCH/REPLACE blocks or explanations.
+- If a required file is truly missing from the context, output ONLY lines like:
+NEED_FILE: path/to/file.ext
+- Put NEED_FILE lines FIRST, before any XML."""
+
+QWEN_XML_INCREMENT_SYSTEM = """You are an expert Android engineer FILLING the next assigned section(s) of an existing XML layout skeleton.
+Rules:
+- Fill ONLY the section(s) listed in the CURRENT BATCH (view IDs). Each section is marked in the file by a comment <!-- SECTION: <id> --> followed by a placeholder element.
+- Output ONLY SEARCH/REPLACE blocks that replace the marker comment + placeholder element of the assigned section(s) with the complete, real element(s) for those IDs.
+- SEARCH blocks must copy the existing marker + placeholder lines exactly, starting at line start, preserving indentation.
+- The result MUST stay well-formed XML: every tag closed, attributes quoted, android:id="@+id/<id>" kept exact for the assigned IDs.
+- Use ONLY IDs, resources, and names from the FILE CONTRACT, the context files, and the peer signatures. Do NOT invent @color/@string/@dimen/@style references that are not in the context; prefer standard Android attributes and literal values when unsure.
+- Do NOT touch other sections, the root element, or unrelated code. No explanations, no full-file rewrite."""
 
 QWEN_GRADLE_FIX_SYSTEM = """You are an expert Android (Kotlin/Gradle/XML) engineer fixing compiler errors in ONE file.
 Rules:
@@ -1185,7 +1219,7 @@ Rules (mandatory):
 NEED_FILE: path/to/file.ext
 - You may also request a single symbol like:
 NEED_FILE: path/to/file.ext:SymbolName
-- Use at most 4 such request lines. Do NOT ask for files already provided.
+- Use at most 4 such request lines. Do NOT ask for files already provided. Put NEED_FILE lines FIRST, before any SEARCH/REPLACE blocks.
 - If the fix is impossible without clarification, output ONLY:
 ASK_GEMINI: <one precise question>
 - No explanations, no full-file rewrite, no markdown prose outside SEARCH/REPLACE blocks.
@@ -1288,28 +1322,120 @@ _NEED_FILE_RE = re.compile(r"^\s*NEED_FILE:\s*([^\n\r`]+)", re.I)
 _ASK_GEMINI_RE = re.compile(r"^\s*ASK_GEMINI:\s*(.+)", re.I | re.S)
 
 
+def _parse_need_requests(lines: list[str]) -> list[str]:
+    """Extrage cererile NEED_FILE din liniile date (max 4, fără duplicate, căi normalizate)."""
+    out: list[str] = []
+    for line in lines:
+        for match in re.finditer(r"NEED_FILE:\s*([^\n\r]+)", line):
+            # Cererea mixtă poate lipi un fence de cale (colors.xml```xml): tăiem la fence.
+            captured = match.group(1).split("```")[0]
+            for part in captured.split(","):
+                req = part.strip().strip("`'\"")
+                if not req:
+                    continue
+                path_part, sep, symbol = req.partition(":")
+                norm = normalize_rel(path_part)
+                if not norm:
+                    continue
+                symbol = symbol.strip() if sep else ""
+                normalized = f"{norm}:{symbol}" if symbol and re.fullmatch(r"[\w$]+", symbol) else norm
+                if normalized not in out:
+                    out.append(normalized)
+    return out[:4]
+
+
 def parse_need_files(raw: str) -> list[str]:
     """Returnează cererile `NEED_FILE: a.py, b.py:ClassName` (max 4, fără duplicate).
 
-    Un răspuns cu bloc de cod fenced este cod, nu o cerere — îl ignorăm, ca un
-    fișier generat care conține literalul `NEED_FILE:` să nu declanșeze cereri false."""
-    if not raw or "```" in raw:
+    Cererile mixte sunt onorate: dacă răspunsul ÎNCEPE cu linii `NEED_FILE:`
+    (înainte de orice cod/fence), cererile se returnează chiar dacă urmează cod —
+    modelul a cerut legitim un fișier, iar generarea reîncepe cu fișierul primit.
+    Un `NEED_FILE:` apărut în mijlocul codului (după un fence sau după cod) NU e o
+    cerere: răspunsul e cod, ca un fișier generat care conține literalul
+    `NEED_FILE:` să nu declanșeze cereri false."""
+    if not raw:
         return []
-    out: list[str] = []
-    for match in re.finditer(r"NEED_FILE:\s*([^\n]+)", raw):
-        for part in match.group(1).split(","):
-            req = part.strip().strip("`'\"")
-            if not req:
-                continue
-            path_part, sep, symbol = req.partition(":")
-            norm = normalize_rel(path_part)
-            if not norm:
-                continue
-            symbol = symbol.strip() if sep else ""
-            normalized = f"{norm}:{symbol}" if symbol and re.fullmatch(r"[\w$]+", symbol) else norm
-            if normalized not in out:
-                out.append(normalized)
-    return out[:4]
+    lines = raw.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    leading: list[str] = []
+    for line in lines:
+        if not line.strip():
+            continue  # linii goale de la început / între cereri
+        if _NEED_FILE_RE.match(line):
+            leading.append(line)
+            continue
+        break  # primul conținut non-cerere: de aici încolo e cod
+    if leading:
+        return _parse_need_requests(leading)
+    if "```" in raw:
+        return []
+    return _parse_need_requests(lines)
+
+def _escalation_json_content(raw: str) -> Optional[str]:
+    """Conținutul complet de fișier dintr-un plic JSON de escaladare (câmpul `content`), dacă există."""
+    data = _extract_json_object(raw)
+    if not data:
+        return None
+    for key in ("content", "code", "file_content", "full_code"):
+        value = data.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return None
+
+
+def escalation_json_content(raw: str) -> Optional[str]:
+    """Variantă publică: conținutul complet dintr-un plic JSON de escaladare, dacă există."""
+    return _escalation_json_content(raw)
+
+
+def _escalation_patch_text(data: dict[str, Any]) -> Optional[str]:
+    """Textul de patch dintr-un plic JSON (`patch`/`patches`: string sau listă de blocuri/obiecte)."""
+    patch = data.get("patch") or data.get("patches") or data.get("patch_blocks")
+    if isinstance(patch, str) and patch.strip():
+        return patch
+    if isinstance(patch, list):
+        blocks: list[str] = []
+        for item in patch:
+            if isinstance(item, str) and item.strip():
+                blocks.append(item)
+            elif isinstance(item, dict):
+                search = item.get("search") or item.get("old") or item.get("find") or ""
+                replace = item.get("replace") or item.get("new") or item.get("replacement") or ""
+                if isinstance(search, str) and search:
+                    blocks.append(
+                        f"<<<<<<< SEARCH\n{search}\n=======\n{replace}\n>>>>>>> REPLACE")
+        return "\n".join(blocks) or None
+    return None
+
+
+def parse_escalation_response(raw: str, rel: str = "", base_code: str = "") -> str:
+    """Parsează tolerant răspunsul de escaladare Gemini în codul candidat.
+
+    Formate acceptate (în ordinea priorității):
+    (a) plic JSON (cu sau fără fence ```json) cu câmp `content` = fișierul complet;
+    (b) plic JSON cu câmp `patch`/`patches` (string SEARCH/REPLACE sau listă);
+    (c) comportamentul clasic: patch SEARCH/REPLACE peste `base_code`, altfel cod complet.
+    Codul întors trece oricum prin sanity/validare/review la apelant."""
+    raw = raw or ""
+    data = _extract_json_object(raw)
+    if data:
+        content = _escalation_json_content(raw)
+        if content:
+            return extract_code(content, rel=rel) if "```" in content else sanitize_code_output(content, rel)
+        patch_text = _escalation_patch_text(data)
+        if patch_text:
+            if base_code:
+                try:
+                    return apply_patches(base_code, patch_text, rel=rel)
+                except PatchError:
+                    return extract_code(patch_text, rel=rel)
+            return extract_code(patch_text, rel=rel)
+    if base_code:
+        try:
+            return apply_patches(base_code, raw, rel=rel)
+        except PatchError:
+            return extract_code(raw, rel=rel)
+    return extract_code(raw, rel=rel)
+
 
 def parse_ask_gemini(raw: str) -> Optional[str]:
     """Returnează întrebarea dacă Qwen a răspuns cu `ASK_GEMINI: ...`, altfel None."""
@@ -1633,8 +1759,13 @@ class QwenWorker:
                    on_token: Optional[Callable[[str], None]] = None,
                    cancel: Optional[threading.Event] = None,
                    contract: Optional[dict] = None,
-                   attempt: int = 1) -> str:
-        """Generează conținutul unui fișier, cu suport pentru NEED_FILE multiplu și ASK_GEMINI."""
+                   attempt: int = 1,
+                   force_full: bool = False) -> str:
+        """Generează conținutul unui fișier, cu suport pentru NEED_FILE multiplu și ASK_GEMINI.
+
+        Cu force_full=True, modul patch e dezactivat: modelul rescrie fișierul
+        complet (plafon mare de tokeni) chiar dacă există o versiune anterioară —
+        folosit după eșecuri repetate de patch (bucle/trunchieri)."""
         ctx = dict(context or {})
         unavailable: set[str] = set()
         current_feedback = feedback or ""
@@ -1652,9 +1783,10 @@ class QwenWorker:
                 current_feedback or None,
                 allow_need_file=allow_need,
                 allow_ask_gemini=allow_ask,
+                force_full=force_full,
                 contract=contract,
             )
-            is_patch = use_patch_mode(previous_code)
+            is_patch = use_patch_mode(previous_code) and not force_full
             model = self._pick_model(
                 is_patch=is_patch, attempt=attempt,
                 estimated_lines=_estimated_lines(contract, previous_code),
@@ -1705,7 +1837,7 @@ class QwenWorker:
         if self.last_truncated:
             raise AgentError("Răspunsul Qwen a fost trunchiat (limită num_predict atinsă).")
 
-        if use_patch_mode(previous_code):
+        if use_patch_mode(previous_code) and not force_full:
             try:
                 code = apply_patches(previous_code, raw, rel=rel)
             except PatchError as exc:
@@ -1754,7 +1886,8 @@ class QwenWorker:
         for _ in range(8):  # maxim 4 runde NEED_FILE + 2 runde ASK_GEMINI + generarea finală
             allow_need = (on_need_file is not None) and (file_asks < 4)
             allow_ask = (on_ask_gemini is not None) and (gemini_asks < 2)
-            system = QWEN_SKELETON_SYSTEM
+            # Layout-urile XML primesc schelet XML (rădăcină + marcaje de secțiune), nu schelet de cod.
+            system = QWEN_XML_SKELETON_SYSTEM if rel.lower().endswith(".xml") else QWEN_SKELETON_SYSTEM
             if not allow_need:
                 system = "\n".join(line for line in system.splitlines() if "NEED_FILE:" not in line)
             if not allow_ask:
@@ -1858,6 +1991,54 @@ Return ONLY SEARCH/REPLACE blocks replacing the placeholder bodies of the CURREN
         code = apply_patches(current_code, raw, rel=rel)
         if sanitize_code_output(code, rel) == sanitize_code_output(current_code, rel):
             raise IdenticalCodeError(f"Incrementul nu a modificat nimic în `{rel}`.")
+        return code
+
+    def implement_xml_section(self, rel: str, batch: list[str], current_code: str, project_type: str,
+                              project_files: Optional[list[str]] = None,
+                              context: Optional[dict[str, str]] = None,
+                              project_map: Optional[str] = None,
+                              contract: Optional[dict] = None,
+                              feedback: Optional[str] = None,
+                              on_token: Optional[Callable[[str], None]] = None,
+                              cancel: Optional[threading.Event] = None,
+                              attempt: int = 1) -> str:
+        """Umple secțiunile XML asignate (ID-uri) prin patch SEARCH/REPLACE pe marcajele SECTION."""
+        contract_text = format_contract_compact(contract) if contract else ""
+        batch_text = "\n".join(f"  - {b}" for b in batch)
+        feedback_text = f"\nFixes to apply:\n{feedback}\n" if feedback else ""
+        files_text = ", ".join(project_files or []) or "(none)"
+        prompt = f"""Fill the CURRENT BATCH of sections in the Android layout `{rel}` ({project_type}).
+
+{contract_text}
+
+CURRENT BATCH (fill ONLY these view IDs):
+{batch_text}
+{feedback_text}
+Project files: {files_text}
+Peer signatures:
+{_clip(project_map or "", 2500) or "(none)"}
+
+Context files:
+{_format_context(context or {})}
+
+Current file:
+```
+{_clip_middle(current_code, 18000)}
+```
+
+Return ONLY SEARCH/REPLACE blocks replacing the <!-- SECTION: <id> --> marker + placeholder element of the CURRENT BATCH sections with the complete real elements. Keep the XML well-formed."""
+        model = self._pick_model(
+            is_patch=True, attempt=attempt,
+            estimated_lines=len(current_code.splitlines()),
+            has_dependencies=bool(context),
+        )
+        raw = self.generate(QWEN_XML_INCREMENT_SYSTEM, prompt, on_token, cancel,
+                            model=model, **self._mode_kwargs(True))
+        if self.last_looped or self.last_truncated:
+            raise AgentError("Secțiune XML Qwen trunchiată sau intrată în buclă repetitivă.")
+        code = apply_patches(current_code, raw, rel=rel)
+        if sanitize_code_output(code, rel) == sanitize_code_output(current_code, rel):
+            raise IdenticalCodeError(f"Secțiunea XML nu a modificat nimic în `{rel}`.")
         return code
 
     # ----- reparație Gradle (Faza 3) --------------------------------------- #
