@@ -1330,13 +1330,18 @@ def list_ollama_models(base_url: str = OLLAMA_URL) -> list[str]:
 
 
 def select_worker_model(primary_model: str, installed_models: list[str], is_patch: bool,
-                        attempt: int, estimated_lines: int, has_dependencies: bool) -> str:
+                        attempt: int, estimated_lines: int, has_dependencies: bool,
+                        hybrid_enabled: bool = False) -> str:
     """Mod hibrid: modelul rapid (7B) doar pentru sarcini simple la prima încercare.
 
+    Hibridul e OPT-IN: fără hybrid_enabled=True (bifa utilizatorului), modelul
+    ales de utilizator din UI e respectat întotdeauna. Cu hibridul activat,
     7B e folosit exclusiv dacă e instalat local ȘI (patch pe fișier ≤120 de linii
     SAU fișier nou ≤60 de linii fără dependențe). Orice refacere (attempt ≥ 2),
     fișier mare sau cu dependențe rămâne pe modelul principal (corectitudinea bate viteza).
     """
+    if not hybrid_enabled:
+        return primary_model
     if attempt != 1:
         return primary_model
     installed = set(installed_models or [])
@@ -1370,11 +1375,14 @@ class QwenWorker:
     """Scrie cod prin Ollama, cu streaming live și suport pentru Stop."""
 
     def __init__(self, base_url: str = OLLAMA_URL, model: str = QWEN_MODEL, num_thread: int = 0,
-                 on_log: Optional[Callable[[str], None]] = None) -> None:
+                 on_log: Optional[Callable[[str], None]] = None,
+                 hybrid_enabled: bool = False) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.num_thread = num_thread
         self.on_log = on_log
+        # Hibridul (7B pentru sarcini simple) e opt-in: implicit modelul ales de utilizator e respectat mereu.
+        self.hybrid_enabled = hybrid_enabled
         self.last_truncated = False
         self.last_looped = False
         self._installed_cache: Optional[list[str]] = None  # None = încă neinterogat
@@ -1391,8 +1399,13 @@ class QwenWorker:
 
     def _pick_model(self, *, is_patch: bool, attempt: int, estimated_lines: int,
                     has_dependencies: bool) -> str:
+        if not getattr(self, "hybrid_enabled", False):
+            # Fără bifa utilizatorului, modelul selectat din UI e respectat întotdeauna
+            # (nici măcar nu interogăm Ollama pentru lista de modele).
+            return self.model
         model = select_worker_model(self.model, self._installed_models(), is_patch,
-                                    attempt, estimated_lines, has_dependencies)
+                                    attempt, estimated_lines, has_dependencies,
+                                    hybrid_enabled=True)
         if model != self.model and self.on_log is not None:
             self.on_log(
                 f"⚡ Model rapid {model} pentru sarcina simplă "
@@ -1424,7 +1437,7 @@ class QwenWorker:
     def unload(self) -> None:
         """Eliberează imediat modelele din memoria RAM/VRAM a Ollama (keep_alive: 0)."""
         models = {self.model}
-        if self._installed_cache and QWEN_FAST_MODEL in self._installed_cache:
+        if getattr(self, "hybrid_enabled", False) and self._installed_cache and QWEN_FAST_MODEL in self._installed_cache:
             models.add(QWEN_FAST_MODEL)
         for model in models:
             try:
