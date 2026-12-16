@@ -613,6 +613,15 @@ def check_syntax_only(project_dir: str | Path, rel: str, emit: Emit,
         return RunResult(False, "Eroare de compilare Java.", out)
     if suffix in (".js", ".ts"):
         return _validate_js(project_dir, rel, emit, cancel)
+    if suffix == ".xml":
+        try:
+            ET.parse(path)
+        except ET.ParseError as exc:
+            message = f"XML invalid în {rel}: {exc}"
+            emit(message)
+            return RunResult(False, "XML prost format.", message)
+        emit(f"✔ XML bine format: {rel}")
+        return RunResult(True, "XML bine format.")
     emit(f"✔ Salvat: {rel} (fără verificator de sintaxă pentru acest tip de fișier)")
     return RunResult(True, "Fișier salvat (fără verificator de sintaxă pentru acest tip).")
 
