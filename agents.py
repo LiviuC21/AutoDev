@@ -19,6 +19,7 @@ from config import (
 
 MAX_HISTORY_PAIRS = 8  # perechi (utilizator, Gemini) păstrate în conversație
 TRANSIENT_MARKERS = ("429", "500", "503", "unavailable", "resource_exhausted", "overloaded", "deadline")
+INVALID_KEY_MARKERS = ("api_key_invalid", "api key not valid", "invalid api key", "permission_denied", "403")
 
 
 class AgentError(RuntimeError):
@@ -134,13 +135,13 @@ def _format_files(contents: Optional[dict[str, str]]) -> str:
 # Gemini — Arhitect + Reviewer
 # --------------------------------------------------------------------------- #
 ARCHITECT_SYSTEM = """Ești Arhitectul software și Reviewer-ul unui sistem cu doi agenți.
-Un model local mic (Qwen2.5-Coder 7B) scrie codul, CÂTE UN FIȘIER PE RÂND, fără să vadă tot proiectul și
+Un model local mic (Qwen2.5-Coder) scrie codul, CÂTE UN FIȘIER PE RÂND, fără să vadă tot proiectul și
 cu un context foarte mic. De aceea:
 - împarți proiectul în fișiere mici, cu o singură responsabilitate (maximum ~120 de linii; dacă depășește, împarte în mai multe fișiere);
 - pentru fiecare fișier scrii cerințe foarte concrete: nume exacte de clase/funcții/metode, semnături,
   importuri dintre fișiere, formate de date, comportament, tratarea erorilor;
 - ordonezi fișierele astfel încât fiecare să importe doar fișiere scrise înaintea lui.
-Răspunzi în limba română în câmpurile `message` și `reply` (pentru utilizator), dar scrii ÎNTOTDEAUNA în limba ENGLEZĂ câmpurile `description`, `requirements` și notele de review `REFA` (pentru Qwen).O
+Răspunzi în limba română în câmpurile `message` și `reply` (pentru utilizator), dar scrii ÎNTOTDEAUNA în limba ENGLEZĂ câmpurile `description`, `requirements` și notele de review `REFA` (pentru Qwen).
 Proiecte Python: țintă Linux, Python 3.11+, rulează într-un .venv. Doar fișierul de intrare are blocul
 `if __name__ == "__main__":`; celelalte module trebuie să poată fi importate fără efecte secundare
 (fără input(), fără rețea, fără ferestre la import). Dacă folosești biblioteci externe, primul fișier din plan
@@ -216,6 +217,7 @@ class GeminiArchitect:
 
         self.api_keys: list[str] = keys
         self.key_index: int = 0
+        self.preferred_model: str = model  # încercat mereu primul; fallback-ul nu îl suprascrie permanent
         self.client = genai.Client(api_key=self.api_keys[self.key_index])
         self.model = model
         self.history: list[tuple[str, str]] = []
@@ -233,6 +235,7 @@ class GeminiArchitect:
         while True:
             round_num += 1
             keys_count = len(self.api_keys)
+            invalid_keys: set[int] = set()
 
             for offset in range(keys_count):
                 current_idx = (self.key_index + offset) % keys_count
@@ -241,7 +244,7 @@ class GeminiArchitect:
                     if self.on_status:
                         self.on_status(f"🔑 Am trecut automat pe cheia Gemini #{self.key_index + 1}/{keys_count}")
 
-                models_to_try = [self.model] + [m for m in GEMINI_MODELS if m != self.model]
+                models_to_try = [self.preferred_model] + [m for m in GEMINI_MODELS if m != self.preferred_model]
                 for model_name in models_to_try:
                     _check_cancel(cancel)
                     try:
@@ -250,14 +253,21 @@ class GeminiArchitect:
                                 model=m, contents=contents, config=config),
                             cancel,
                         )
-                        if model_name != self.model and self.on_status:
+                        if model_name != self.preferred_model and self.on_status:
                             self.on_status(f"🔄 Gemini a trecut automat pe modelul: {model_name}")
-                        self.model = model_name
+                        self.model = model_name  # doar informativ; ordinea de încercare rămâne pe preferred_model
                         return (response.text or "").strip()
                     except Cancelled:
                         raise
                     except Exception as exc:  # noqa: BLE001
                         msg = str(exc).lower()
+                        if any(k in msg for k in INVALID_KEY_MARKERS):
+                            invalid_keys.add(self.key_index)
+                            if self.on_status:
+                                self.on_status(
+                                    f"⚠ Cheia Gemini #{self.key_index + 1} e invalidă/expirată; trec la următoarea cheie…"
+                                )
+                            break  # cheia e problema, nu modelul: trecem la cheia următoare
                         if any(k in msg for k in TRANSIENT_MARKERS):
                             if self.on_status:
                                 self.on_status(
@@ -265,6 +275,11 @@ class GeminiArchitect:
                                 )
                             continue
                         raise AgentError(f"Eroare Gemini ({model_name}): {exc}") from exc
+
+            if len(invalid_keys) >= keys_count:
+                raise AgentError(
+                    "Toate cheile Gemini sunt invalide sau expirate. Verifică cheile din Setări (Google AI Studio)."
+                )
 
             # Toate cheile și toate modelele au dat limită în runda curentă
             if round_num == 1:
@@ -565,8 +580,25 @@ Never output diffs, SEARCH/REPLACE blocks or partial files.
 _FENCE_RE = re.compile(r"```[ \t]*[\w+#.\-]*[ \t]*\n(.*?)```", re.S)
 
 
-def extract_code(text: str) -> str:
-    """Extrage curat codul dintr-un răspuns Qwen (tolerant la fence-uri lipsă sau netrminate)."""
+def sanitize_code_output(code: str, rel: str = "") -> str:
+    """Curăță reziduuri conversaționale și normalizări de final de linie fără a atinge indentarea."""
+    text = code.replace("\r\n", "\n").replace("\r", "\n")
+    lines = text.split("\n")
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if not rel.endswith(".md"):
+        if lines and lines[0].lstrip().startswith("```"):
+            lines.pop(0)
+        if lines and lines[-1].strip() == "```":
+            lines.pop()
+    cleaned = "\n".join(line.rstrip(" \t") for line in lines)
+    return (cleaned + "\n") if cleaned else ""
+
+
+def extract_code(text: str, rel: str = "") -> str:
+    """Extrage curat codul dintr-un răspuns Qwen (tolerant la fence-uri lipsă sau neterminate)."""
     text = text.replace("\r\n", "\n").strip("\n")
     stripped = text.strip()
     if stripped.startswith("```"):
@@ -586,7 +618,7 @@ def extract_code(text: str) -> str:
             code = rest[newline + 1:] if newline != -1 else ""
         else:
             code = text
-    return code.strip("\n") + "\n"
+    return sanitize_code_output(code, rel)
 
 QWEN_EDIT_SYSTEM = """You are an expert software engineer modifying an EXISTING file.
 DO NOT rewrite the whole file. Output ONLY one or more SEARCH/REPLACE blocks for the exact lines that must change:
@@ -610,10 +642,14 @@ _PATCH_RE = re.compile(
     re.S,
 )
 
-EDIT_MODE_MIN_LINES = 200  # sub prag, Qwen rescrie tot fișierul
+EDIT_MODE_MIN_LINES = 40  # patch ca regulă pentru orice fișier non-trivial; sub prag, Qwen rescrie tot fișierul
 
 class PatchError(Exception):
     """Patch SEARCH/REPLACE invalid sau periculos."""
+
+
+class IdenticalCodeError(AgentError):
+    """Muncitorul a returnat cod identic cu versiunea anterioară — necesită escaladare."""
 
 
 def use_patch_mode(previous_code: Optional[str]) -> bool:
@@ -621,23 +657,64 @@ def use_patch_mode(previous_code: Optional[str]) -> bool:
                 and len(previous_code.splitlines()) >= EDIT_MODE_MIN_LINES)
 
 
-def apply_patches(original: str, raw: str) -> str:
-    patches = list(dict.fromkeys(_PATCH_RE.findall(raw.replace("\r\n", "\n"))))  # dedup bucla
+def _find_lines_tolerant(orig_lines: list[str], search_lines: list[str]) -> Optional[tuple[int, int]]:
+    """Caută `search_lines` în `orig_lines` ignorând DOAR trailing whitespace, păstrând indentarea exactă.
+    Returnează (start_idx, end_idx) dacă există o potrivire unică, altfel None."""
+    if not search_lines:
+        return None
+    norm_search = [ln.rstrip(" \t") for ln in search_lines]
+    n = len(norm_search)
+    matches: list[int] = []
+    for i in range(len(orig_lines) - n + 1):
+        window = [orig_lines[j].rstrip(" \t") for j in range(i, i + n)]
+        if window == norm_search:
+            matches.append(i)
+    if len(matches) == 1:
+        return matches[0], matches[0] + n
+    return None
+
+
+def apply_patches(original: str, raw: str, rel: str = "") -> str:
+    norm_raw = raw.replace("\r\n", "\n")
+    patches = list(dict.fromkeys(_PATCH_RE.findall(norm_raw)))  # dedup bucla
     if not patches:
-        return extract_code(raw)
+        # Markere de patch prezente dar neparsabile: patch malformat, nu cădem tăcut pe extract_code.
+        if any(m in norm_raw for m in ("<<<<<<< SEARCH", ">>>>>>> REPLACE", "=======")):
+            raise PatchError("markere SEARCH/REPLACE malformate sau incomplete")
+        return extract_code(raw, rel)
+
     updated = original.replace("\r\n", "\n")
     for i, (search_block, replace_block) in enumerate(patches, 1):
         if not search_block.strip():
             raise PatchError(f"blocul {i}: SEARCH gol")
-        if search_block in updated:
-            updated = updated.replace(search_block, replace_block, 1)
-        elif search_block.strip() in updated:
-            updated = updated.replace(search_block.strip(), replace_block.strip(), 1)
-        else:
-            raise PatchError(f"blocul {i} nu se potrivește cu fișierul")
+
+        # 1. Potrivire exactă la început de linie (preferată; evită potriviri în mijlocul unei linii)
+        exact_starts = [
+            i for i in range(len(updated))
+            if updated.startswith(search_block, i) and (i == 0 or updated[i - 1] == "\n")
+        ]
+        if len(exact_starts) > 1:
+            raise PatchError(f"blocul {i}: SEARCH ambiguu (apare de mai multe ori)")
+        if len(exact_starts) == 1:
+            start = exact_starts[0]
+            updated = updated[:start] + replace_block + updated[start + len(search_block):]
+            continue
+
+        # 2. Potrivire tolerantă la trailing whitespace (indentarea Python rămâne intactă)
+        orig_lines = updated.split("\n")
+        search_lines = search_block.split("\n")
+        span = _find_lines_tolerant(orig_lines, search_lines)
+        if span is not None:
+            start, end = span
+            orig_lines[start:end] = replace_block.split("\n")
+            updated = "\n".join(orig_lines)
+            continue
+
+        raise PatchError(f"blocul {i} nu se potrivește unic cu fișierul")
+
     if len(original) > 400 and len(updated.strip()) < 0.5 * len(original.strip()):
         raise PatchError("patch-ul șterge peste jumătate din fișier")
-    return updated.strip("\n") + "\n"
+    return sanitize_code_output(updated, rel)
 
 def sanity_problem(code: str, rel: str = "") -> Optional[str]:
     """Verifică rapid dacă codul generat are erori evidente de structură."""
@@ -774,7 +851,10 @@ class QwenWorker:
             label = ("Current version of the file:" if is_edit else
                      "Previous version (faulty). Rewrite the WHOLE file from scratch and fix the issues. "
                      "Do NOT output a diff or SEARCH/REPLACE blocks:")
-            previous_text = f"\n{label}\n```\n" + _clip_middle(previous_code, max(500, int(budget * 0.5))) + "\n```\n"
+            # Fișierul curent întreg cât timp încape în 75% din bugetul rămas (esențial pentru patch).
+            prev_limit = max(1000, int(budget * 0.75))
+            prev_body = previous_code if len(previous_code) <= prev_limit else _clip_middle(previous_code, prev_limit)
+            previous_text = f"\n{label}\n```\n{prev_body}\n```\n"
             budget -= len(previous_text)
         context_text = ""
         for path, code in (context or {}).items():
@@ -946,18 +1026,32 @@ class QwenWorker:
 
         if parse_need_files(raw) or parse_ask_gemini(raw):
             raise AgentError("Qwen nu a generat cod după clarificări.")
+        if self.last_looped:
+            raise AgentError("Qwen a intrat în buclă repetitivă în timpul generării.")
+        if self.last_truncated:
+            raise AgentError("Răspunsul Qwen a fost trunchiat (limită num_predict atinsă).")
 
         if use_patch_mode(previous_code):
             try:
-                code = apply_patches(previous_code, raw)
+                code = apply_patches(previous_code, raw, rel=rel)
             except PatchError as exc:
-                note = f"{current_feedback}\nThe SEARCH/REPLACE attempt failed ({exc}). Return the complete file instead.".strip()
+                note = (
+                    f"{current_feedback}\n"
+                    f"The SEARCH/REPLACE attempt failed ({exc}). Return the complete file instead."
+                ).strip()
                 system, prompt = self.build_prompt(
                     rel, description, requirements, project_type, project_files, ctx, project_map,
                     previous_code, note, allow_need_file=False, allow_ask_gemini=False, force_full=True)
-                code = extract_code(self.generate(system, prompt, on_token, cancel))
+                fallback_raw = self.generate(system, prompt, on_token, cancel)
+                if self.last_looped or self.last_truncated:
+                    raise AgentError("Generarea completă de rezervă a fost trunchiată sau a intrat în buclă.")
+                code = extract_code(fallback_raw, rel=rel)
         else:
-            code = extract_code(raw)
+            code = extract_code(raw, rel=rel)
         if not code.strip():
             raise AgentError("Qwen a returnat un răspuns gol.")
+        if previous_code and sanitize_code_output(code, rel) == sanitize_code_output(previous_code, rel):
+            raise IdenticalCodeError(
+                f"Qwen a produs cod identic cu versiunea anterioară pentru `{rel}`."
+            )
         return code

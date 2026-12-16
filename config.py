@@ -22,7 +22,7 @@ QWEN_MODEL = "qwen2.5-coder:14b"
 QWEN_NUM_THREAD = 6                # 0 = auto (toate thread-urile); 4-6 ține laptopul mai rece
 QWEN_NUM_CTX = 8192
 QWEN_NUM_PREDICT = 4096            # tokeni maximi generați de Qwen per fișier
-QWEN_PROMPT_CHAR_BUDGET = 12000    # ~3500 tokeni de prompt, restul rămâne pentru răspuns
+QWEN_PROMPT_CHAR_BUDGET = 22000    # ~5500-6000 tokeni de prompt, încadrat sigur în QWEN_NUM_CTX = 8192
 MAX_ATTEMPTS = 5                   # încercări per fișier
 RUN_TIMEOUT = 10                   # secunde de rulare pentru testul unui fișier Python
 
