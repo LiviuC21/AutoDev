@@ -560,6 +560,162 @@ def validate_file(project_type: str, project_dir: str | Path, rel: str, entry_fi
     emit(f"✔ Salvat: {rel} (fără verificare automată pentru acest tip de fișier)")
     return RunResult(True, "Fișier salvat (fără verificare automată pentru acest tip).")
 
+
+def check_syntax_only(project_dir: str | Path, rel: str, emit: Emit,
+                      cancel: Optional[threading.Event] = None) -> RunResult:
+    """Verificare DOAR de sintaxă/compilare, fără rulare — pentru scheletele cu placeholder-e (Faza 3).
+
+    Python: compile() + import check (sigur și pentru entry: garda __main__ nu rulează la import).
+    C++: g++ -fsyntax-only pe fișier. Java: javac compile-only. JS/TS: node --check.
+    Kotlin și restul: fără verificator local -> OK (sărit)."""
+    path = safe_join(project_dir, rel)
+    suffix = path.suffix.lower()
+    if suffix == ".py":
+        source = path.read_text(encoding="utf-8", errors="replace")
+        try:
+            compile(source, str(path), "exec")
+        except SyntaxError as exc:
+            message = f"SyntaxError în {rel}, linia {exc.lineno}: {exc.msg}\n{(exc.text or '').rstrip()}"
+            emit(message)
+            return RunResult(False, "Eroare de sintaxă.", message)
+        emit(f"✔ Sintaxă validă: {rel}")
+        return _check_import(project_dir, rel, emit, cancel)
+    if suffix in CPP_SOURCE_EXTS or suffix in CPP_HEADER_EXTS:
+        if not shutil.which("g++"):
+            emit("⚠ g++ nu este instalat — sar peste verificarea de sintaxă C++.")
+            return RunResult(True, "Salvat (g++ lipsește).")
+        emit(f"▶ Verific sintaxa C++: {rel}")
+        rc, out, timed_out = stream_command(
+            ["g++", "-fsyntax-only", *CPP_FLAGS, rel], project_dir, emit, 90, cancel)
+        if timed_out:
+            return RunResult(False, "Verificarea de sintaxă C++ a depășit timpul.", out)
+        if rc == 0:
+            return RunResult(True, "Sintaxă C++ validă.", out)
+        return RunResult(False, "Eroare de compilare C++.", out)
+    if suffix == ".java":
+        if not shutil.which("javac"):
+            emit("⚠ javac (JDK) nu este instalat — sar peste verificarea Java.")
+            return RunResult(True, "Salvat (javac lipsește).")
+        out_dir = Path(project_dir) / ".build_java"
+        out_dir.mkdir(exist_ok=True)
+        emit(f"▶ Compilez Java (doar sintaxă): {rel}")
+        rc, out, timed_out = stream_command(
+            ["javac", "-encoding", "UTF-8", "-d", str(out_dir), "-sourcepath", ".", rel],
+            project_dir, emit, 90, cancel)
+        if timed_out:
+            return RunResult(False, "Compilarea Java a depășit timpul (90s).", out)
+        if rc == 0:
+            return RunResult(True, "Compilare Java reușită.", out)
+        return RunResult(False, "Eroare de compilare Java.", out)
+    if suffix in (".js", ".ts"):
+        return _validate_js(project_dir, rel, emit, cancel)
+    emit(f"✔ Salvat: {rel} (fără verificator de sintaxă pentru acest tip de fișier)")
+    return RunResult(True, "Fișier salvat (fără verificator de sintaxă pentru acest tip).")
+
+
+def _run_binary_probe(cmd: list[str], project_dir: str | Path, label: str, emit: Emit,
+                      cancel: Optional[threading.Event], timeout: int = 6,
+                      interactive_ok: bool = False) -> RunResult:
+    """Rulare de probă a unui binar compilat: timeout = OK (GUI/server), crash = eșec."""
+    emit(f"▶ Rulez {label} (timeout {timeout}s)")
+    rc, out, timed_out = stream_command(cmd, project_dir, emit, timeout, cancel)
+    if timed_out:
+        return RunResult(
+            True, f"Încă rulează după {timeout}s (GUI/server) fără crash → considerat funcțional; procesul a fost oprit.", out)
+    if rc < 0 or any(marker in out for marker in _CRASH_MARKERS):
+        return RunResult(False, f"Programul a crăpat la rulare (cod {rc}).", out)
+    if interactive_ok and ("NoSuchElementException" in out or "EOFError" in out):
+        return RunResult(True, "Programul cere input interactiv (stdin gol în test) → considerat funcțional.", out)
+    if rc == 0:
+        return RunResult(True, "Rulare reușită (cod de ieșire 0).", out)
+    return RunResult(False, f"Programul a ieșit cu codul {rc} la rulare.", out)
+
+
+def run_final_project_check(project_type: str, project_dir: str | Path, entry_file: str,
+                            emit: Emit, cancel: Optional[threading.Event] = None) -> RunResult:
+    """Verificarea finală cap-coadă a întregului proiect, per limbaj (Faza 3)."""
+    base = Path(project_dir)
+    emit(f"🏁 Rulez verificarea finală cap-coadă pentru proiect {project_type} …")
+    ptype = (project_type or "").strip()
+
+    if ptype == "Python":
+        if (base / "requirements.txt").is_file():
+            req_res = install_requirements(base, emit, cancel)
+            if not req_res.ok:
+                return req_res
+        entry = entry_file or ("main.py" if (base / "main.py").is_file() else "")
+        if not entry or not (base / entry).is_file():
+            return RunResult(False, "Lipsește fișierul principal Python (entry_file).")
+        return run_python_file(base, entry, emit, cancel, timeout=RUN_TIMEOUT)
+
+    if ptype == "C++":
+        if not shutil.which("g++"):
+            return RunResult(True, "g++ lipsește; sar peste verificarea finală C++.")
+        all_cpp = _collect_cpp_sources(base)
+        if not all_cpp:
+            return RunResult(False, "Nu există surse .cpp în proiect.")
+        build_dir = base / ".build_cpp"
+        build_dir.mkdir(exist_ok=True)
+        exe_name = "final_app.exe" if os.name == "nt" else "final_app"
+        exe_rel = f".build_cpp/{exe_name}"
+        emit(f"▶ Linking final C++ ({len(all_cpp)} fișiere) → {exe_rel}")
+        rc, out, timed_out = stream_command(
+            ["g++", *CPP_FLAGS, *all_cpp, "-o", exe_rel], base, emit, 90, cancel)
+        if timed_out:
+            return RunResult(False, "Linking-ul final C++ a depășit timpul (90s).", out)
+        if rc != 0:
+            return RunResult(False, "Linking-ul final C++ a eșuat.", out)
+        return _run_binary_probe([str(base / exe_rel)], base, exe_name, emit, cancel, timeout=6)
+
+    if ptype == "Java":
+        if not shutil.which("javac") or not shutil.which("java"):
+            return RunResult(True, "JDK lipsește; sar peste verificarea finală Java.")
+        java_files: list[str] = []
+        for root, dirs, files in os.walk(base):
+            dirs[:] = sorted(d for d in dirs if d not in IGNORED_DIRS)
+            for name in sorted(files):
+                if name.endswith(".java"):
+                    java_files.append(Path(root, name).relative_to(base).as_posix())
+        if not java_files:
+            return RunResult(False, "Nu există surse .java în proiect.")
+        out_dir = base / ".build_java"
+        out_dir.mkdir(exist_ok=True)
+        emit(f"▶ Compilare globală Java ({len(java_files)} fișiere)")
+        rc, out, timed_out = stream_command(
+            ["javac", "-encoding", "UTF-8", "-d", str(out_dir), *java_files], base, emit, 90, cancel)
+        if timed_out:
+            return RunResult(False, "Compilarea globală Java a depășit timpul (90s).", out)
+        if rc != 0:
+            return RunResult(False, "Compilarea globală Java a eșuat.", out)
+        entry = entry_file if entry_file and (base / entry_file).is_file() else ""
+        if not entry:
+            entry = "Main.java" if (base / "Main.java").is_file() else ""
+        if not entry:
+            for rel in java_files:
+                if "static void main" in (base / rel).read_text(encoding="utf-8", errors="replace"):
+                    entry = rel
+                    break
+        entry = entry or java_files[-1]
+        src = safe_join(base, entry).read_text(encoding="utf-8", errors="replace")
+        fqcn = _java_fqcn(src, entry)
+        return _run_binary_probe(["java", "-cp", str(out_dir), fqcn], base, fqcn, emit, cancel,
+                                 timeout=6, interactive_ok=True)
+
+    if ptype == "Web":
+        entry = entry_file or ("index.html" if (base / "index.html").is_file() else "")
+        if not entry or not (base / entry).is_file():
+            return RunResult(False, "Lipsește fișierul principal HTML (index.html).")
+        result = _check_web_dom_consistency(base, emit)
+        if not result.ok:
+            return result
+        return _validate_web_headless(base, emit, cancel)
+
+    if "android" in ptype.lower():
+        ok_b, out_b, _ = run_gradle_build(base, log=emit, cancel=cancel)
+        return RunResult(ok_b, "Build Android final OK." if ok_b else "Build Android final eșuat.", out_b)
+
+    return RunResult(True, "Verificare finală încheiată (fără verificator dedicat pentru acest tip).")
+
 ANDROID_SPEC_REL = ".autodev/android_spec.json"
 
 

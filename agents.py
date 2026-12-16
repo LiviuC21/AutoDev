@@ -228,8 +228,36 @@ def format_contract_compact(contract: Optional[dict]) -> str:
     return "\n".join(lines)
 
 
-def _topo_sort_steps(steps: list[dict[str, Any]], entry_file: str = "") -> list[dict[str, Any]]:
-    """Sortează topologic: dependențele întâi, entry_file ultimul. Ciclurile păstrează ordinea inițială."""
+def _android_layer_rank(path: str) -> int:
+    """Ordinea straturilor Android: Gradle -> Manifest -> res -> data/model -> viewmodel -> ui."""
+    p = path.replace("\\", "/")
+    if p.endswith("settings.gradle.kts") or p.endswith("settings.gradle"):
+        return 0
+    if p.endswith("build.gradle.kts") or p.endswith("build.gradle"):
+        return 1
+    if p.endswith("AndroidManifest.xml"):
+        return 2
+    if "/res/values/" in p:
+        return 3
+    if "/res/" in p:
+        return 4
+    if "/data/" in p or "/model/" in p:
+        return 5
+    if "ViewModel" in p:
+        return 6
+    if "/ui/" in p or p.endswith("MainActivity.kt"):
+        return 7
+    return 5
+
+
+def _topo_sort_steps(steps: list[dict[str, Any]], entry_file: str = "",
+                     project_type: str = "") -> list[dict[str, Any]]:
+    """Sortează topologic: dependențele întâi, entry_file ultimul. Ciclurile păstrează ordinea inițială.
+
+    La Android, ordinea inițială urmează straturile (Gradle -> Manifest -> res -> data -> ui),
+    apoi graful `depends_on` rafinează ordinea."""
+    if "android" in (project_type or "").lower():
+        steps = sorted(steps, key=lambda s: (s["path"] == entry_file, _android_layer_rank(s["path"])))
     by_path = {s["path"]: s for s in steps}
     visited: set[str] = set()
     visiting: set[str] = set()
@@ -253,7 +281,7 @@ def _topo_sort_steps(steps: list[dict[str, Any]], entry_file: str = "") -> list[
     return ordered
 
 
-def _clean_steps(raw: Any, entry_file: str = "") -> list[dict[str, Any]]:
+def _clean_steps(raw: Any, entry_file: str = "", project_type: str = "") -> list[dict[str, Any]]:
     steps: list[dict[str, Any]] = []
     seen: set[str] = set()
     for item in raw or []:
@@ -275,20 +303,111 @@ def _clean_steps(raw: Any, entry_file: str = "") -> list[dict[str, Any]]:
             req_text = str(requirements_raw).strip() or "\n".join(
                 f"{r['id']}: {r['desc']}" for r in contract["requirements"]
             )
+        try:
+            estimated = int(item.get("estimated_lines") or 0)
+        except (TypeError, ValueError):
+            estimated = 0
         steps.append({
             "path": rel,
             "description": description,
             "requirements": req_text or description,
             "depends_on": deps,
             "contract": contract,
+            "estimated_lines": max(0, min(2000, estimated)),
         })
-    return _topo_sort_steps(steps, entry_file=entry_file)
+    return _topo_sort_steps(steps, entry_file=entry_file, project_type=project_type)
+
+
+# --------------------------------------------------------------------------- #
+# Android: fișa de proiect (android_spec.json) și constrângerile ei
+# --------------------------------------------------------------------------- #
+def normalize_android_spec(raw_spec: Any, fallback_name: str = "AutoDevApp") -> dict[str, Any]:
+    """Normalizează fișa Android a arhitectului: pachet, paradigmă UI, SDK și versiuni fixate."""
+    rs = raw_spec if isinstance(raw_spec, dict) else {}
+    folder = re.sub(r"[^A-Za-z0-9_]", "_", str(rs.get("app_name") or fallback_name)).lower()
+    if not folder or folder[0].isdigit():
+        folder = "app_" + folder
+    package = str(rs.get("package_name") or f"com.autodev.{folder}").strip()
+    ui_mode = str(rs.get("ui_mode") or "COMPOSE").strip().upper()
+    if ui_mode not in ("COMPOSE", "XML"):
+        ui_mode = "COMPOSE"
+
+    def _int_or(key: str, default: int) -> int:
+        try:
+            return int(rs.get(key) or default)
+        except (TypeError, ValueError):
+            return default
+
+    return {
+        "app_name": str(rs.get("app_name") or fallback_name),
+        "package_name": package,
+        "application_id": package,
+        "namespace": package,
+        "ui_mode": ui_mode,
+        "compile_sdk": _int_or("compile_sdk", 35),
+        "min_sdk": _int_or("min_sdk", 26),
+        "target_sdk": _int_or("target_sdk", 35),
+        "agp_version": str(rs.get("agp_version") or "8.7.2"),
+        "kotlin_version": str(rs.get("kotlin_version") or "2.0.21"),
+        "compose_bom": str(rs.get("compose_bom") or "2024.12.01"),
+        "dependencies": [str(d) for d in (rs.get("dependencies") or []) if str(d).strip()],
+    }
+
+
+def android_constraints_from_spec(spec: dict[str, Any]) -> list[str]:
+    """Constrângerile imuabile derivate din fișa Android (pachet, SDK, paradigmă UI unică)."""
+    pkg = spec.get("package_name", "")
+    mode = spec.get("ui_mode", "COMPOSE")
+    constraints = [
+        f"Android package/namespace/applicationId MUST be exactly {pkg} (or a subpackage).",
+        f"SDK: compileSdk={spec.get('compile_sdk')}, minSdk={spec.get('min_sdk')}, "
+        f"targetSdk={spec.get('target_sdk')}; AGP={spec.get('agp_version')}; Kotlin={spec.get('kotlin_version')}.",
+    ]
+    if mode == "COMPOSE":
+        constraints.append(
+            "UI_MODE=COMPOSE: use ComponentActivity + setContent {}; FORBIDDEN: res/layout/*.xml, "
+            "findViewById, ViewBinding, AppCompatActivity.")
+        constraints.append(f"Use Compose BOM {spec.get('compose_bom')} exactly; do not mix other Compose versions.")
+    else:
+        constraints.append(
+            "UI_MODE=XML: use AppCompatActivity + XML layouts/ViewBinding; "
+            "FORBIDDEN: androidx.compose.*, @Composable, composeOptions.")
+    return constraints
+
+
+def inject_android_constraints(steps: list[dict], spec: dict[str, Any]) -> list[dict]:
+    """Adaugă constrângerile din fișa Android în contractul fiecărui pas (fără duplicate)."""
+    extra = android_constraints_from_spec(spec)
+    for step in steps or []:
+        contract = step.get("contract")
+        if isinstance(contract, dict):
+            current = list(contract.get("constraints") or [])
+            for item in extra:
+                if item not in current:
+                    current.append(item)
+            contract["constraints"] = current
+    return steps
 
 
 def _format_files(contents: Optional[dict[str, str]]) -> str:
     if not contents:
         return "(niciun conținut disponibil)"
     return "\n\n".join(f"### {rel}\n```\n{code}\n```" for rel, code in contents.items())
+
+
+def _format_context(context: dict[str, str]) -> str:
+    """Contextul de fișiere pentru prompturile incrementale/Gradle (buget per fișier)."""
+    if not context:
+        return "(none)"
+    parts: list[str] = []
+    budget_left = 12000
+    for path, code in context.items():
+        if budget_left < 400:
+            break
+        chunk = f"Other project file {path}:\n```\n{_clip(code, max(400, min(12000, budget_left - 100)))}\n```"
+        parts.append(chunk)
+        budget_left -= len(chunk)
+    return "\n\n".join(parts)
 
 
 # --------------------------------------------------------------------------- #
@@ -313,7 +432,11 @@ Reguli obligatorii de planificare:
   bază înaintea main; pentru Web, CSS/JS/assets înaintea index.html; pentru Android:
   Gradle -> Manifest -> res/values -> data/model -> viewmodel -> ui.
 - Pentru Android: fixezi o singură paradigmă UI (COMPOSE sau XML, niciodată amestecate), un singur
-  package_name/applicationId și versiuni SDK/AGP/Kotlin consistente în toate fișierele.
+  package_name/applicationId și versiuni SDK/AGP/Kotlin consistente în toate fișierele. La planificare
+  completezi OBLIGATORIU câmpul `android_spec` complet (app_name, package_name, ui_mode, SDK-uri,
+  versiuni AGP/Kotlin/Compose BOM, dependențe) — devine fișa imuabilă a proiectului.
+- Pentru FIECARE fișier estimezi `estimated_lines` (numărul aproximativ de linii al fișierului final);
+  fișierele mari (>100 de linii) vor fi generate incremental, în pași mici.
 - Răspunzi în limba română în câmpurile `message`, `reply` și `summary` (pentru utilizator), dar scrii
   ÎNTOTDEAUNA în limba ENGLEZĂ câmpurile `description`, `requirements` și toate câmpurile contractului
   (purpose, exports, desc, constraints) — sunt pentru Qwen.
@@ -342,6 +465,7 @@ _STEP_SCHEMA = """{
       "description": "rolul fișierului într-o frază (în engleză)",
       "requirements": "rezumat text al cerințelor, în engleză (pentru compatibilitate)",
       "depends_on": ["alte/fișiere/din/proiect de care depinde"],
+      "estimated_lines": 80,
       "contract": {
         "purpose": "scopul fișierului într-o frază (în engleză)",
         "exports": ["semnătura exactă 1", "semnătura exactă 2"],
@@ -353,9 +477,23 @@ _STEP_SCHEMA = """{
       }
     }"""
 
+ANDROID_SPEC_SCHEMA_SNIPPET = """{
+    "app_name": "NumeApp",
+    "package_name": "com.autodev.numeapp",
+    "ui_mode": "COMPOSE",
+    "compile_sdk": 35,
+    "min_sdk": 26,
+    "target_sdk": 35,
+    "agp_version": "8.7.2",
+    "kotlin_version": "2.0.21",
+    "compose_bom": "2024.12.01",
+    "dependencies": ["androidx.activity:activity-compose:1.9.3"]
+  }"""
+
 PLAN_SCHEMA = """{
   "message": "scurt răspuns pentru utilizator (2-4 propoziții): ce vei construi",
   "entry_file": "calea fișierului de intrare (Python: ex. main.py; Android: activitatea principală)",
+  "android_spec": """ + ANDROID_SPEC_SCHEMA_SNIPPET + """,
   "files": [
     """ + _STEP_SCHEMA + """
   ]
@@ -384,6 +522,14 @@ QUESTIONNAIRE_SCHEMA = """{
 AUDIT_SCHEMA = """{
   "ok": true,
   "summary": "scurt rezumat în română al verificării globale (1-3 propoziții)",
+  "contract_audit": [
+    {
+      "file": "cale/fisier.ext",
+      "status": "PASS",
+      "missing_exports": [],
+      "unmet_requirements": []
+    }
+  ],
   "tasks": [
     """ + _STEP_SCHEMA + """
   ]
@@ -648,7 +794,7 @@ Răspunde DOAR cu JSON valid, exact în această schemă:
 {PLAN_SCHEMA}"""
         data = self._json_call(prompt, use_history=False, cancel=cancel)
         entry = normalize_rel(str(data.get("entry_file", "")))
-        steps = _clean_steps(data.get("files"), entry_file=entry)
+        steps = _clean_steps(data.get("files"), entry_file=entry, project_type=project_type)
         if not steps:
             raise AgentError("Planul primit de la Gemini nu conține niciun fișier.")
         paths = {s["path"] for s in steps}
@@ -656,10 +802,15 @@ Răspunde DOAR cu JSON valid, exact în această schemă:
         if project_type == "Python" and entry not in known:
             python_files = [s["path"] for s in steps if s["path"].endswith(".py")]
             entry = "main.py" if "main.py" in paths else (python_files[-1] if python_files else "")
-            steps = _topo_sort_steps(steps, entry_file=entry)
+            steps = _topo_sort_steps(steps, entry_file=entry, project_type=project_type)
         message = str(data.get("message", "")).strip() or "Planul este gata, încep implementarea."
         self._remember(requirements, message)
-        return {"message": message, "entry_file": entry, "files": steps}
+        result: dict[str, Any] = {"message": message, "entry_file": entry, "files": steps}
+        if "android" in project_type.lower():
+            # Fișa Android normalizată; app.py o împacă cu pachetul matriței pregătite
+            # și abia apoi injectează constrângerile în contracte (o singură dată, cu pachetul final).
+            result["android_spec"] = normalize_android_spec(data.get("android_spec"))
+        return result
 
     # ----- chestionar de clarificare --------------------------------------- #
     def clarify(self, requirements: str, project_type: str,
@@ -765,7 +916,7 @@ Răspunde DOAR cu JSON valid, exact în această schemă:
         data = self._json_call(prompt, use_history=True, cancel=cancel)
         reply = str(data.get("reply", "")).strip() or "Am înțeles."
         entry = normalize_rel(str(data.get("entry_file", "")))
-        tasks = _clean_steps(data.get("tasks"), entry_file=entry)
+        tasks = _clean_steps(data.get("tasks"), entry_file=entry, project_type=project_type)
         self._remember(message, reply)
         return {"reply": reply, "entry_file": entry, "tasks": tasks}
 
@@ -773,9 +924,21 @@ Răspunde DOAR cu JSON valid, exact în această schemă:
     # ----- audit final global ---------------------------------------------- #
     def audit(self, goal: str, project_type: str, files: list[str],
               contents: Optional[dict[str, str]] = None,
-              cancel: Optional[threading.Event] = None) -> dict[str, Any]:
-        """Verifică global întreg proiectul după finalizare. Returnează {"ok", "summary", "tasks"}."""
+              cancel: Optional[threading.Event] = None,
+              contracts: Optional[dict[str, dict[str, Any]]] = None) -> dict[str, Any]:
+        """Audit global pe contracte: fiecare fișier contra fișei lui + integrarea dintre fișiere.
+
+        Returnează {"ok", "summary", "tasks"}; `ok` doar dacă nu există task-uri și
+        niciun contract picat în matricea `contract_audit`."""
         listing = "\n".join(f"- {f}" for f in files) or "(niciun fișier)"
+        contracts_block = ""
+        if contracts:
+            rendered = [format_contract_compact(c) for c in contracts.values() if c]
+            if rendered:
+                contracts_block = (
+                    "\n\nFișe-contract salvate (verifică FIECARE fișier contra fișei lui):\n"
+                    + "\n---\n".join(rendered)
+                )
         prompt = f"""Proiectul ({project_type}) tocmai a fost generat. Fă un AUDIT FINAL amănunțit pe tot proiectul.
 
 Cerința inițială a utilizatorului:
@@ -783,26 +946,37 @@ Cerința inițială a utilizatorului:
 
 Fișierele proiectului:
 {listing}
+{contracts_block}
 
 Conținutul fișierelor:
 {_format_files(contents)}
 
 Verifică strict:
-1. Toate importurile și apelurile dintre fișiere se potrivesc exact (nume de clase, funcții, argumente, rute)?
-2. Lipsește vreo funcționalitate importantă cerută de utilizator?
-3. Există fișiere incomplete, placeholdere (`TODO`, `pass`) sau bug-uri evidente de integrare?
+1. Fiecare fișier își respectă fișa-contract: toate exporturile (semnături exacte) există și toate
+   cerințele R1..Rn sunt îndeplinite? Completează `contract_audit` pentru FIECARE fișier cu contract
+   (status PASS/FAIL, missing_exports, unmet_requirements).
+2. Toate importurile și apelurile dintre fișiere se potrivesc exact (nume de clase, funcții, argumente,
+   rute, id-uri XML/HTML, nume de pachete)?
+3. Lipsește vreo funcționalitate importantă cerută de utilizator?
+4. Există fișiere incomplete, placeholdere (`TODO`, `pass`, NotImplementedError) sau bug-uri evidente de integrare?
 
 Reguli:
-- Dacă proiectul este complet și modulele se leagă corect, pune `"ok": true` și `"tasks": []`.
+- Pune `"ok": true` și `"tasks": []` DOAR dacă toate contractele trec (toate PASS) și integrarea e corectă.
+- Pentru fiecare fișier picat pune în `tasks` un pas cu contractul COMPLET actualizat (în engleză).
 - Nu cere modificări cosmetice sau de stil. Pune în `tasks` DOAR reparații reale de integrare sau funcții lipsă.
-- Scrie `summary` în ROMÂNĂ, dar `description` și `requirements` din `tasks` în ENGLEZĂ (pentru modelul local).
+- Scrie `summary` în ROMÂNĂ, dar `description`, `requirements` și contractele din `tasks` în ENGLEZĂ (pentru modelul local).
 Răspunde DOAR cu JSON valid, exact în această schemă:
 {AUDIT_SCHEMA}"""
         data = self._json_call(prompt, use_history=False, cancel=cancel)
-        tasks = _clean_steps(data.get("tasks"))
-        ok = bool(data.get("ok", not tasks)) and not tasks
+        tasks = _clean_steps(data.get("tasks"), project_type=project_type)
+        failed_contracts = [
+            c for c in (data.get("contract_audit") or [])
+            if isinstance(c, dict) and str(c.get("status", "")).upper() != "PASS"
+        ]
+        ok = bool(data.get("ok", False)) and not tasks and not failed_contracts
         summary = str(data.get("summary", "")).strip() or (
-            "Auditul final nu a găsit probleme de integrare." if ok else "Auditul a găsit câteva corecții necesare."
+            "Auditul global a confirmat conformitatea tuturor contractelor."
+            if ok else "Auditul a identificat neconformități de contract sau integrare."
         )
         return {"ok": ok, "summary": summary, "tasks": tasks}
 
@@ -904,6 +1078,50 @@ NEED_FILE: path/to/file.ext:SymbolName
 ASK_GEMINI: <one precise question>
 - Output format: return ONLY the complete file code in one fenced code block. No explanations, no markdown prose outside the code block. Never output diffs, SEARCH/REPLACE blocks or partial files.
 """
+
+QWEN_SKELETON_SYSTEM = """You are an expert software engineer creating the SKELETON of a large project file.
+Rules:
+- Output ONLY the complete skeleton code in one fenced code block.
+- Include ALL imports, package declarations, class declarations, constants, and EVERY export signature from the FILE CONTRACT with exact names/parameters/return types.
+- Give each function/method a minimal syntactically valid placeholder body:
+  - Python: raise NotImplementedError("TODO: implement <name>")
+  - Kotlin/Java: TODO("implement <name>")
+  - C++: throw std::runtime_error("TODO: implement <name>");
+  - JS/TS: throw new Error("TODO: implement <name>");
+- Do NOT implement business logic yet. Do NOT add extra public exports.
+- Use ONLY names/signatures from the contract, context, and peer signatures.
+- The skeleton MUST be syntactically valid and compile/parse cleanly.
+- Write comments and docstrings in Romanian; keep identifiers in English.
+- If a required file or symbol is truly missing from the context, output ONLY lines like:
+NEED_FILE: path/to/file.ext
+- You may also request a single symbol like:
+NEED_FILE: path/to/file.ext:SymbolName
+- If the contract itself is ambiguous and no file can resolve it, output ONLY:
+ASK_GEMINI: <one precise question>"""
+
+QWEN_INCREMENT_SYSTEM = """You are an expert software engineer IMPLEMENTING the next assigned symbol(s) in an existing skeleton file.
+Rules:
+- Implement ONLY the symbol(s) listed in the CURRENT BATCH (1-2 functions/methods, ~40-80 new lines total).
+- Output ONLY SEARCH/REPLACE blocks that replace the placeholder body of the assigned symbol(s).
+- SEARCH blocks must copy the existing placeholder lines exactly, starting at line start, preserving indentation.
+- Do NOT implement other TODO symbols yet. Do NOT change signatures, imports, or unrelated code.
+- Use ONLY names/signatures from the FILE CONTRACT, context, and peer signatures.
+- Keep every requirement R1, R2, ... for the batch symbols satisfied; write comments in Romanian, identifiers in English.
+- No explanations, no full-file rewrite."""
+
+QWEN_GRADLE_FIX_SYSTEM = """You are an expert Android (Kotlin/Gradle/XML) engineer fixing compiler errors in ONE file.
+Rules:
+- Fix ONLY the listed Gradle/Kotlin/XML errors in this file.
+- Output ONLY SEARCH/REPLACE blocks:
+<<<<<<< SEARCH
+<exact existing lines, starting at line start>
+=======
+<replacement lines>
+>>>>>>> REPLACE
+- SEARCH blocks must be unique and copied exactly from the current file.
+- Respect the Android spec exactly: package_name/namespace/applicationId, UI_MODE (COMPOSE vs XML are mutually exclusive), SDK and pinned versions. Never change the package name.
+- Use ONLY symbols from the FILE CONTRACT, context, peer signatures, and Android spec.
+- No explanations, no full-file rewrite."""
 
 _FENCE_RE = re.compile(r"```[ \t]*[\w+#.\-]*[ \t]*\n(.*?)```", re.S)
 
@@ -1402,4 +1620,163 @@ class QwenWorker:
             raise IdenticalCodeError(
                 f"Qwen a produs cod identic cu versiunea anterioară pentru `{rel}`."
             )
+        return code
+
+    # ----- generare incrementală (Faza 3): schelet + loturi ---------------- #
+    def write_skeleton(self, rel: str, description: str, requirements: str, project_type: str,
+                       project_files: Optional[list[str]] = None,
+                       context: Optional[dict[str, str]] = None,
+                       project_map: Optional[str] = None,
+                       contract: Optional[dict] = None,
+                       on_need_file: Optional[Callable[[str], Optional[str]]] = None,
+                       on_ask_gemini: Optional[Callable[[str], str]] = None,
+                       on_token: Optional[Callable[[str], None]] = None,
+                       cancel: Optional[threading.Event] = None) -> str:
+        """Generare schelet compilat (Apelul 0) pentru fișiere mari: semnături + placeholder-e valide."""
+        ctx = dict(context or {})
+        unavailable: set[str] = set()
+        current_feedback = ""
+        raw = ""
+        file_asks = 0
+        gemini_asks = 0
+
+        for _ in range(8):  # maxim 4 runde NEED_FILE + 2 runde ASK_GEMINI + generarea finală
+            allow_need = (on_need_file is not None) and (file_asks < 4)
+            allow_ask = (on_ask_gemini is not None) and (gemini_asks < 2)
+            system = QWEN_SKELETON_SYSTEM
+            if not allow_need:
+                system = "\n".join(line for line in system.splitlines() if "NEED_FILE:" not in line)
+            if not allow_ask:
+                system = "\n".join(line for line in system.splitlines() if "ASK_GEMINI:" not in line)
+            _, prompt = self.build_prompt(
+                rel, description, requirements, project_type,
+                project_files, ctx, project_map, previous_code=None,
+                feedback=current_feedback or None,
+                allow_need_file=allow_need, allow_ask_gemini=allow_ask,
+                force_full=True, contract=contract,
+            )
+            raw = self.generate(system, prompt, on_token, cancel)
+
+            requested_files = parse_need_files(raw)
+            if requested_files:
+                if allow_need:
+                    file_asks += 1
+                    added = False
+                    for req in requested_files[:4]:
+                        if req != rel and req not in ctx and req not in unavailable:
+                            extra = on_need_file(req)
+                            if extra is not None:
+                                ctx = {req: extra, **ctx}
+                                added = True
+                            else:
+                                unavailable.add(req)
+                    if added:
+                        continue
+                current_feedback = (current_feedback + f"\nRequested files ({', '.join(requested_files)}) are unavailable or already shown. Write the skeleton now.").strip()
+                continue
+
+            question = parse_ask_gemini(raw)
+            if question:
+                if allow_ask:
+                    gemini_asks += 1
+                    hint = on_ask_gemini(question)
+                    if hint:
+                        current_feedback = (current_feedback + f"\n\nGemini clarification:\n{hint}").strip()
+                        continue
+                current_feedback = (current_feedback + "\nDo NOT ask more questions; output the skeleton now.").strip()
+                continue
+
+            break
+
+        if parse_need_files(raw) or parse_ask_gemini(raw):
+            raise AgentError("Qwen nu a generat scheletul după clarificări.")
+        if self.last_looped:
+            raise AgentError("Qwen a intrat în buclă repetitivă la generarea scheletului.")
+        if self.last_truncated:
+            raise AgentError("Scheletul Qwen a fost trunchiat (limită num_predict atinsă).")
+        code = extract_code(raw, rel=rel)
+        if not code.strip():
+            raise AgentError("Qwen a returnat un schelet gol.")
+        return code
+
+    def implement_increment(self, rel: str, batch: list[str], current_code: str, project_type: str,
+                            project_files: Optional[list[str]] = None,
+                            context: Optional[dict[str, str]] = None,
+                            project_map: Optional[str] = None,
+                            contract: Optional[dict] = None,
+                            feedback: Optional[str] = None,
+                            on_token: Optional[Callable[[str], None]] = None,
+                            cancel: Optional[threading.Event] = None) -> str:
+        """Implementează lotul curent (1-2 simboluri) prin patch SEARCH/REPLACE pe placeholder-e."""
+        contract_text = format_contract_compact(contract) if contract else ""
+        batch_text = "\n".join(f"  - {b}" for b in batch)
+        feedback_text = f"\nFixes to apply:\n{feedback}\n" if feedback else ""
+        files_text = ", ".join(project_files or []) or "(none)"
+        prompt = f"""Implement the CURRENT BATCH of symbols in `{rel}` ({project_type}).
+
+{contract_text}
+
+CURRENT BATCH (implement ONLY these):
+{batch_text}
+{feedback_text}
+Project files: {files_text}
+Peer signatures:
+{_clip(project_map or "", 2500) or "(none)"}
+
+Context files:
+{_format_context(context or {})}
+
+Current file:
+```
+{_clip_middle(current_code, 18000)}
+```
+
+Return ONLY SEARCH/REPLACE blocks replacing the placeholder bodies of the CURRENT BATCH symbols."""
+        raw = self.generate(QWEN_INCREMENT_SYSTEM, prompt, on_token, cancel)
+        if self.last_looped or self.last_truncated:
+            raise AgentError("Increment Qwen trunchiat sau intrat în buclă repetitivă.")
+        code = apply_patches(current_code, raw, rel=rel)
+        if sanitize_code_output(code, rel) == sanitize_code_output(current_code, rel):
+            raise IdenticalCodeError(f"Incrementul nu a modificat nimic în `{rel}`.")
+        return code
+
+    # ----- reparație Gradle (Faza 3) --------------------------------------- #
+    def fix_gradle_errors(self, rel: str, errors: list[str], current_code: str,
+                          android_spec: dict,
+                          contract: Optional[dict] = None,
+                          context: Optional[dict[str, str]] = None,
+                          project_map: str = "",
+                          on_token: Optional[Callable[[str], None]] = None,
+                          cancel: Optional[threading.Event] = None) -> str:
+        """Corecție punctuală pe erorile Gradle ale unui fișier, prin patch SEARCH/REPLACE."""
+        contract_text = format_contract_compact(contract) if contract else ""
+        errors_text = "\n".join(f"- {e}" for e in errors[:12])
+        prompt = f"""Fix the Gradle compilation errors in `{rel}`.
+
+Android spec (immutable):
+{json.dumps(android_spec, ensure_ascii=False, indent=2)}
+
+{contract_text}
+
+Gradle errors for this file:
+{errors_text}
+
+Peer signatures:
+{_clip(project_map, 2500) or "(none)"}
+
+Context files:
+{_format_context(context or {})}
+
+Current file:
+```
+{_clip_middle(current_code, 20000)}
+```
+
+Return ONLY SEARCH/REPLACE blocks fixing the listed errors."""
+        raw = self.generate(QWEN_GRADLE_FIX_SYSTEM, prompt, on_token, cancel)
+        if self.last_looped or self.last_truncated:
+            raise AgentError("Corecția Gradle Qwen a fost trunchiată sau a intrat în buclă.")
+        code = apply_patches(current_code, raw, rel=rel)
+        if sanitize_code_output(code, rel) == sanitize_code_output(current_code, rel):
+            raise IdenticalCodeError(f"Corecția Gradle nu a modificat `{rel}`.")
         return code
