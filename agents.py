@@ -13,12 +13,15 @@ from google import genai
 from google.genai import types
 
 from config import (
-    GEMINI_MODEL, MAX_ATTEMPTS, OLLAMA_URL, QWEN_MODEL, QWEN_NUM_CTX,
-    QWEN_NUM_PREDICT, QWEN_PROMPT_CHAR_BUDGET, Cancelled,GEMINI_MODELS
+    CONTEXT_CHAR_BUDGET, GEMINI_MODEL, MAX_ATTEMPTS, OLLAMA_URL, QWEN_FAST_MODEL,
+    QWEN_KEEP_ALIVE, QWEN_MODEL, QWEN_NUM_CTX, QWEN_NUM_PREDICT, QWEN_PATCH_NUM_CTX,
+    QWEN_PATCH_NUM_PREDICT, QWEN_PROMPT_CHAR_BUDGET, QWEN_TEMP_FULL, QWEN_TEMP_PATCH,
+    Cancelled, GEMINI_MODELS
 )
 
 MAX_HISTORY_PAIRS = 8  # perechi (utilizator, Gemini) păstrate în conversație
 TRANSIENT_MARKERS = ("429", "500", "503", "unavailable", "resource_exhausted", "overloaded", "deadline")
+INVALID_KEY_MARKERS = ("api_key_invalid", "api key not valid", "invalid api key", "permission_denied", "403")
 
 
 class AgentError(RuntimeError):
@@ -101,7 +104,186 @@ def parse_json(text: str) -> dict[str, Any]:
     return data
 
 
-def _clean_steps(raw: Any) -> list[dict[str, Any]]:
+def _extract_json_object(raw: Optional[str]) -> Optional[dict[str, Any]]:
+    """Extrage tolerant primul obiect JSON dintr-un răspuns (garduri ```, proză în jur).
+
+    Returnează dict-ul sau None dacă nu se poate parsa nimic — spre deosebire de
+    `parse_json`, nu ridică excepții (folosit de review-ul structurat)."""
+    if not raw or not str(raw).strip():
+        return None
+    text = str(raw).strip()
+    fence = re.search(r"```(?:json)?\s*(.*?)```", text, re.S)
+    if fence:
+        text = fence.group(1).strip()
+    try:
+        data = json.loads(text)
+        return data if isinstance(data, dict) else None
+    except ValueError:
+        pass
+    # Fallback: primul obiect {...} cu acolade echilibrate, respectând string-urile.
+    start = text.find("{")
+    if start == -1:
+        return None
+    depth = 0
+    in_string = False
+    escaped = False
+    for idx in range(start, len(text)):
+        ch = text[idx]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                try:
+                    data = json.loads(text[start:idx + 1])
+                    return data if isinstance(data, dict) else None
+                except ValueError:
+                    return None
+    return None
+
+
+def _build_step_contract(
+    rel: str,
+    description: str,
+    requirements: Any,
+    depends_on: list[str],
+    raw_contract: Any = None,
+) -> dict[str, Any]:
+    """Normalizează contractul primit de la Arhitect; fallback determinist dacă lipsește sau e incomplet."""
+    base: dict[str, Any] = {
+        "file_path": rel,
+        "purpose": str(description or "").strip(),
+        "depends_on": list(depends_on or []),
+        "exports": [],
+        "requirements": [],
+        "constraints": [],
+    }
+    if isinstance(raw_contract, dict):
+        purpose = str(raw_contract.get("purpose") or "").strip()
+        if purpose:
+            base["purpose"] = purpose
+        if isinstance(raw_contract.get("exports"), list):
+            base["exports"] = [str(x).strip() for x in raw_contract["exports"] if str(x).strip()][:20]
+        if isinstance(raw_contract.get("constraints"), list):
+            base["constraints"] = [str(x).strip() for x in raw_contract["constraints"] if str(x).strip()][:12]
+        raw_reqs = raw_contract.get("requirements")
+        if isinstance(raw_reqs, list):
+            reqs: list[dict[str, str]] = []
+            for idx, item in enumerate(raw_reqs[:20], start=1):
+                if isinstance(item, dict):
+                    rid = str(item.get("id") or f"R{idx}").strip().upper()
+                    desc = str(item.get("desc") or item.get("description") or "").strip()
+                else:
+                    rid = f"R{idx}"
+                    desc = str(item).strip()
+                if desc:
+                    reqs.append({"id": rid if re.fullmatch(r"R\d+", rid) else f"R{idx}", "desc": desc})
+            if reqs:
+                base["requirements"] = reqs
+    if not base["requirements"]:
+        if isinstance(requirements, list):
+            chunks = [str(x).strip() for x in requirements if str(x).strip()]
+        else:
+            text = requirements if isinstance(requirements, str) else str(requirements or "")
+            chunks = [c.strip(" -\t") for c in re.split(r"\n+|(?<=[.!?])\s+(?=[A-Z0-9])", text) if c.strip()]
+            if not chunks and text.strip():
+                chunks = [text.strip()]
+        base["requirements"] = [{"id": f"R{i}", "desc": c[:300]} for i, c in enumerate(chunks[:12], start=1)]
+    return base
+
+
+def format_contract_compact(contract: Optional[dict]) -> str:
+    """Format compact pentru promptul Qwen: ~200-500 caractere, fără JSON brut risipitor."""
+    if not isinstance(contract, dict) or not contract:
+        return ""
+    lines = ["FILE CONTRACT (authoritative; implement exactly):"]
+    lines.append(f"Path: {contract.get('file_path', '')}")
+    purpose = str(contract.get("purpose") or "").strip()
+    if purpose:
+        lines.append(f"Purpose: {purpose}")
+    exports = contract.get("exports") or []
+    if exports:
+        lines.append("Exports (exact signatures/names):")
+        lines.extend(f"  - {e}" for e in exports)
+    reqs = contract.get("requirements") or []
+    if reqs:
+        lines.append("Requirements (satisfy in order):")
+        for r in reqs:
+            if isinstance(r, dict):
+                lines.append(f"  {r.get('id', 'R?')}: {r.get('desc', '')}")
+    deps = contract.get("depends_on") or []
+    if deps:
+        lines.append("Depends on: " + ", ".join(str(d) for d in deps))
+    constraints = contract.get("constraints") or []
+    if constraints:
+        lines.append("Constraints: " + "; ".join(str(c) for c in constraints))
+    return "\n".join(lines)
+
+
+def _android_layer_rank(path: str) -> int:
+    """Ordinea straturilor Android: Gradle -> Manifest -> res -> data/model -> viewmodel -> ui."""
+    p = path.replace("\\", "/")
+    if p.endswith("settings.gradle.kts") or p.endswith("settings.gradle"):
+        return 0
+    if p.endswith("build.gradle.kts") or p.endswith("build.gradle"):
+        return 1
+    if p.endswith("AndroidManifest.xml"):
+        return 2
+    if "/res/values/" in p:
+        return 3
+    if "/res/" in p:
+        return 4
+    if "/data/" in p or "/model/" in p:
+        return 5
+    if "ViewModel" in p:
+        return 6
+    if "/ui/" in p or p.endswith("MainActivity.kt"):
+        return 7
+    return 5
+
+
+def _topo_sort_steps(steps: list[dict[str, Any]], entry_file: str = "",
+                     project_type: str = "") -> list[dict[str, Any]]:
+    """Sortează topologic: dependențele întâi, entry_file ultimul. Ciclurile păstrează ordinea inițială.
+
+    La Android, ordinea inițială urmează straturile (Gradle -> Manifest -> res -> data -> ui),
+    apoi graful `depends_on` rafinează ordinea."""
+    if "android" in (project_type or "").lower():
+        steps = sorted(steps, key=lambda s: (s["path"] == entry_file, _android_layer_rank(s["path"])))
+    by_path = {s["path"]: s for s in steps}
+    visited: set[str] = set()
+    visiting: set[str] = set()
+    ordered: list[dict[str, Any]] = []
+
+    def visit(path: str) -> None:
+        if path in visited or path in visiting or path not in by_path:
+            return
+        visiting.add(path)
+        for dep in by_path[path].get("depends_on", []):
+            visit(dep)
+        visiting.discard(path)
+        visited.add(path)
+        ordered.append(by_path[path])
+
+    for step in steps:
+        visit(step["path"])
+    if entry_file and entry_file in by_path:
+        entry = by_path[entry_file]
+        ordered = [s for s in ordered if s["path"] != entry_file] + [entry]
+    return ordered
+
+
+def _clean_steps(raw: Any, entry_file: str = "", project_type: str = "") -> list[dict[str, Any]]:
     steps: list[dict[str, Any]] = []
     seen: set[str] = set()
     for item in raw or []:
@@ -112,15 +294,100 @@ def _clean_steps(raw: Any) -> list[dict[str, Any]]:
             continue
         seen.add(rel)
         description = str(item.get("description", "")).strip()
-        requirements = str(item.get("requirements", "")).strip() or description
+        requirements_raw = item.get("requirements", "")
         deps_raw = item.get("depends_on", [])
         deps = [normalize_rel(d) for d in deps_raw if isinstance(d, str)] if isinstance(deps_raw, list) else []
+        deps = [d for d in deps if d and d != rel]
+        contract = _build_step_contract(rel, description, requirements_raw, deps, item.get("contract"))
+        if isinstance(requirements_raw, list):
+            req_text = "\n".join(f"{r['id']}: {r['desc']}" for r in contract["requirements"])
+        else:
+            req_text = str(requirements_raw).strip() or "\n".join(
+                f"{r['id']}: {r['desc']}" for r in contract["requirements"]
+            )
+        try:
+            estimated = int(item.get("estimated_lines") or 0)
+        except (TypeError, ValueError):
+            estimated = 0
         steps.append({
             "path": rel,
             "description": description,
-            "requirements": requirements,
-            "depends_on": [d for d in deps if d],
+            "requirements": req_text or description,
+            "depends_on": deps,
+            "contract": contract,
+            "estimated_lines": max(0, min(2000, estimated)),
         })
+    return _topo_sort_steps(steps, entry_file=entry_file, project_type=project_type)
+
+
+# --------------------------------------------------------------------------- #
+# Android: fișa de proiect (android_spec.json) și constrângerile ei
+# --------------------------------------------------------------------------- #
+def normalize_android_spec(raw_spec: Any, fallback_name: str = "AutoDevApp") -> dict[str, Any]:
+    """Normalizează fișa Android a arhitectului: pachet, paradigmă UI, SDK și versiuni fixate."""
+    rs = raw_spec if isinstance(raw_spec, dict) else {}
+    folder = re.sub(r"[^A-Za-z0-9_]", "_", str(rs.get("app_name") or fallback_name)).lower()
+    if not folder or folder[0].isdigit():
+        folder = "app_" + folder
+    package = str(rs.get("package_name") or f"com.autodev.{folder}").strip()
+    ui_mode = str(rs.get("ui_mode") or "COMPOSE").strip().upper()
+    if ui_mode not in ("COMPOSE", "XML"):
+        ui_mode = "COMPOSE"
+
+    def _int_or(key: str, default: int) -> int:
+        try:
+            return int(rs.get(key) or default)
+        except (TypeError, ValueError):
+            return default
+
+    return {
+        "app_name": str(rs.get("app_name") or fallback_name),
+        "package_name": package,
+        "application_id": package,
+        "namespace": package,
+        "ui_mode": ui_mode,
+        "compile_sdk": _int_or("compile_sdk", 35),
+        "min_sdk": _int_or("min_sdk", 26),
+        "target_sdk": _int_or("target_sdk", 35),
+        "agp_version": str(rs.get("agp_version") or "8.7.2"),
+        "kotlin_version": str(rs.get("kotlin_version") or "2.0.21"),
+        "compose_bom": str(rs.get("compose_bom") or "2024.12.01"),
+        "dependencies": [str(d) for d in (rs.get("dependencies") or []) if str(d).strip()],
+    }
+
+
+def android_constraints_from_spec(spec: dict[str, Any]) -> list[str]:
+    """Constrângerile imuabile derivate din fișa Android (pachet, SDK, paradigmă UI unică)."""
+    pkg = spec.get("package_name", "")
+    mode = spec.get("ui_mode", "COMPOSE")
+    constraints = [
+        f"Android package/namespace/applicationId MUST be exactly {pkg} (or a subpackage).",
+        f"SDK: compileSdk={spec.get('compile_sdk')}, minSdk={spec.get('min_sdk')}, "
+        f"targetSdk={spec.get('target_sdk')}; AGP={spec.get('agp_version')}; Kotlin={spec.get('kotlin_version')}.",
+    ]
+    if mode == "COMPOSE":
+        constraints.append(
+            "UI_MODE=COMPOSE: use ComponentActivity + setContent {}; FORBIDDEN: res/layout/*.xml, "
+            "findViewById, ViewBinding, AppCompatActivity.")
+        constraints.append(f"Use Compose BOM {spec.get('compose_bom')} exactly; do not mix other Compose versions.")
+    else:
+        constraints.append(
+            "UI_MODE=XML: use AppCompatActivity + XML layouts/ViewBinding; "
+            "FORBIDDEN: androidx.compose.*, @Composable, composeOptions.")
+    return constraints
+
+
+def inject_android_constraints(steps: list[dict], spec: dict[str, Any]) -> list[dict]:
+    """Adaugă constrângerile din fișa Android în contractul fiecărui pas (fără duplicate)."""
+    extra = android_constraints_from_spec(spec)
+    for step in steps or []:
+        contract = step.get("contract")
+        if isinstance(contract, dict):
+            current = list(contract.get("constraints") or [])
+            for item in extra:
+                if item not in current:
+                    current.append(item)
+            contract["constraints"] = current
     return steps
 
 
@@ -130,38 +397,107 @@ def _format_files(contents: Optional[dict[str, str]]) -> str:
     return "\n\n".join(f"### {rel}\n```\n{code}\n```" for rel, code in contents.items())
 
 
+def _format_context(context: dict[str, str]) -> str:
+    """Contextul de fișiere pentru prompturile incrementale/Gradle (buget per fișier)."""
+    if not context:
+        return "(none)"
+    parts: list[str] = []
+    budget_left = CONTEXT_CHAR_BUDGET
+    for path, code in context.items():
+        if budget_left < 400:
+            break
+        chunk = f"Other project file {path}:\n```\n{_clip(code, max(400, min(CONTEXT_CHAR_BUDGET, budget_left - 100)))}\n```"
+        parts.append(chunk)
+        budget_left -= len(chunk)
+    return "\n\n".join(parts)
+
+
 # --------------------------------------------------------------------------- #
 # Gemini — Arhitect + Reviewer
 # --------------------------------------------------------------------------- #
 ARCHITECT_SYSTEM = """Ești Arhitectul software și Reviewer-ul unui sistem cu doi agenți.
-Un model local mic (Qwen2.5-Coder 7B) scrie codul, CÂTE UN FIȘIER PE RÂND, fără să vadă tot proiectul și
-cu un context foarte mic. De aceea:
-- împarți proiectul în fișiere mici, cu o singură responsabilitate (maximum ~120 de linii; dacă depășește, împarte în mai multe fișiere);
-- pentru fiecare fișier scrii cerințe foarte concrete: nume exacte de clase/funcții/metode, semnături,
-  importuri dintre fișiere, formate de date, comportament, tratarea erorilor;
-- ordonezi fișierele astfel încât fiecare să importe doar fișiere scrise înaintea lui.
-Răspunzi în limba română în câmpurile `message` și `reply` (pentru utilizator), dar scrii ÎNTOTDEAUNA în limba ENGLEZĂ câmpurile `description`, `requirements` și notele de review `REFA` (pentru Qwen).O
-Proiecte Python: țintă Linux, Python 3.11+, rulează într-un .venv. Doar fișierul de intrare are blocul
-`if __name__ == "__main__":`; celelalte module trebuie să poată fi importate fără efecte secundare
-(fără input(), fără rețea, fără ferestre la import). Dacă folosești biblioteci externe, primul fișier din plan
-este `requirements.txt`. Proiecte Android: Kotlin + Gradle, structură standard (app/src/main/...).Reguli stricte de UI/UX (Design 2026):
+Un model local (Qwen2.5-Coder 14B prin Ollama) scrie codul, CÂTE UN FIȘIER PE RÂND, pe un laptop cu
+16 GB RAM și GTX 4 GB VRAM, fără să vadă tot proiectul și cu un context limitat. Tu planifici proiectul
+în fișiere mici și verifici fiecare fișier cu o matrice strictă R#/exports.
+
+Reguli obligatorii de planificare:
+- Fiecare fișier are maximum ~120 de linii (ideal 60-100), cu o singură responsabilitate. Dacă un fișier
+  ar depăși 120 de linii, împarte-l în module mai mici.
+- Pentru FIECARE fișier produci o fișă-contract completă: purpose, exports (semnături exacte),
+  requirements numerotate R1, R2, ... (atomice, verificabile), depends_on și constraints.
+- exports trebuie să conțină semnăturile exacte (nume, parametri, tip returnat) pe care celelalte
+  fișiere le vor folosi. Nu lăsa semnături vagi.
+- requirements: fiecare R# descrie UN comportament verificabil (ex.: "R2: loadTasks() calls
+  repo.getTasks() on viewModelScope and maps exceptions to the Error state."). Maximum 12 cerințe per fișier.
+- depends_on listează DOAR fișierele ale căror semnături sunt necesare pentru a scrie fișierul curent.
+- ORDINE TOPOLOGICĂ OBLIGATORIE: dependențele întâi, entry_file ULTIMUL. Pentru C++/Java, modulele de
+  bază înaintea main; pentru Web, CSS/JS/assets înaintea index.html; pentru Android:
+  Gradle -> Manifest -> res/values -> data/model -> viewmodel -> ui.
+- Pentru Android: fixezi o singură paradigmă UI (COMPOSE sau XML, niciodată amestecate), un singur
+  package_name/applicationId și versiuni SDK/AGP/Kotlin consistente în toate fișierele. La planificare
+  completezi OBLIGATORIU câmpul `android_spec` complet (app_name, package_name, ui_mode, SDK-uri,
+  versiuni AGP/Kotlin/Compose BOM, dependențe) — devine fișa imuabilă a proiectului.
+- Pentru FIECARE fișier estimezi `estimated_lines` (numărul aproximativ de linii al fișierului final);
+  fișierele mari (>100 de linii) vor fi generate incremental, în pași mici.
+- Răspunzi în limba română în câmpurile `message`, `reply` și `summary` (pentru utilizator), dar scrii
+  ÎNTOTDEAUNA în limba ENGLEZĂ câmpurile `description`, `requirements` și toate câmpurile contractului
+  (purpose, exports, desc, constraints) — sunt pentru Qwen.
+- Răspunzi DOAR cu JSON valid conform schemei cerute, fără text în afara JSON-ului.
+
+Reguli per limbaj:
+- Proiecte Python: țintă Linux, Python 3.11+, rulează într-un .venv. Doar fișierul de intrare are blocul
+  `if __name__ == "__main__":`; celelalte module trebuie să poată fi importate fără efecte secundare
+  (fără input(), fără rețea, fără ferestre la import). Dacă folosești biblioteci externe, primul fișier
+  din plan este `requirements.txt`.
+- Proiecte Android: Kotlin + Gradle, structură standard (app/src/main/...).
+- Proiecte Web: HTML5 + CSS3 + JavaScript modern (fără build-step obligatoriu, fișier de intrare
+  `index.html`), design responsive și temă dark curată.
+- Proiecte C++: C++17/20 standard, fișier de intrare `main.cpp`, cod portabil (Linux și Windows/MinGW),
+  fără dependențe externe care nu sunt standard decât dacă utilizatorul le cere explicit.
+- Proiecte Java: JDK 17+, structură curată cu fișier de intrare `Main.java` (cu `public static void main`),
+  fără dependențe externe obligatorii (sau cu `pom.xml`/`build.gradle` doar dacă se cere).
+
+Reguli stricte de UI/UX (Design 2026):
 - Pentru aplicații desktop Python cu GUI, NU folosi Tkinter standard. Folosește PyQt6 (cu Fusion + stylesheet QSS modern) sau CustomTkinter (dark mode), adăugând librăria în requirements.txt.
 - Design modern: temă dark curată (#18181b / #27272a), culori de accent moderne (ex. #3b82f6 sau #8b5cf6), colțuri rotunjite (border-radius 8px-10px), spațiere generoasă (padding/margins), etichete clare și placeholder-e pe fiecare câmp de input, butoane cu efect hover și layout aerisit.
-- Pentru aplicații Android: folosește Material Design 3 (MaterialComponents / Jetpack Compose sau XML modern cu carduri rotunjite, temă dark/dinamică și spațiere corectă).
-- Proiecte Web: HTML5 + CSS3 + JavaScript modern (fără build-step obligatoriu, fișier de intrare `index.html`), design responsive și temă dark curată.
-- Proiecte C++: C++17/20 standard, fișier de intrare `main.cpp`, cod portabil (Linux și Windows/MinGW), fără dependențe externe care nu sunt standard decât dacă utilizatorul le cere explicit.
-- Proiecte Java: JDK 17+, structură curată cu fișier de intrare `Main.java` (cu `public static void main`), fără dependențe externe obligatorii (sau cu `pom.xml`/`build.gradle` doar dacă se cere)."""
+- Pentru aplicații Android: folosește Material Design 3 (MaterialComponents / Jetpack Compose sau XML modern cu carduri rotunjite, temă dark/dinamică și spațiere corectă)."""
+
+_STEP_SCHEMA = """{
+      "path": "cale/relativă/fișier.ext",
+      "description": "rolul fișierului într-o frază (în engleză)",
+      "requirements": "rezumat text al cerințelor, în engleză (pentru compatibilitate)",
+      "depends_on": ["alte/fișiere/din/proiect de care depinde"],
+      "estimated_lines": 80,
+      "contract": {
+        "purpose": "scopul fișierului într-o frază (în engleză)",
+        "exports": ["semnătura exactă 1", "semnătura exactă 2"],
+        "requirements": [
+          {"id": "R1", "desc": "comportament verificabil 1 (în engleză)"},
+          {"id": "R2", "desc": "comportament verificabil 2 (în engleză)"}
+        ],
+        "constraints": ["constrângere explicită (în engleză)"]
+      }
+    }"""
+
+ANDROID_SPEC_SCHEMA_SNIPPET = """{
+    "app_name": "NumeApp",
+    "package_name": "com.autodev.numeapp",
+    "ui_mode": "COMPOSE",
+    "compile_sdk": 35,
+    "min_sdk": 26,
+    "target_sdk": 35,
+    "agp_version": "8.7.2",
+    "kotlin_version": "2.0.21",
+    "compose_bom": "2024.12.01",
+    "dependencies": ["androidx.activity:activity-compose:1.9.3"]
+  }"""
 
 PLAN_SCHEMA = """{
   "message": "scurt răspuns pentru utilizator (2-4 propoziții): ce vei construi",
   "entry_file": "calea fișierului de intrare (Python: ex. main.py; Android: activitatea principală)",
+  "android_spec": """ + ANDROID_SPEC_SCHEMA_SNIPPET + """,
   "files": [
-    {
-      "path": "cale/relativă/fișier.ext",
-      "description": "rolul fișierului într-o frază",
-      "requirements": "cerințe detaliate și concrete pentru Qwen",
-      "depends_on": ["alte/fișiere/din/proiect.py de care depinde"]
-    }
+    """ + _STEP_SCHEMA + """
   ]
 }"""
 
@@ -169,12 +505,7 @@ CHAT_SCHEMA = """{
   "reply": "răspunsul pentru utilizator, în română",
   "entry_file": "(opțional) noul fișier de intrare, doar dacă se schimbă",
   "tasks": [
-    {
-      "path": "fișier de creat sau modificat",
-      "description": "rolul fișierului",
-      "requirements": "descrierea COMPLETĂ a ce trebuie să facă fișierul după modificare, cu detalii concrete",
-      "depends_on": ["fișiere de care depinde"]
-    }
+    """ + _STEP_SCHEMA + """
   ]
 }"""
 
@@ -193,15 +524,129 @@ QUESTIONNAIRE_SCHEMA = """{
 AUDIT_SCHEMA = """{
   "ok": true,
   "summary": "scurt rezumat în română al verificării globale (1-3 propoziții)",
-  "tasks": [
+  "contract_audit": [
     {
-      "path": "fișier de creat sau modificat",
-      "description": "rolul fișierului în engleză",
-      "requirements": "descrierea COMPLETĂ și concretă în ENGLEZĂ a ce trebuie reparat sau adăugat",
-      "depends_on": ["fișiere de care depinde"]
+      "file": "cale/fisier.ext",
+      "status": "PASS",
+      "missing_exports": [],
+      "unmet_requirements": []
     }
+  ],
+  "tasks": [
+    """ + _STEP_SCHEMA + """
   ]
 }"""
+
+REVIEW_SCHEMA = """{
+  "verdict": "OK",
+  "summary": "1 propoziție scurtă",
+  "exports_check": [
+    {"export": "semnătura exactă", "status": "PASS", "detail": "scurt"}
+  ],
+  "requirements_check": [
+    {"id": "R1", "status": "PASS", "detail": "scurt"}
+  ],
+  "fixes": [
+    {"severity": 1, "target": "linia 42 / toggleTask()", "problem": "descriere scurtă", "action": "corecție concretă"}
+  ]
+}"""
+
+
+def _normalize_check_items(raw_items: Any, contract_items: list[Any], kind: str) -> list[dict[str, str]]:
+    """Potrivește matricea reviewer-ului cu contractul; elementele lipsă devin FAIL."""
+    by_key: dict[str, dict[str, str]] = {}
+    if isinstance(raw_items, list):
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            key = str(item.get("id") or item.get("export") or "").strip()
+            status = str(item.get("status") or "").strip().upper()
+            if key and status in ("PASS", "FAIL"):
+                by_key[key] = {"status": status, "detail": str(item.get("detail") or "").strip()[:240]}
+    normalized: list[dict[str, str]] = []
+    for expected in contract_items:
+        if kind == "requirements":
+            key = str(expected.get("id") if isinstance(expected, dict) else expected)
+        else:
+            key = str(expected)
+        found = by_key.get(key)
+        if found is None and kind == "exports":
+            for raw_key, raw_val in by_key.items():
+                if raw_key == key or raw_key.split("(")[0].strip().endswith(key.split("(")[0].strip()):
+                    found = raw_val
+                    break
+        normalized.append({
+            ("id" if kind == "requirements" else "export"): key,
+            "status": found["status"] if found else "FAIL",
+            "detail": found["detail"] if found else "Neevaluat de reviewer (lipsește din matrice).",
+        })
+    return normalized
+
+
+def parse_review_matrix(
+    raw: str,
+    contract: Optional[dict],
+    run_ok: bool,
+    run_log: str = "",
+) -> tuple[str, list[str], str]:
+    """Parser tolerant pentru review-ul JSON. Returnează (verdict, unmet_issues, feedback_pentru_muncitor)."""
+    data = _extract_json_object(raw)
+    contract = contract or {}
+    expected_reqs = contract.get("requirements") or []
+    expected_exports = contract.get("exports") or []
+
+    if not isinstance(data, dict):
+        detail = (run_log or raw or "Reviewer a returnat un răspuns neparsabil.").strip()[-2000:]
+        return "REFA", [detail], f"Fix the validation/review error below:\n{detail}"
+
+    req_checks = _normalize_check_items(data.get("requirements_check"), expected_reqs, "requirements")
+    exp_checks = _normalize_check_items(data.get("exports_check"), expected_exports, "exports")
+
+    raw_fixes = data.get("fixes") if isinstance(data.get("fixes"), list) else []
+    fixes: list[dict[str, Any]] = []
+    for f in raw_fixes:
+        if not isinstance(f, dict):
+            continue
+        try:
+            severity = int(f.get("severity") or 3)
+        except (TypeError, ValueError):
+            severity = 3
+        problem = str(f.get("problem") or "").strip()
+        action = str(f.get("action") or "").strip()
+        target = str(f.get("target") or "").strip()
+        if problem or action:
+            fixes.append({"severity": min(3, max(1, severity)), "target": target, "problem": problem, "action": action})
+    fixes.sort(key=lambda x: x["severity"])
+
+    for check in req_checks:
+        if check["status"] != "PASS" and not any(check["id"] in (f["target"] + f["problem"]) for f in fixes):
+            fixes.append({"severity": 2, "target": check["id"], "problem": check["detail"],
+                          "action": f"Satisfy {check['id']} exactly as specified in the file contract."})
+    for check in exp_checks:
+        if check["status"] != "PASS":
+            fixes.append({"severity": 1, "target": check["export"], "problem": check["detail"],
+                          "action": f"Provide the exact export signature: {check['export']}"})
+    if not run_ok:
+        fixes.insert(0, {"severity": 1, "target": "automated verification",
+                         "problem": "Syntax/import/build/run verification failed.",
+                         "action": (run_log or "Fix the reported verification error.")[-1500:]})
+    # Re-sortăm după adăugarea fix-urilor generate (exporturi/R# lipsă), ca cele critice
+    # să nu fie împinse afară din top 5 de fix-urile minore ale reviewer-ului.
+    fixes.sort(key=lambda x: x["severity"])
+
+    all_pass = (
+        run_ok
+        and all(c["status"] == "PASS" for c in req_checks)
+        and all(c["status"] == "PASS" for c in exp_checks)
+    )
+    verdict = "OK" if all_pass else "REFA"
+    top_fixes = fixes[:5]
+    unmet = [f"[{f['target']}] {f['problem']} -> {f['action']}".strip() for f in top_fixes]
+    if verdict == "OK":
+        return verdict, [], ""
+    bullets = "\n".join(f"- {u}" for u in unmet) or "- Fix all remaining contract mismatches."
+    return verdict, unmet, f"Fix ONLY these exact issues in the current version:\n{bullets}"
+
 
 class GeminiArchitect:
     """Arhitect și Reviewer bazat pe `google-genai` cu rotație automată de chei."""
@@ -216,6 +661,7 @@ class GeminiArchitect:
 
         self.api_keys: list[str] = keys
         self.key_index: int = 0
+        self.preferred_model: str = model  # încercat mereu primul; fallback-ul nu îl suprascrie permanent
         self.client = genai.Client(api_key=self.api_keys[self.key_index])
         self.model = model
         self.history: list[tuple[str, str]] = []
@@ -233,6 +679,7 @@ class GeminiArchitect:
         while True:
             round_num += 1
             keys_count = len(self.api_keys)
+            invalid_keys: set[int] = set()
 
             for offset in range(keys_count):
                 current_idx = (self.key_index + offset) % keys_count
@@ -241,7 +688,7 @@ class GeminiArchitect:
                     if self.on_status:
                         self.on_status(f"🔑 Am trecut automat pe cheia Gemini #{self.key_index + 1}/{keys_count}")
 
-                models_to_try = [self.model] + [m for m in GEMINI_MODELS if m != self.model]
+                models_to_try = [self.preferred_model] + [m for m in GEMINI_MODELS if m != self.preferred_model]
                 for model_name in models_to_try:
                     _check_cancel(cancel)
                     try:
@@ -250,14 +697,21 @@ class GeminiArchitect:
                                 model=m, contents=contents, config=config),
                             cancel,
                         )
-                        if model_name != self.model and self.on_status:
+                        if model_name != self.preferred_model and self.on_status:
                             self.on_status(f"🔄 Gemini a trecut automat pe modelul: {model_name}")
-                        self.model = model_name
+                        self.model = model_name  # doar informativ; ordinea de încercare rămâne pe preferred_model
                         return (response.text or "").strip()
                     except Cancelled:
                         raise
                     except Exception as exc:  # noqa: BLE001
                         msg = str(exc).lower()
+                        if any(k in msg for k in INVALID_KEY_MARKERS):
+                            invalid_keys.add(self.key_index)
+                            if self.on_status:
+                                self.on_status(
+                                    f"⚠ Cheia Gemini #{self.key_index + 1} e invalidă/expirată; trec la următoarea cheie…"
+                                )
+                            break  # cheia e problema, nu modelul: trecem la cheia următoare
                         if any(k in msg for k in TRANSIENT_MARKERS):
                             if self.on_status:
                                 self.on_status(
@@ -265,6 +719,11 @@ class GeminiArchitect:
                                 )
                             continue
                         raise AgentError(f"Eroare Gemini ({model_name}): {exc}") from exc
+
+            if len(invalid_keys) >= keys_count:
+                raise AgentError(
+                    "Toate cheile Gemini sunt invalide sau expirate. Verifică cheile din Setări (Google AI Studio)."
+                )
 
             # Toate cheile și toate modelele au dat limită în runda curentă
             if round_num == 1:
@@ -336,18 +795,24 @@ final complet dorit). Folosește căi relative cu `/`, fără `..`.
 Răspunde DOAR cu JSON valid, exact în această schemă:
 {PLAN_SCHEMA}"""
         data = self._json_call(prompt, use_history=False, cancel=cancel)
-        steps = _clean_steps(data.get("files"))
+        entry = normalize_rel(str(data.get("entry_file", "")))
+        steps = _clean_steps(data.get("files"), entry_file=entry, project_type=project_type)
         if not steps:
             raise AgentError("Planul primit de la Gemini nu conține niciun fișier.")
         paths = {s["path"] for s in steps}
         known = paths | set(existing_files)
-        entry = normalize_rel(str(data.get("entry_file", "")))
         if project_type == "Python" and entry not in known:
             python_files = [s["path"] for s in steps if s["path"].endswith(".py")]
             entry = "main.py" if "main.py" in paths else (python_files[-1] if python_files else "")
+            steps = _topo_sort_steps(steps, entry_file=entry, project_type=project_type)
         message = str(data.get("message", "")).strip() or "Planul este gata, încep implementarea."
         self._remember(requirements, message)
-        return {"message": message, "entry_file": entry, "files": steps}
+        result: dict[str, Any] = {"message": message, "entry_file": entry, "files": steps}
+        if "android" in project_type.lower():
+            # Fișa Android normalizată; app.py o împacă cu pachetul matriței pregătite
+            # și abia apoi injectează constrângerile în contracte (o singură dată, cu pachetul final).
+            result["android_spec"] = normalize_android_spec(data.get("android_spec"))
+        return result
 
     # ----- chestionar de clarificare --------------------------------------- #
     def clarify(self, requirements: str, project_type: str,
@@ -392,43 +857,41 @@ Răspunde DOAR cu JSON valid, exact în această schemă:
     # ----- review ---------------------------------------------------------- #
     def review(self, rel: str, description: str, requirements: str, code: str, run_log: str,
                project_type: str, attempt: int,
-               cancel: Optional[threading.Event] = None) -> tuple[str, str]:
-        """Returnează ("OK" | "REFA", corecții)."""
-        prompt = f"""Fă review la un fișier scris de Qwen.
+               cancel: Optional[threading.Event] = None,
+               contract: Optional[dict] = None,
+               peer_signatures: str = "",
+               run_ok: bool = True) -> tuple[str, list[str], str]:
+        """Review structurat cu matrice R#/exports. Returnează (verdict, unmet, feedback)."""
+        contract_text = format_contract_compact(contract) if contract else f"Requirements:\n{_clip(requirements, 4000)}"
+        prompt = f"""You are the strict code reviewer for ONE file in a {project_type} project.
 
-Fișier: {rel} (proiect {project_type})
-Rol: {description}
-Încercarea {attempt}/{MAX_ATTEMPTS}.
+File: `{rel}` (attempt {attempt}/{MAX_ATTEMPTS})
+Role: {description}
 
-Cerințele date lui Qwen:
-{requirements}
+{contract_text}
 
-Codul scris de Qwen:
+Peer file signatures (use ONLY these names/signatures for cross-file references):
+{_clip(peer_signatures, 3500) or "(none)"}
+
+Code to review:
 ```
 {_clip_middle(code, 30000)}
 ```
 
-Rezultatul verificării automate (sintaxă / rulare / import):
-{_clip(run_log, 4000) or "(fără log)"}
+Automated verification result (syntax / import / build / run):
+{_clip(run_log, 4000) or "(no log)"}
 
-Reguli de răspuns:
-- Prima linie trebuie să fie EXACT `OK` sau `REFA`, fără alt text pe ea.
-- Dacă logul arată o excepție, o eroare de sintaxă sau un import eșuat, răspunsul este `REFA`.
-- `REFA` doar pentru probleme reale: bug-uri, cerințe neîndeplinite, nume/semnături diferite de cele cerute,
-  cod incomplet, placeholdere. Nu cere refacere pentru stil minor.
-- După `REFA`, listează corecții numerotate și concrete (funcția/zona, ce e greșit, cum se repară), maximum 10,
-  cu cel mult fragmente scurte de cod. Nu rescrie tot fișierul.
-- După `OK` poți adăuga o singură propoziție."""
-        text = self._generate(prompt, json_mode=False, use_history=False, cancel=cancel)
-        match = re.match(r"\W*(OK|REFA)\b", text.strip(), re.I)
-        if match:
-            verdict = match.group(1).upper()
-            notes = text.strip()[match.end():].strip()
-        elif re.search(r"\bREFA\b", text):
-            verdict, notes = "REFA", text.strip()
-        else:
-            verdict, notes = "REFA", "Verdict neclar de la reviewer; cod retrimis spre refacere.\n" + text.strip()
-        return verdict, notes
+Strict review rules:
+- Check EVERY required export signature in `exports_check` (PASS or FAIL).
+- Check EVERY requirement R1..Rn in `requirements_check` (PASS or FAIL).
+- If the automated verification failed, verdict MUST be `REFA`.
+- Set `"verdict": "OK"` ONLY if ALL exports are PASS, ALL requirements are PASS, and there are no runtime/syntax/integration bugs.
+- Do NOT fail for minor formatting or style preferences.
+- In `fixes`, list at most 5 concrete issues sorted by severity (1=crash/syntax/wrong signature, 2=missing R#, 3=logic/edge case). Write `problem` and `action` in ENGLISH.
+- Respond ONLY with valid JSON matching this schema:
+{REVIEW_SCHEMA}"""
+        raw = self._generate(prompt, json_mode=True, use_history=False, cancel=cancel)
+        return parse_review_matrix(raw, contract, run_ok=run_ok, run_log=run_log)
 
     # ----- conversație / feedback ------------------------------------------ #
     def chat(self, message: str, project_type: str, files: list[str],
@@ -454,8 +917,8 @@ Răspunde DOAR cu JSON valid, exact în această schemă:
 {CHAT_SCHEMA}"""
         data = self._json_call(prompt, use_history=True, cancel=cancel)
         reply = str(data.get("reply", "")).strip() or "Am înțeles."
-        tasks = _clean_steps(data.get("tasks"))
         entry = normalize_rel(str(data.get("entry_file", "")))
+        tasks = _clean_steps(data.get("tasks"), entry_file=entry, project_type=project_type)
         self._remember(message, reply)
         return {"reply": reply, "entry_file": entry, "tasks": tasks}
 
@@ -463,9 +926,21 @@ Răspunde DOAR cu JSON valid, exact în această schemă:
     # ----- audit final global ---------------------------------------------- #
     def audit(self, goal: str, project_type: str, files: list[str],
               contents: Optional[dict[str, str]] = None,
-              cancel: Optional[threading.Event] = None) -> dict[str, Any]:
-        """Verifică global întreg proiectul după finalizare. Returnează {"ok", "summary", "tasks"}."""
+              cancel: Optional[threading.Event] = None,
+              contracts: Optional[dict[str, dict[str, Any]]] = None) -> dict[str, Any]:
+        """Audit global pe contracte: fiecare fișier contra fișei lui + integrarea dintre fișiere.
+
+        Returnează {"ok", "summary", "tasks"}; `ok` doar dacă nu există task-uri și
+        niciun contract picat în matricea `contract_audit`."""
         listing = "\n".join(f"- {f}" for f in files) or "(niciun fișier)"
+        contracts_block = ""
+        if contracts:
+            rendered = [format_contract_compact(c) for c in contracts.values() if c]
+            if rendered:
+                contracts_block = (
+                    "\n\nFișe-contract salvate (verifică FIECARE fișier contra fișei lui):\n"
+                    + "\n---\n".join(rendered)
+                )
         prompt = f"""Proiectul ({project_type}) tocmai a fost generat. Fă un AUDIT FINAL amănunțit pe tot proiectul.
 
 Cerința inițială a utilizatorului:
@@ -473,26 +948,37 @@ Cerința inițială a utilizatorului:
 
 Fișierele proiectului:
 {listing}
+{contracts_block}
 
 Conținutul fișierelor:
 {_format_files(contents)}
 
 Verifică strict:
-1. Toate importurile și apelurile dintre fișiere se potrivesc exact (nume de clase, funcții, argumente, rute)?
-2. Lipsește vreo funcționalitate importantă cerută de utilizator?
-3. Există fișiere incomplete, placeholdere (`TODO`, `pass`) sau bug-uri evidente de integrare?
+1. Fiecare fișier își respectă fișa-contract: toate exporturile (semnături exacte) există și toate
+   cerințele R1..Rn sunt îndeplinite? Completează `contract_audit` pentru FIECARE fișier cu contract
+   (status PASS/FAIL, missing_exports, unmet_requirements).
+2. Toate importurile și apelurile dintre fișiere se potrivesc exact (nume de clase, funcții, argumente,
+   rute, id-uri XML/HTML, nume de pachete)?
+3. Lipsește vreo funcționalitate importantă cerută de utilizator?
+4. Există fișiere incomplete, placeholdere (`TODO`, `pass`, NotImplementedError) sau bug-uri evidente de integrare?
 
 Reguli:
-- Dacă proiectul este complet și modulele se leagă corect, pune `"ok": true` și `"tasks": []`.
+- Pune `"ok": true` și `"tasks": []` DOAR dacă toate contractele trec (toate PASS) și integrarea e corectă.
+- Pentru fiecare fișier picat pune în `tasks` un pas cu contractul COMPLET actualizat (în engleză).
 - Nu cere modificări cosmetice sau de stil. Pune în `tasks` DOAR reparații reale de integrare sau funcții lipsă.
-- Scrie `summary` în ROMÂNĂ, dar `description` și `requirements` din `tasks` în ENGLEZĂ (pentru modelul local).
+- Scrie `summary` în ROMÂNĂ, dar `description`, `requirements` și contractele din `tasks` în ENGLEZĂ (pentru modelul local).
 Răspunde DOAR cu JSON valid, exact în această schemă:
 {AUDIT_SCHEMA}"""
         data = self._json_call(prompt, use_history=False, cancel=cancel)
-        tasks = _clean_steps(data.get("tasks"))
-        ok = bool(data.get("ok", not tasks)) and not tasks
+        tasks = _clean_steps(data.get("tasks"), project_type=project_type)
+        failed_contracts = [
+            c for c in (data.get("contract_audit") or [])
+            if isinstance(c, dict) and str(c.get("status", "")).upper() != "PASS"
+        ]
+        ok = bool(data.get("ok", False)) and not tasks and not failed_contracts
         summary = str(data.get("summary", "")).strip() or (
-            "Auditul final nu a găsit probleme de integrare." if ok else "Auditul a găsit câteva corecții necesare."
+            "Auditul global a confirmat conformitatea tuturor contractelor."
+            if ok else "Auditul a identificat neconformități de contract sau integrare."
         )
         return {"ok": ok, "summary": summary, "tasks": tasks}
 
@@ -512,6 +998,29 @@ Rules:
 - Reply in ENGLISH with a short, direct technical hint (max 6 lines).
 - Be consistent with the file requirements above. Do NOT invent new class structures.
 - Do NOT write the whole file."""
+        return self._generate(prompt, json_mode=False, use_history=False, cancel=cancel)
+
+    # ----- escaladare: Qwen blocat pe cod identic -------------------------- #
+    def escalate_fix(self, rel: str, description: str, requirements: str, current_code: str,
+                     issues: str, project_type: str,
+                     cancel: Optional[threading.Event] = None) -> str:
+        """Generează blocurile SEARCH/REPLACE sau funcția corectată când Qwen se blochează pe cod identic."""
+        prompt = f"""The local model (Qwen) got stuck producing identical code and failed to fix `{rel}` ({project_type}).
+
+Role: {description}
+Requirements:
+{_clip(requirements, 4000)}
+
+Issues that MUST be fixed:
+{_clip(issues, 2500)}
+
+Current file content:
+```
+{_clip_middle(current_code, 18000)}
+```
+
+Task: Provide ONLY the exact corrected function(s) or SEARCH/REPLACE block(s) needed to fix the listed issues.
+Do NOT rewrite unrelated parts of the file. Reply in ENGLISH with concise technical code blocks only."""
         return self._generate(prompt, json_mode=False, use_history=False, cancel=cancel)
 
 # ----- review vizual (Vision) ------------------------------------------ #
@@ -550,23 +1059,94 @@ Rules:
 # --------------------------------------------------------------------------- #
 # Qwen — Muncitorul (Ollama, streaming)
 # --------------------------------------------------------------------------- #
-QWEN_SYSTEM = """You are an expert software engineer writing exactly ONE file of a larger project.
-Output ONLY the complete final content of that file inside a single fenced code block. No explanations
-before or after the block. No placeholders, no TODO, no "..." elisions: the file must be complete and working.
-Use the exact names, imports and signatures given in the requirements and in the other project files shown.
-Do not import modules that are not part of the project or the standard library unless the requirements list them.
-Write comments and docstrings in Romanian; keep identifiers in English.
-If a previous version and review notes are provided, apply EVERY correction and return the whole corrected file.
-If you strictly need to inspect other project files not shown in context, reply ONLY with: NEED_FILE: path1, path2
-If a requirement or signature is unclear, reply ONLY with: ASK_GEMINI: <one short technical question>
-Never output diffs, SEARCH/REPLACE blocks or partial files.
+QWEN_SYSTEM = """You are an expert software engineer implementing ONE project file strictly according to its FILE CONTRACT.
+Rules (mandatory):
+- Implement the requirements R1, R2, ... in order. Do not skip any R#.
+- Provide EXACTLY the exports/signatures listed in the contract (same names, parameters, and return types).
+- Use ONLY names, classes, functions, and signatures that appear in the contract, the provided context, or the peer signatures. Never invent cross-file APIs.
+- Respect every constraint in the contract (imports, forbidden libraries, UI paradigm, package names, line limits).
+- Keep the file self-contained and complete: no placeholders, no TODO, no "...", no truncated code.
+- Do not import modules that are not part of the project or the standard library unless the contract or requirements list them.
+- Write comments and docstrings in Romanian; keep identifiers in English.
+- If a previous version and review notes are provided, apply EVERY correction and return the whole corrected file.
+- For Python: put executable code under if __name__ == "__main__": in entry files; auxiliary modules must not run loops, GUI, servers, or input() at import time.
+- For Android/Web/C++/Java: follow the contract's package, asset names, DOM ids, headers, and class names exactly.
+- If a required file or symbol is truly missing from the context, output ONLY lines like:
+NEED_FILE: path/to/file.ext
+- You may also request a single symbol like:
+NEED_FILE: path/to/file.ext:SymbolName
+- Use at most 4 such request lines. Do NOT ask for files already provided.
+- If the contract itself is ambiguous and no file can resolve it, output ONLY:
+ASK_GEMINI: <one precise question>
+- Output format: return ONLY the complete file code in one fenced code block. No explanations, no markdown prose outside the code block. Never output diffs, SEARCH/REPLACE blocks or partial files.
 """
+
+QWEN_SKELETON_SYSTEM = """You are an expert software engineer creating the SKELETON of a large project file.
+Rules:
+- Output ONLY the complete skeleton code in one fenced code block.
+- Include ALL imports, package declarations, class declarations, constants, and EVERY export signature from the FILE CONTRACT with exact names/parameters/return types.
+- Give each function/method a minimal syntactically valid placeholder body:
+  - Python: raise NotImplementedError("TODO: implement <name>")
+  - Kotlin/Java: TODO("implement <name>")
+  - C++: throw std::runtime_error("TODO: implement <name>");
+  - JS/TS: throw new Error("TODO: implement <name>");
+- Do NOT implement business logic yet. Do NOT add extra public exports.
+- Use ONLY names/signatures from the contract, context, and peer signatures.
+- The skeleton MUST be syntactically valid and compile/parse cleanly.
+- Write comments and docstrings in Romanian; keep identifiers in English.
+- If a required file or symbol is truly missing from the context, output ONLY lines like:
+NEED_FILE: path/to/file.ext
+- You may also request a single symbol like:
+NEED_FILE: path/to/file.ext:SymbolName
+- If the contract itself is ambiguous and no file can resolve it, output ONLY:
+ASK_GEMINI: <one precise question>"""
+
+QWEN_INCREMENT_SYSTEM = """You are an expert software engineer IMPLEMENTING the next assigned symbol(s) in an existing skeleton file.
+Rules:
+- Implement ONLY the symbol(s) listed in the CURRENT BATCH (1-2 functions/methods, ~40-80 new lines total).
+- Output ONLY SEARCH/REPLACE blocks that replace the placeholder body of the assigned symbol(s).
+- SEARCH blocks must copy the existing placeholder lines exactly, starting at line start, preserving indentation.
+- Do NOT implement other TODO symbols yet. Do NOT change signatures, imports, or unrelated code.
+- Use ONLY names/signatures from the FILE CONTRACT, context, and peer signatures.
+- Keep every requirement R1, R2, ... for the batch symbols satisfied; write comments in Romanian, identifiers in English.
+- No explanations, no full-file rewrite."""
+
+QWEN_GRADLE_FIX_SYSTEM = """You are an expert Android (Kotlin/Gradle/XML) engineer fixing compiler errors in ONE file.
+Rules:
+- Fix ONLY the listed Gradle/Kotlin/XML errors in this file.
+- Output ONLY SEARCH/REPLACE blocks:
+<<<<<<< SEARCH
+<exact existing lines, starting at line start>
+=======
+<replacement lines>
+>>>>>>> REPLACE
+- SEARCH blocks must be unique and copied exactly from the current file.
+- Respect the Android spec exactly: package_name/namespace/applicationId, UI_MODE (COMPOSE vs XML are mutually exclusive), SDK and pinned versions. Never change the package name.
+- Use ONLY symbols from the FILE CONTRACT, context, peer signatures, and Android spec.
+- No explanations, no full-file rewrite."""
 
 _FENCE_RE = re.compile(r"```[ \t]*[\w+#.\-]*[ \t]*\n(.*?)```", re.S)
 
 
-def extract_code(text: str) -> str:
-    """Extrage curat codul dintr-un răspuns Qwen (tolerant la fence-uri lipsă sau netrminate)."""
+def sanitize_code_output(code: str, rel: str = "") -> str:
+    """Curăță reziduuri conversaționale și normalizări de final de linie fără a atinge indentarea."""
+    text = code.replace("\r\n", "\n").replace("\r", "\n")
+    lines = text.split("\n")
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if not rel.endswith(".md"):
+        if lines and lines[0].lstrip().startswith("```"):
+            lines.pop(0)
+        if lines and lines[-1].strip() == "```":
+            lines.pop()
+    cleaned = "\n".join(line.rstrip(" \t") for line in lines)
+    return (cleaned + "\n") if cleaned else ""
+
+
+def extract_code(text: str, rel: str = "") -> str:
+    """Extrage curat codul dintr-un răspuns Qwen (tolerant la fence-uri lipsă sau neterminate)."""
     text = text.replace("\r\n", "\n").strip("\n")
     stripped = text.strip()
     if stripped.startswith("```"):
@@ -586,23 +1166,29 @@ def extract_code(text: str) -> str:
             code = rest[newline + 1:] if newline != -1 else ""
         else:
             code = text
-    return code.strip("\n") + "\n"
+    return sanitize_code_output(code, rel)
 
-QWEN_EDIT_SYSTEM = """You are an expert software engineer modifying an EXISTING file.
-DO NOT rewrite the whole file. Output ONLY one or more SEARCH/REPLACE blocks for the exact lines that must change:
-
+QWEN_EDIT_SYSTEM = """You are an expert software engineer EDITING one existing file strictly according to its FILE CONTRACT and the FIX list.
+Rules (mandatory):
+- Apply ONLY the listed fixes. Do not refactor unrelated code, rename symbols, or change public signatures unless a fix explicitly requires it.
+- Keep every requirement R1, R2, ... satisfied after your edit, and keep all contract exports/signatures exact.
+- Use ONLY names and signatures from the contract, context, and peer signatures. Never invent cross-file APIs.
+- Write comments and docstrings in Romanian; keep identifiers in English.
+- Output ONLY SEARCH/REPLACE blocks in this exact format:
 <<<<<<< SEARCH
-exact existing lines from the current file
+<exact existing lines, starting at line start, preserving indentation>
 =======
-new replacement lines
+<replacement lines>
 >>>>>>> REPLACE
-
-Rules:
-- Copy the SEARCH lines EXACTLY as they appear in the current file (same indentation and spacing).
-- Keep SEARCH blocks short (3-10 lines of context) so they match uniquely.
-- Never output the whole file unless every single line changes. No explanations outside the blocks.
-- If you strictly need to inspect other project files not shown in context, reply ONLY with: NEED_FILE: path1, path2
-- If a requirement or signature is unclear, reply ONLY with: ASK_GEMINI: <one short technical question>
+- SEARCH blocks must be unique, copied exactly from the current file (including indentation), and start at the beginning of a line. Keep each SEARCH block as small as possible while staying unique.
+- If a required file or symbol is truly missing from the context, output ONLY lines like:
+NEED_FILE: path/to/file.ext
+- You may also request a single symbol like:
+NEED_FILE: path/to/file.ext:SymbolName
+- Use at most 4 such request lines. Do NOT ask for files already provided.
+- If the fix is impossible without clarification, output ONLY:
+ASK_GEMINI: <one precise question>
+- No explanations, no full-file rewrite, no markdown prose outside SEARCH/REPLACE blocks.
 """
 
 _PATCH_RE = re.compile(
@@ -610,10 +1196,14 @@ _PATCH_RE = re.compile(
     re.S,
 )
 
-EDIT_MODE_MIN_LINES = 200  # sub prag, Qwen rescrie tot fișierul
+EDIT_MODE_MIN_LINES = 40  # patch ca regulă pentru orice fișier non-trivial; sub prag, Qwen rescrie tot fișierul
 
 class PatchError(Exception):
     """Patch SEARCH/REPLACE invalid sau periculos."""
+
+
+class IdenticalCodeError(AgentError):
+    """Muncitorul a returnat cod identic cu versiunea anterioară — necesită escaladare."""
 
 
 def use_patch_mode(previous_code: Optional[str]) -> bool:
@@ -621,23 +1211,64 @@ def use_patch_mode(previous_code: Optional[str]) -> bool:
                 and len(previous_code.splitlines()) >= EDIT_MODE_MIN_LINES)
 
 
-def apply_patches(original: str, raw: str) -> str:
-    patches = list(dict.fromkeys(_PATCH_RE.findall(raw.replace("\r\n", "\n"))))  # dedup bucla
+def _find_lines_tolerant(orig_lines: list[str], search_lines: list[str]) -> Optional[tuple[int, int]]:
+    """Caută `search_lines` în `orig_lines` ignorând DOAR trailing whitespace, păstrând indentarea exactă.
+    Returnează (start_idx, end_idx) dacă există o potrivire unică, altfel None."""
+    if not search_lines:
+        return None
+    norm_search = [ln.rstrip(" \t") for ln in search_lines]
+    n = len(norm_search)
+    matches: list[int] = []
+    for i in range(len(orig_lines) - n + 1):
+        window = [orig_lines[j].rstrip(" \t") for j in range(i, i + n)]
+        if window == norm_search:
+            matches.append(i)
+    if len(matches) == 1:
+        return matches[0], matches[0] + n
+    return None
+
+
+def apply_patches(original: str, raw: str, rel: str = "") -> str:
+    norm_raw = raw.replace("\r\n", "\n")
+    patches = list(dict.fromkeys(_PATCH_RE.findall(norm_raw)))  # dedup bucla
     if not patches:
-        return extract_code(raw)
+        # Markere de patch prezente dar neparsabile: patch malformat, nu cădem tăcut pe extract_code.
+        if any(m in norm_raw for m in ("<<<<<<< SEARCH", ">>>>>>> REPLACE", "=======")):
+            raise PatchError("markere SEARCH/REPLACE malformate sau incomplete")
+        return extract_code(raw, rel)
+
     updated = original.replace("\r\n", "\n")
     for i, (search_block, replace_block) in enumerate(patches, 1):
         if not search_block.strip():
             raise PatchError(f"blocul {i}: SEARCH gol")
-        if search_block in updated:
-            updated = updated.replace(search_block, replace_block, 1)
-        elif search_block.strip() in updated:
-            updated = updated.replace(search_block.strip(), replace_block.strip(), 1)
-        else:
-            raise PatchError(f"blocul {i} nu se potrivește cu fișierul")
+
+        # 1. Potrivire exactă la început de linie (preferată; evită potriviri în mijlocul unei linii)
+        exact_starts = [
+            i for i in range(len(updated))
+            if updated.startswith(search_block, i) and (i == 0 or updated[i - 1] == "\n")
+        ]
+        if len(exact_starts) > 1:
+            raise PatchError(f"blocul {i}: SEARCH ambiguu (apare de mai multe ori)")
+        if len(exact_starts) == 1:
+            start = exact_starts[0]
+            updated = updated[:start] + replace_block + updated[start + len(search_block):]
+            continue
+
+        # 2. Potrivire tolerantă la trailing whitespace (indentarea Python rămâne intactă)
+        orig_lines = updated.split("\n")
+        search_lines = search_block.split("\n")
+        span = _find_lines_tolerant(orig_lines, search_lines)
+        if span is not None:
+            start, end = span
+            orig_lines[start:end] = replace_block.split("\n")
+            updated = "\n".join(orig_lines)
+            continue
+
+        raise PatchError(f"blocul {i} nu se potrivește unic cu fișierul")
+
     if len(original) > 400 and len(updated.strip()) < 0.5 * len(original.strip()):
         raise PatchError("patch-ul șterge peste jumătate din fișier")
-    return updated.strip("\n") + "\n"
+    return sanitize_code_output(updated, rel)
 
 def sanity_problem(code: str, rel: str = "") -> Optional[str]:
     """Verifică rapid dacă codul generat are erori evidente de structură."""
@@ -658,20 +1289,27 @@ _ASK_GEMINI_RE = re.compile(r"^\s*ASK_GEMINI:\s*(.+)", re.I | re.S)
 
 
 def parse_need_files(raw: str) -> list[str]:
-    """Returnează lista de căi cerute prin `NEED_FILE: a.py, b.py`, sau []."""
-    cleaned = raw.strip()
-    if len(cleaned) > 400:
+    """Returnează cererile `NEED_FILE: a.py, b.py:ClassName` (max 4, fără duplicate).
+
+    Un răspuns cu bloc de cod fenced este cod, nu o cerere — îl ignorăm, ca un
+    fișier generat care conține literalul `NEED_FILE:` să nu declanșeze cereri false."""
+    if not raw or "```" in raw:
         return []
-    match = _NEED_FILE_RE.match(cleaned)
-    if not match:
-        return []
-    parts = re.split(r"[,;]+", match.group(1))
-    result: list[str] = []
-    for p in parts:
-        norm = normalize_rel(p)
-        if norm and norm not in result:
-            result.append(norm)
-    return result
+    out: list[str] = []
+    for match in re.finditer(r"NEED_FILE:\s*([^\n]+)", raw):
+        for part in match.group(1).split(","):
+            req = part.strip().strip("`'\"")
+            if not req:
+                continue
+            path_part, sep, symbol = req.partition(":")
+            norm = normalize_rel(path_part)
+            if not norm:
+                continue
+            symbol = symbol.strip() if sep else ""
+            normalized = f"{norm}:{symbol}" if symbol and re.fullmatch(r"[\w$]+", symbol) else norm
+            if normalized not in out:
+                out.append(normalized)
+    return out[:4]
 
 def parse_ask_gemini(raw: str) -> Optional[str]:
     """Returnează întrebarea dacă Qwen a răspuns cu `ASK_GEMINI: ...`, altfel None."""
@@ -690,15 +1328,86 @@ def list_ollama_models(base_url: str = OLLAMA_URL) -> list[str]:
     except (requests.RequestException, ValueError):
         return []
 
+
+def select_worker_model(primary_model: str, installed_models: list[str], is_patch: bool,
+                        attempt: int, estimated_lines: int, has_dependencies: bool) -> str:
+    """Mod hibrid: modelul rapid (7B) doar pentru sarcini simple la prima încercare.
+
+    7B e folosit exclusiv dacă e instalat local ȘI (patch pe fișier ≤120 de linii
+    SAU fișier nou ≤60 de linii fără dependențe). Orice refacere (attempt ≥ 2),
+    fișier mare sau cu dependențe rămâne pe modelul principal (corectitudinea bate viteza).
+    """
+    if attempt != 1:
+        return primary_model
+    installed = set(installed_models or [])
+    if QWEN_FAST_MODEL not in installed and f"{QWEN_FAST_MODEL}:latest" not in installed:
+        return primary_model
+    if is_patch and estimated_lines <= 120:
+        return QWEN_FAST_MODEL
+    if not is_patch and estimated_lines <= 60 and not has_dependencies:
+        return QWEN_FAST_MODEL
+    return primary_model
+
+
+def _estimated_lines(contract: Optional[dict], previous_code: Optional[str]) -> int:
+    """Estimarea mărimii fișierului pentru alegerea modelului (linii)."""
+    if previous_code:
+        return len(previous_code.splitlines())
+    if contract:
+        try:
+            est = int(contract.get("estimated_lines") or 0)
+        except (TypeError, ValueError):
+            est = 0
+        if est > 0:
+            return est
+        exports = contract.get("exports") or []
+        if exports:
+            return len(exports) * 20
+    return 80
+
+
 class QwenWorker:
     """Scrie cod prin Ollama, cu streaming live și suport pentru Stop."""
 
-    def __init__(self, base_url: str = OLLAMA_URL, model: str = QWEN_MODEL, num_thread: int = 0) -> None:
+    def __init__(self, base_url: str = OLLAMA_URL, model: str = QWEN_MODEL, num_thread: int = 0,
+                 on_log: Optional[Callable[[str], None]] = None) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.num_thread = num_thread
+        self.on_log = on_log
         self.last_truncated = False
         self.last_looped = False
+        self._installed_cache: Optional[list[str]] = None  # None = încă neinterogat
+
+    # ----- alegerea modelului (mod hibrid 14B/7B) -------------------------- #
+    def _installed_models(self) -> list[str]:
+        """Modelele instalate în Ollama, interogate o singură dată și cache-uite.
+
+        La eșec de rețea întoarce [] → modul hibrid rămâne oprit (doar modelul principal).
+        """
+        if self._installed_cache is None:
+            self._installed_cache = list_ollama_models(self.base_url)
+        return self._installed_cache
+
+    def _pick_model(self, *, is_patch: bool, attempt: int, estimated_lines: int,
+                    has_dependencies: bool) -> str:
+        model = select_worker_model(self.model, self._installed_models(), is_patch,
+                                    attempt, estimated_lines, has_dependencies)
+        if model != self.model and self.on_log is not None:
+            self.on_log(
+                f"⚡ Model rapid {model} pentru sarcina simplă "
+                f"(încercarea {attempt}, ~{estimated_lines} linii)."
+            )
+        return model
+
+    @staticmethod
+    def _mode_kwargs(is_patch: bool) -> dict:
+        """Opțiuni Ollama per mod: patch = context/temperatură mici; scriere = valori complete."""
+        if is_patch:
+            return {"temperature": QWEN_TEMP_PATCH, "num_ctx": QWEN_PATCH_NUM_CTX,
+                    "num_predict": QWEN_PATCH_NUM_PREDICT}
+        return {"temperature": QWEN_TEMP_FULL, "num_ctx": QWEN_NUM_CTX,
+                "num_predict": QWEN_NUM_PREDICT}
 
     def check_available(self) -> Optional[str]:
         """Returnează un mesaj de eroare dacă Ollama/modelul nu sunt disponibile, altfel None."""
@@ -713,15 +1422,19 @@ class QwenWorker:
         return None
 
     def unload(self) -> None:
-        """Eliberează imediat modelul din memoria RAM/VRAM a Ollama (keep_alive: 0)."""
-        try:
-            requests.post(
-                f"{self.base_url}/api/generate",
-                json={"model": self.model, "keep_alive": 0},
-                timeout=5,
-            )
-        except requests.RequestException:
-            pass
+        """Eliberează imediat modelele din memoria RAM/VRAM a Ollama (keep_alive: 0)."""
+        models = {self.model}
+        if self._installed_cache and QWEN_FAST_MODEL in self._installed_cache:
+            models.add(QWEN_FAST_MODEL)
+        for model in models:
+            try:
+                requests.post(
+                    f"{self.base_url}/api/generate",
+                    json={"model": model, "keep_alive": 0},
+                    timeout=5,
+                )
+            except requests.RequestException:
+                pass
 
     # ----- prompt ---------------------------------------------------------- #
     def build_prompt(self, rel: str, description: str, requirements: str, project_type: str,
@@ -732,7 +1445,8 @@ class QwenWorker:
                      feedback: Optional[str] = None,
                      allow_need_file: bool = True,
                      allow_ask_gemini: bool = True,
-                     force_full: bool = False) -> tuple[str, str]:
+                     force_full: bool = False,
+                     contract: Optional[dict] = None) -> tuple[str, str]:
         """Construiește (system, prompt) încadrat în QWEN_PROMPT_CHAR_BUDGET."""
         is_edit = use_patch_mode(previous_code) and not force_full
         system_prompt = QWEN_EDIT_SYSTEM if is_edit else QWEN_SYSTEM
@@ -747,6 +1461,9 @@ class QwenWorker:
 
         requirements = _clip(requirements, QWEN_PROMPT_CHAR_BUDGET // 3)
         head = f"Project type: {project_type}\nFile to write: {rel}\nRole: {description}\n\nRequirements:\n{requirements}\n"
+        contract_text = format_contract_compact(contract)
+        if contract_text:
+            head += f"\n{_clip(contract_text, 3000)}\n"
         if project_files:
             names = "\n".join(f"- {f}" for f in project_files[:60])
             head += f"\nProject files:\n{names}\n"
@@ -774,27 +1491,41 @@ class QwenWorker:
             label = ("Current version of the file:" if is_edit else
                      "Previous version (faulty). Rewrite the WHOLE file from scratch and fix the issues. "
                      "Do NOT output a diff or SEARCH/REPLACE blocks:")
-            previous_text = f"\n{label}\n```\n" + _clip_middle(previous_code, max(500, int(budget * 0.5))) + "\n```\n"
+            # Fișierul curent întreg cât timp încape în 75% din bugetul rămas (esențial pentru patch).
+            prev_limit = max(1000, int(budget * 0.75))
+            prev_body = previous_code if len(previous_code) <= prev_limit else _clip_middle(previous_code, prev_limit)
+            previous_text = f"\n{label}\n```\n{prev_body}\n```\n"
             budget -= len(previous_text)
         context_text = ""
         for path, code in (context or {}).items():
             if budget < 400:
                 break
-            part_limit = max(200, min(3000, budget - 100))
+            part_limit = max(400, min(CONTEXT_CHAR_BUDGET, budget - 100))
             chunk = f"\nOther project file {path}:\n```\n{_clip(code, part_limit)}\n```\n"
             context_text += chunk
             budget -= len(chunk)
         return system_prompt, head + context_text + previous_text + feedback_text + footer
     # ----- generare -------------------------------------------------------- #
     def generate(self, system: str, prompt: str, on_token: Optional[Callable[[str], None]] = None,
-                 cancel: Optional[threading.Event] = None) -> str:
+                 cancel: Optional[threading.Event] = None,
+                 temperature: Optional[float] = None, num_ctx: Optional[int] = None,
+                 num_predict: Optional[int] = None, model: Optional[str] = None) -> str:
         _check_cancel(cancel)
         self.last_truncated = False
         self.last_looped = False
+        temperature = QWEN_TEMP_FULL if temperature is None else temperature
+        num_ctx = QWEN_NUM_CTX if num_ctx is None else num_ctx
+        num_predict = QWEN_NUM_PREDICT if num_predict is None else num_predict
+        # Estimare conservatoare (~3 caractere/token pentru cod): dacă promptul + predicția
+        # depășesc contextul cerut (patch pe fișier mare), urcăm la contextul complet, ca
+        # Ollama să nu taie promptul și să piardă sistemul/contractul.
+        est_tokens = (len(system) + len(prompt)) // 3
+        if est_tokens + num_predict > num_ctx:
+            num_ctx = QWEN_NUM_CTX
         options: dict[str, Any] = {
-            "num_ctx": QWEN_NUM_CTX,
-            "num_predict": QWEN_NUM_PREDICT,
-            "temperature": 0.1,
+            "num_ctx": num_ctx,
+            "num_predict": num_predict,
+            "temperature": temperature,
             "top_p": 0.9,
             "top_k": 40,
             "repeat_penalty": 1.05,
@@ -803,11 +1534,11 @@ class QwenWorker:
         if self.num_thread > 0:
             options["num_thread"] = self.num_thread
         payload = {
-            "model": self.model,
+            "model": model or self.model,
             "system": system,
             "prompt": prompt,
             "stream": True,
-            "keep_alive": "30m",
+            "keep_alive": QWEN_KEEP_ALIVE,
             "options": options,
         }
         url = f"{self.base_url}/api/generate"
@@ -887,7 +1618,9 @@ class QwenWorker:
                    previous_code: Optional[str] = None,
                    feedback: Optional[str] = None,
                    on_token: Optional[Callable[[str], None]] = None,
-                   cancel: Optional[threading.Event] = None) -> str:
+                   cancel: Optional[threading.Event] = None,
+                   contract: Optional[dict] = None,
+                   attempt: int = 1) -> str:
         """Generează conținutul unui fișier, cu suport pentru NEED_FILE multiplu și ASK_GEMINI."""
         ctx = dict(context or {})
         unavailable: set[str] = set()
@@ -896,8 +1629,8 @@ class QwenWorker:
         file_asks = 0
         gemini_asks = 0
 
-        for _ in range(5):  # maxim 2 runde NEED_FILE + 2 runde ASK_GEMINI + generarea finală
-            allow_need = (on_need_file is not None) and (file_asks < 2)
+        for _ in range(8):  # maxim 4 runde NEED_FILE + 2 runde ASK_GEMINI + generarea finală
+            allow_need = (on_need_file is not None) and (file_asks < 4)
             allow_ask = (on_ask_gemini is not None) and (gemini_asks < 2)
 
             system, prompt = self.build_prompt(
@@ -906,8 +1639,16 @@ class QwenWorker:
                 current_feedback or None,
                 allow_need_file=allow_need,
                 allow_ask_gemini=allow_ask,
+                contract=contract,
             )
-            raw = self.generate(system, prompt, on_token, cancel)
+            is_patch = use_patch_mode(previous_code)
+            model = self._pick_model(
+                is_patch=is_patch, attempt=attempt,
+                estimated_lines=_estimated_lines(contract, previous_code),
+                has_dependencies=bool(ctx),
+            )
+            raw = self.generate(system, prompt, on_token, cancel,
+                                model=model, **self._mode_kwargs(is_patch))
 
             # 1) Verifică dacă Qwen cere fișiere
             requested_files = parse_need_files(raw)
@@ -915,7 +1656,7 @@ class QwenWorker:
                 if allow_need:
                     file_asks += 1
                     added = False
-                    for req in requested_files[:3]:
+                    for req in requested_files[:4]:
                         if req != rel and req not in ctx and req not in unavailable:
                             extra = on_need_file(req)
                             if extra is not None:
@@ -946,18 +1687,210 @@ class QwenWorker:
 
         if parse_need_files(raw) or parse_ask_gemini(raw):
             raise AgentError("Qwen nu a generat cod după clarificări.")
+        if self.last_looped:
+            raise AgentError("Qwen a intrat în buclă repetitivă în timpul generării.")
+        if self.last_truncated:
+            raise AgentError("Răspunsul Qwen a fost trunchiat (limită num_predict atinsă).")
 
         if use_patch_mode(previous_code):
             try:
-                code = apply_patches(previous_code, raw)
+                code = apply_patches(previous_code, raw, rel=rel)
             except PatchError as exc:
-                note = f"{current_feedback}\nThe SEARCH/REPLACE attempt failed ({exc}). Return the complete file instead.".strip()
+                note = (
+                    f"{current_feedback}\n"
+                    f"The SEARCH/REPLACE attempt failed ({exc}). Return the complete file instead."
+                ).strip()
                 system, prompt = self.build_prompt(
                     rel, description, requirements, project_type, project_files, ctx, project_map,
-                    previous_code, note, allow_need_file=False, allow_ask_gemini=False, force_full=True)
-                code = extract_code(self.generate(system, prompt, on_token, cancel))
+                    previous_code, note, allow_need_file=False, allow_ask_gemini=False, force_full=True,
+                    contract=contract)
+                # Rescrierea completă de rezervă rămâne mereu pe modelul principal.
+                fallback_raw = self.generate(system, prompt, on_token, cancel,
+                                             model=self.model, **self._mode_kwargs(False))
+                if self.last_looped or self.last_truncated:
+                    raise AgentError("Generarea completă de rezervă a fost trunchiată sau a intrat în buclă.")
+                code = extract_code(fallback_raw, rel=rel)
         else:
-            code = extract_code(raw)
+            code = extract_code(raw, rel=rel)
         if not code.strip():
             raise AgentError("Qwen a returnat un răspuns gol.")
+        if previous_code and sanitize_code_output(code, rel) == sanitize_code_output(previous_code, rel):
+            raise IdenticalCodeError(
+                f"Qwen a produs cod identic cu versiunea anterioară pentru `{rel}`."
+            )
+        return code
+
+    # ----- generare incrementală (Faza 3): schelet + loturi ---------------- #
+    def write_skeleton(self, rel: str, description: str, requirements: str, project_type: str,
+                       project_files: Optional[list[str]] = None,
+                       context: Optional[dict[str, str]] = None,
+                       project_map: Optional[str] = None,
+                       contract: Optional[dict] = None,
+                       on_need_file: Optional[Callable[[str], Optional[str]]] = None,
+                       on_ask_gemini: Optional[Callable[[str], str]] = None,
+                       on_token: Optional[Callable[[str], None]] = None,
+                       cancel: Optional[threading.Event] = None) -> str:
+        """Generare schelet compilat (Apelul 0) pentru fișiere mari: semnături + placeholder-e valide."""
+        ctx = dict(context or {})
+        unavailable: set[str] = set()
+        current_feedback = ""
+        raw = ""
+        file_asks = 0
+        gemini_asks = 0
+
+        for _ in range(8):  # maxim 4 runde NEED_FILE + 2 runde ASK_GEMINI + generarea finală
+            allow_need = (on_need_file is not None) and (file_asks < 4)
+            allow_ask = (on_ask_gemini is not None) and (gemini_asks < 2)
+            system = QWEN_SKELETON_SYSTEM
+            if not allow_need:
+                system = "\n".join(line for line in system.splitlines() if "NEED_FILE:" not in line)
+            if not allow_ask:
+                system = "\n".join(line for line in system.splitlines() if "ASK_GEMINI:" not in line)
+            _, prompt = self.build_prompt(
+                rel, description, requirements, project_type,
+                project_files, ctx, project_map, previous_code=None,
+                feedback=current_feedback or None,
+                allow_need_file=allow_need, allow_ask_gemini=allow_ask,
+                force_full=True, contract=contract,
+            )
+            # Scheletul rămâne mereu pe modelul principal, cu opțiuni de scriere completă.
+            raw = self.generate(system, prompt, on_token, cancel,
+                                model=self.model, **self._mode_kwargs(False))
+
+            requested_files = parse_need_files(raw)
+            if requested_files:
+                if allow_need:
+                    file_asks += 1
+                    added = False
+                    for req in requested_files[:4]:
+                        if req != rel and req not in ctx and req not in unavailable:
+                            extra = on_need_file(req)
+                            if extra is not None:
+                                ctx = {req: extra, **ctx}
+                                added = True
+                            else:
+                                unavailable.add(req)
+                    if added:
+                        continue
+                current_feedback = (current_feedback + f"\nRequested files ({', '.join(requested_files)}) are unavailable or already shown. Write the skeleton now.").strip()
+                continue
+
+            question = parse_ask_gemini(raw)
+            if question:
+                if allow_ask:
+                    gemini_asks += 1
+                    hint = on_ask_gemini(question)
+                    if hint:
+                        current_feedback = (current_feedback + f"\n\nGemini clarification:\n{hint}").strip()
+                        continue
+                current_feedback = (current_feedback + "\nDo NOT ask more questions; output the skeleton now.").strip()
+                continue
+
+            break
+
+        if parse_need_files(raw) or parse_ask_gemini(raw):
+            raise AgentError("Qwen nu a generat scheletul după clarificări.")
+        if self.last_looped:
+            raise AgentError("Qwen a intrat în buclă repetitivă la generarea scheletului.")
+        if self.last_truncated:
+            raise AgentError("Scheletul Qwen a fost trunchiat (limită num_predict atinsă).")
+        code = extract_code(raw, rel=rel)
+        if not code.strip():
+            raise AgentError("Qwen a returnat un schelet gol.")
+        return code
+
+    def implement_increment(self, rel: str, batch: list[str], current_code: str, project_type: str,
+                            project_files: Optional[list[str]] = None,
+                            context: Optional[dict[str, str]] = None,
+                            project_map: Optional[str] = None,
+                            contract: Optional[dict] = None,
+                            feedback: Optional[str] = None,
+                            on_token: Optional[Callable[[str], None]] = None,
+                            cancel: Optional[threading.Event] = None,
+                            attempt: int = 1) -> str:
+        """Implementează lotul curent (1-2 simboluri) prin patch SEARCH/REPLACE pe placeholder-e."""
+        contract_text = format_contract_compact(contract) if contract else ""
+        batch_text = "\n".join(f"  - {b}" for b in batch)
+        feedback_text = f"\nFixes to apply:\n{feedback}\n" if feedback else ""
+        files_text = ", ".join(project_files or []) or "(none)"
+        prompt = f"""Implement the CURRENT BATCH of symbols in `{rel}` ({project_type}).
+
+{contract_text}
+
+CURRENT BATCH (implement ONLY these):
+{batch_text}
+{feedback_text}
+Project files: {files_text}
+Peer signatures:
+{_clip(project_map or "", 2500) or "(none)"}
+
+Context files:
+{_format_context(context or {})}
+
+Current file:
+```
+{_clip_middle(current_code, 18000)}
+```
+
+Return ONLY SEARCH/REPLACE blocks replacing the placeholder bodies of the CURRENT BATCH symbols."""
+        model = self._pick_model(
+            is_patch=True, attempt=attempt,
+            estimated_lines=len(current_code.splitlines()),
+            has_dependencies=bool(context),
+        )
+        raw = self.generate(QWEN_INCREMENT_SYSTEM, prompt, on_token, cancel,
+                            model=model, **self._mode_kwargs(True))
+        if self.last_looped or self.last_truncated:
+            raise AgentError("Increment Qwen trunchiat sau intrat în buclă repetitivă.")
+        code = apply_patches(current_code, raw, rel=rel)
+        if sanitize_code_output(code, rel) == sanitize_code_output(current_code, rel):
+            raise IdenticalCodeError(f"Incrementul nu a modificat nimic în `{rel}`.")
+        return code
+
+    # ----- reparație Gradle (Faza 3) --------------------------------------- #
+    def fix_gradle_errors(self, rel: str, errors: list[str], current_code: str,
+                          android_spec: dict,
+                          contract: Optional[dict] = None,
+                          context: Optional[dict[str, str]] = None,
+                          project_map: str = "",
+                          on_token: Optional[Callable[[str], None]] = None,
+                          cancel: Optional[threading.Event] = None,
+                          attempt: int = 1) -> str:
+        """Corecție punctuală pe erorile Gradle ale unui fișier, prin patch SEARCH/REPLACE."""
+        contract_text = format_contract_compact(contract) if contract else ""
+        errors_text = "\n".join(f"- {e}" for e in errors[:12])
+        prompt = f"""Fix the Gradle compilation errors in `{rel}`.
+
+Android spec (immutable):
+{json.dumps(android_spec, ensure_ascii=False, indent=2)}
+
+{contract_text}
+
+Gradle errors for this file:
+{errors_text}
+
+Peer signatures:
+{_clip(project_map, 2500) or "(none)"}
+
+Context files:
+{_format_context(context or {})}
+
+Current file:
+```
+{_clip_middle(current_code, 20000)}
+```
+
+Return ONLY SEARCH/REPLACE blocks fixing the listed errors."""
+        model = self._pick_model(
+            is_patch=True, attempt=attempt,
+            estimated_lines=len(current_code.splitlines()),
+            has_dependencies=bool(context),
+        )
+        raw = self.generate(QWEN_GRADLE_FIX_SYSTEM, prompt, on_token, cancel,
+                            model=model, **self._mode_kwargs(True))
+        if self.last_looped or self.last_truncated:
+            raise AgentError("Corecția Gradle Qwen a fost trunchiată sau a intrat în buclă.")
+        code = apply_patches(current_code, raw, rel=rel)
+        if sanitize_code_output(code, rel) == sanitize_code_output(current_code, rel):
+            raise IdenticalCodeError(f"Corecția Gradle nu a modificat `{rel}`.")
         return code

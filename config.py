@@ -22,15 +22,34 @@ QWEN_MODEL = "qwen2.5-coder:14b"
 QWEN_NUM_THREAD = 6                # 0 = auto (toate thread-urile); 4-6 ține laptopul mai rece
 QWEN_NUM_CTX = 8192
 QWEN_NUM_PREDICT = 4096            # tokeni maximi generați de Qwen per fișier
-QWEN_PROMPT_CHAR_BUDGET = 12000    # ~3500 tokeni de prompt, restul rămâne pentru răspuns
+QWEN_PROMPT_CHAR_BUDGET = 22000    # ~5500-6000 tokeni de prompt, încadrat sigur în QWEN_NUM_CTX = 8192
+QWEN_FAST_MODEL = "qwen2.5-coder:7b"   # model rapid opțional (mod hibrid, doar sarcini simple)
+QWEN_PATCH_NUM_CTX = 4096          # context redus la patch-uri (eliberează VRAM); urcă automat la QWEN_NUM_CTX dacă promptul nu încape
+QWEN_PATCH_NUM_PREDICT = 1200      # patch-urile sunt scurte; plafonul mic oprește buclele de generare
+QWEN_TEMP_FULL = 0.1               # temperatură scriere completă / schelet
+QWEN_TEMP_PATCH = 0.05             # temperatură patch / corecții (potrivire exactă SEARCH)
+QWEN_KEEP_ALIVE = "20m"            # modelul rămâne cald între fișiere; eliberat la ieșire prin unload()
+CONTEXT_CHAR_BUDGET = 12000        # buget de caractere pentru fișierele de context (nu bugetul de prompt Qwen)
 MAX_ATTEMPTS = 5                   # încercări per fișier
-RUN_TIMEOUT = 10                   # secunde de rulare pentru testul unui fișier Python
+RUN_TIMEOUT = 12                   # secunde de rulare pentru testul unui fișier
+GRADLE_BUILD_TIMEOUT = 1800        # secunde maxime pentru un build Gradle complet
 
 PROJECT_TYPES = ("Python", "Android", "Web", "C++", "Java")
 
+STATE_FILENAME = ".autodev_state.json"
+
 IGNORED_DIRS = {
     ".git", ".venv", "venv", "__pycache__", "node_modules", "build",
-    ".gradle", ".idea", ".mypy_cache", ".pytest_cache",
+    ".gradle", ".idea", ".mypy_cache", ".pytest_cache", ".autodev",
+    ".build_java", ".build_cpp", "dist",
+}
+
+IGNORED_FILES = {".env", STATE_FILENAME, ".DS_Store"}
+
+SOURCE_EXTS = {
+    ".py", ".kt", ".java", ".xml", ".kts", ".gradle", ".json",
+    ".html", ".htm", ".css", ".js", ".ts",
+    ".cpp", ".cc", ".cxx", ".h", ".hpp", ".txt", ".md",
 }
 
 
@@ -70,11 +89,18 @@ def write_env_values(updates: dict[str, str]) -> None:
     for key, value in updates.items():
         current[key] = str(value).replace("\n", "").replace("\r", "").strip()
     content = "".join(f"{k}={v}\n" for k, v in current.items())
-    tmp = ENV_PATH.parent / ".env.tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(content)
-    os.replace(tmp, ENV_PATH)
+    tmp = ENV_PATH.parent / f".env.{os.getpid()}.tmp"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        os.replace(tmp, ENV_PATH)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
     os.chmod(ENV_PATH, 0o600)
 
 
@@ -147,6 +173,8 @@ class Settings:
 # --------------------------------------------------------------------------- #
 def safe_join(base: str | Path, rel: str) -> Path:
     """Îmbină base + rel și garantează că rezultatul rămâne în interiorul lui base."""
+    if "\x00" in rel:
+        raise ValueError("Cale cu caracter NUL respinsă")
     base_path = Path(base).resolve()
     rel = rel.strip().replace("\\", "/")
     while rel.startswith("./"):
@@ -161,6 +189,11 @@ def safe_join(base: str | Path, rel: str) -> Path:
 
 
 def list_project_files(project_dir: str | Path, limit: int = 300) -> list[str]:
+    """Listează fișierele-sursă ale proiectului (căi relative POSIX, sortate).
+
+    Sar peste directoarele ignorate, fișierele interne (.env, stare, temporare)
+    și fișierele care nu sunt surse cunoscute.
+    """
     base = Path(project_dir)
     found: list[str] = []
     if not base.is_dir():
@@ -168,6 +201,12 @@ def list_project_files(project_dir: str | Path, limit: int = 300) -> list[str]:
     for root, dirs, files in os.walk(base):
         dirs[:] = sorted(d for d in dirs if d not in IGNORED_DIRS)
         for name in sorted(files):
+            if name in IGNORED_FILES or name.endswith(".tmp"):
+                continue
+            if Path(name).suffix.lower() not in SOURCE_EXTS and name not in (
+                "settings.gradle.kts", "build.gradle.kts",
+            ):
+                continue
             found.append(Path(root, name).relative_to(base).as_posix())
             if len(found) >= limit:
                 return found

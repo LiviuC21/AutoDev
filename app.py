@@ -1,19 +1,24 @@
 """app.py — AutoDev Studio: interfață PyQt6 (temă dark) care orchestrează Gemini (Arhitect) și Qwen (Muncitor)."""
 from __future__ import annotations
 
+import ast
 import html
 import json
+import os
 import sys
 import zipfile
 import threading
 import time
 import traceback
 import re
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from runner import (
-    deploy_and_capture_android, export_windows_exe, open_android_studio,
-    prepare_android_project, run_gradle_build, validate_file,
+    RunResult, check_syntax_only, deploy_and_capture_android, export_windows_exe,
+    load_android_spec, open_android_studio, prepare_android_project,
+    resolve_android_package, run_final_project_check, run_gradle_build,
+    save_android_spec, validate_file,
 )
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 from remote_api import RemoteAPIServer
@@ -26,10 +31,14 @@ from PyQt6.QtWidgets import (
     QPushButton, QRadioButton, QScrollArea, QSpinBox, QSplitter, QTextEdit, QVBoxLayout, QListWidget, QWidget,
 )
 
-from agents import AgentError, GeminiArchitect, QwenWorker, list_ollama_models, sanity_problem
+from agents import (
+    AgentError, GeminiArchitect, IdenticalCodeError, PatchError, QwenWorker,
+    apply_patches, inject_android_constraints, list_ollama_models,
+    normalize_android_spec, sanity_problem,
+)
 from config import (
-    GEMINI_MODELS, MAX_ATTEMPTS, PROJECT_TYPES, Cancelled, Settings,
-    list_project_files, safe_join,
+    CONTEXT_CHAR_BUDGET, GEMINI_MODELS, IGNORED_DIRS, MAX_ATTEMPTS, PROJECT_TYPES,
+    Cancelled, Settings, list_project_files, safe_join,
 )
 from github_manager import push_project
 
@@ -56,11 +65,357 @@ def load_state(project_dir: str) -> Optional[dict]:
         return None
 
 
+def atomic_write_verified(target: Path, content: str) -> None:
+    """Scrie atomic prin fișier temporar + fsync + os.replace, apoi recitește și verifică conținutul."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.parent / f".{target.name}.{os.getpid()}.tmp"
+    try:
+        with tmp.open("w", encoding="utf-8", newline="\n") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, target)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+    verified = target.read_text(encoding="utf-8")
+    if verified != content:
+        raise RuntimeError(f"Verificarea post-scriere a eșuat pentru {target.name}: conținut diferit pe disc.")
+
+
 def save_state(project_dir: str, state: dict) -> None:
     path = Path(project_dir) / STATE_FILENAME
-    tmp = Path(project_dir) / f"{STATE_FILENAME}.tmp"
-    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    atomic_write_verified(path, json.dumps(state, ensure_ascii=False, indent=2))
+
+
+# --------------------------------------------------------------------------- #
+# Istoricul încercărilor: versionare, scor, jurnal (Pasul 10 & Pasul 7)
+# --------------------------------------------------------------------------- #
+HISTORY_DIRNAME = ".autodev/history"
+
+
+def _history_dir_for(project_dir: str, rel: str) -> Path:
+    base = Path(project_dir).resolve()
+    history_root = (base / HISTORY_DIRNAME).resolve()
+    hist = (history_root / rel).resolve()
+    if hist != history_root and history_root not in hist.parents:
+        raise ValueError(f"Cale istoric nesigură: {rel}")
+    hist.mkdir(parents=True, exist_ok=True)
+    return hist
+
+
+def _record_attempt_artifact(
+    project_dir: str,
+    rel: str,
+    attempt: int,
+    code: str,
+    status: str,
+    reason: str,
+    score: int,
+) -> Path:
+    """Salvează codul și metadatele fiecărei încercări (inclusiv cele respinse) în .autodev/history."""
+    hist_dir = _history_dir_for(project_dir, rel)
+    suffix = Path(rel).suffix or ".txt"
+    code_path = hist_dir / f"attempt_{attempt}{suffix}"
+    meta_path = hist_dir / f"attempt_{attempt}.meta.json"
+
+    atomic_write_verified(code_path, code)
+    meta = {
+        "file": rel,
+        "attempt": attempt,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "status": status,  # rejected_sanity | validation_failed | review_refa | accepted | identical_code | escalated | generation_failed
+        "score": score,
+        "lines": len(code.splitlines()),
+        "reason": reason,
+    }
+    atomic_write_verified(meta_path, json.dumps(meta, ensure_ascii=False, indent=2))
+    return code_path
+
+
+@dataclass
+class AttemptRecord:
+    attempt: int
+    code: str
+    sanity_ok: bool
+    syntax_ok: bool
+    verdict: str
+    score: int
+    unmet_issues: list[str] = field(default_factory=list)
+    raw_notes: str = ""
+
+
+def _compute_attempt_score(
+    sanity_ok: bool,
+    syntax_ok: bool,
+    verdict: str,
+    unmet_issues: list[str],
+) -> int:
+    """Calculează un scor determinist pentru a compara încercările aceluiași fișier."""
+    if not sanity_ok:
+        return -1000
+    if verdict == "OK" and syntax_ok:
+        return 1000
+    score = 100 if syntax_ok else 0
+    score -= 10 * len(unmet_issues)
+    return score
+
+
+def _update_attempt_journal(
+    project_dir: str,
+    rel: str,
+    record: AttemptRecord,
+    best: Optional[AttemptRecord],
+) -> dict:
+    """Salvează pe disc jurnalul structurat al încercărilor (pentru audit/UI, NU se injectează brut în prompt)."""
+    hist_dir = _history_dir_for(project_dir, rel)
+    journal_path = hist_dir / "journal.json"
+    entries: list[dict] = []
+    if journal_path.is_file():
+        try:
+            existing = json.loads(journal_path.read_text(encoding="utf-8"))
+            if isinstance(existing.get("entries"), list):
+                entries = existing["entries"]
+        except (OSError, ValueError):
+            entries = []
+
+    entries.append({
+        "attempt": record.attempt,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "sanity_ok": record.sanity_ok,
+        "syntax_ok": record.syntax_ok,
+        "verdict": record.verdict,
+        "score": record.score,
+        "unmet_issues": record.unmet_issues,
+    })
+    journal = {
+        "file": rel,
+        "best_attempt": best.attempt if best else None,
+        "best_score": best.score if best else None,
+        "entries": entries,
+    }
+    atomic_write_verified(journal_path, json.dumps(journal, ensure_ascii=False, indent=2))
+    return journal
+
+
+def _build_clean_retry_feedback(unmet_issues: list[str], fallback_log: str) -> str:
+    """Construiește feedback curat, fără istoricul eșecurilor anterioare (previne context poisoning)."""
+    if unmet_issues:
+        bullets = "\n".join(f"- {item.lstrip('-* ')}" for item in unmet_issues[:5])
+        return f"Fix ONLY these exact issues in the current version:\n{bullets}"
+    trimmed = fallback_log.strip()[-2000:] if fallback_log else ""
+    return f"Fix the validation error below:\n{trimmed}" if trimmed else "Fix all remaining errors."
+
+
+# --------------------------------------------------------------------------- #
+# Generare incrementală pentru fișiere mari (Faza 3): schelet + loturi
+# --------------------------------------------------------------------------- #
+INCREMENTAL_SUFFIXES = {".py", ".kt", ".java", ".cpp", ".cc", ".cxx", ".js", ".ts"}
+MAX_GRADLE_REPAIR_ROUNDS = 3
+_STUB_MARKERS = (
+    "NotImplementedError", "TODO(", "TODO:", 'throw new Error("TODO', 'std::runtime_error("TODO',
+)
+
+
+def _symbol_name_from_export(export: str) -> str:
+    """Numele simbolului dintr-o semnătură de export (def/fun/class/... sau nume(...))."""
+    m = re.search(r"(?:def|fun|function|class|interface|struct)\s+(\w+)", export)
+    if m:
+        return m.group(1)
+    m = re.search(r"\b(\w+)\s*\(", export)
+    return m.group(1) if m else export.strip()[:60]
+
+
+def _should_use_incremental(step: dict, contract: Optional[dict], initial_code: Optional[str]) -> bool:
+    """Fișierele noi mari se generează incremental: schelet, apoi metode în loturi de 1-2."""
+    rel = str(step.get("path") or "")
+    if Path(rel).suffix.lower() not in INCREMENTAL_SUFFIXES:
+        return False
+    if initial_code and initial_code.strip():
+        return False
+    contract = contract or step.get("contract") or {}
+    exports = contract.get("exports") or []
+    reqs = contract.get("requirements") or []
+    try:
+        estimated = int(step.get("estimated_lines") or contract.get("estimated_lines") or 0)
+    except (TypeError, ValueError):
+        estimated = 0
+    return estimated > 100 or len(exports) >= 4 or len(reqs) >= 5
+
+
+def _plan_increment_batches(contract: Optional[dict]) -> list[list[str]]:
+    """Loturi de câte 2 exporturi (~40-80 de linii noi per apel)."""
+    exports = list((contract or {}).get("exports") or [])
+    if not exports:
+        return []
+    return [exports[i:i + 2] for i in range(0, len(exports), 2)]
+
+
+_DEF_START_RE = re.compile(r"^\s*(?:async\s+)?(?:def|class|fun|function|interface|struct)\s+(\w+)")
+
+
+def _find_remaining_stubs(rel: str, code: str, contract: Optional[dict]) -> list[str]:
+    """Exporturile încă neimplementate: simbol lipsă sau corp placeholder (TODO/pass gol).
+
+    Fereastra de inspecție se oprește la următoarea definiție, ca markerul placeholder
+    al funcției vecine să nu marcheze fals simbolul curent ca stub."""
+    remaining: list[str] = []
+    lines = code.splitlines()
+    exports = list((contract or {}).get("exports") or [])
+    for export in exports:
+        symbol = _symbol_name_from_export(str(export))
+        for idx, line in enumerate(lines):
+            if re.search(rf"\b{re.escape(symbol)}\b", line):
+                window_lines = [line]
+                for follow in lines[idx + 1:idx + 6]:
+                    m = _DEF_START_RE.match(follow)
+                    if m and m.group(1) != symbol:
+                        break
+                    window_lines.append(follow)
+                window = "\n".join(window_lines)
+                if any(marker in window for marker in _STUB_MARKERS) or re.search(r"^\s*pass\s*$", window, re.M):
+                    remaining.append(str(export))
+                break
+        else:
+            remaining.append(str(export))
+    return remaining
+
+
+# --------------------------------------------------------------------------- #
+# Raportul final în română (Faza 3)
+# --------------------------------------------------------------------------- #
+def _read_journal(project_dir: str, rel: str) -> dict:
+    try:
+        jpath = Path(project_dir) / HISTORY_DIRNAME / rel / "journal.json"
+        if jpath.is_file():
+            data = json.loads(jpath.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def build_final_report(
+    project_dir: str,
+    project_type: str,
+    steps: list[dict],
+    failed: list[str],
+    blocked: list[str],
+    final_check: Optional[RunResult],
+) -> str:
+    """Raportul final în română: ce a mers, ce a picat și de ce, unde sunt detaliile pe disc."""
+    failed_set = set(failed or [])
+    blocked_set = set(blocked or [])
+    succeeded = [s["path"] for s in steps if s["path"] not in failed_set and s["path"] not in blocked_set]
+    if not failed_set and not blocked_set and (final_check is None or final_check.ok):
+        overall = "SUCCES COMPLET"
+    elif succeeded:
+        overall = "FINALIZAT PARȚIAL"
+    else:
+        overall = "EȘEC"
+
+    lines = [
+        f"### Raport execuție AutoDev ({project_type}) — {overall}",
+        "",
+        f"**Ce a mers ({len(succeeded)}/{len(steps)} fișiere):**",
+    ]
+    if succeeded:
+        for rel in succeeded:
+            jdata = _read_journal(project_dir, rel)
+            attempts_info = ""
+            if jdata.get("best_attempt") is not None:
+                attempts_info = f" (încercarea #{jdata.get('best_attempt')}, scor {jdata.get('best_score')})"
+            lines.append(f"- ✔ `{rel}`{attempts_info}")
+    else:
+        lines.append("- (niciun fișier acceptat)")
+
+    if failed_set or blocked_set:
+        lines.append("")
+        lines.append("**Ce a picat și de ce:**")
+        for rel in failed or []:
+            jdata = _read_journal(project_dir, rel)
+            entries = jdata.get("entries") or []
+            last_issues = entries[-1].get("unmet_issues", []) if entries else []
+            if last_issues:
+                detail = f"păstrată încercarea #{jdata.get('best_attempt')}; nerezolvat: {'; '.join(last_issues[:2])}"
+            else:
+                detail = "limita de încercări atinsă"
+            lines.append(f"- ✘ `{rel}` — {detail}")
+        for rel in blocked or []:
+            lines.append(f"- ⏭ `{rel}` — omis deoarece o dependență directă a eșuat")
+
+    if final_check is not None:
+        lines.append("")
+        lines.append(f"**Verificare finală cap-coadă:** {'✔' if final_check.ok else '✘'} {final_check.summary}")
+
+    lines.extend([
+        "",
+        "**Unde găsești detaliile pe disc:**",
+        f"- Jurnale și versiuni per fișier: `{project_dir}/.autodev/history/<fișier>/journal.json`",
+        f"- Fișe-contract JSON: `{project_dir}/.autodev/contracts/`",
+        f"- Checkpoint reluare: `{project_dir}/.autodev_state.json`",
+        f"- Acest raport: `{project_dir}/.autodev/last_report.md`",
+    ])
+
+    report_text = "\n".join(lines)
+    atomic_write_verified(Path(project_dir) / ".autodev" / "last_report.md", report_text)
+    return report_text
+
+
+# --------------------------------------------------------------------------- #
+# Fișe-contract per fișier (Faza 2): salvate în .autodev/contracts/
+# --------------------------------------------------------------------------- #
+CONTRACTS_DIRNAME = ".autodev/contracts"
+
+
+def _contract_path_for(project_dir: str, rel: str) -> Path:
+    base = Path(project_dir).resolve()
+    contracts_root = (base / CONTRACTS_DIRNAME).resolve()
+    path = (contracts_root / f"{rel}.json").resolve()
+    if contracts_root not in path.parents:
+        raise ValueError(f"Cale contract nesigură: {rel}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def save_plan_contracts(project_dir: str, steps: list[dict]) -> None:
+    """Salvează/actualizează fișele-contract la planificare, feedback și audit.
+
+    Contractele sunt un strat de optimizare: o eroare de scriere la un fișier nu
+    oprește pipeline-ul (la producție se cade pe contractul din pas)."""
+    for step in steps or []:
+        rel = str(step.get("path") or "").strip()
+        if not rel:
+            continue
+        contract = step.get("contract")
+        if not isinstance(contract, dict):
+            continue
+        try:
+            atomic_write_verified(
+                _contract_path_for(project_dir, rel),
+                json.dumps(contract, ensure_ascii=False, indent=2),
+            )
+        except (OSError, ValueError, RuntimeError):
+            continue
+
+
+def load_step_contract(project_dir: str, rel: str) -> Optional[dict]:
+    try:
+        path = _contract_path_for(project_dir, rel)
+    except ValueError:
+        return None
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
 
 COLORS = {
     "info": "#9aa7b8", "plan": "#c792ea", "task": "#e5c07b", "ok": "#7fd18b",
@@ -88,44 +443,184 @@ def read_cpu_temp() -> Optional[float]:
     return None
 
 _SIG_PY_RE = re.compile(r"^\s*(?:async\s+)?(?:def|class)\s+[^\n:]+", re.M)
-_SIG_KT_RE = re.compile(r"^\s*(?:(?:public|private|internal|protected|data|sealed|open|abstract|override|suspend)\s+)*(?:class|interface|object|enum\s+class|fun)\s+[^\n{=]+", re.M)
+_SIG_KT_RE = re.compile(r"^\s*(?:(?:public|private|internal|protected|data|sealed|open|abstract|override|suspend)\s+)*(?:class|interface|object|enum\s+class|fun|val|var)\s+[^\n{=]+", re.M)
+_SIG_CPP_RE = re.compile(r"^\s*(?:class|struct|enum)\s+\w+[^\n{;]*|^\s*[\w:<>\*&]+\s+\w+\s*\([^;{]*\)\s*[{;]", re.M)
+_SIG_JS_RE = re.compile(r"^\s*(?:export\s+)?(?:async\s+)?(?:function\s+\w+\s*\([^)]*\)|class\s+\w+|const\s+\w+\s*=\s*(?:async\s*)?\([^)]*\)\s*=>)", re.M)
 _SIG_XML_ID_RE = re.compile(r'android:id="@\+id/([^"]+)"')
+_SIG_XML_ANY_ID_RE = re.compile(r"@\+?id/([A-Za-z0-9_]+)")
+
+MAX_MAP_FILE_BYTES = 500_000  # peste această mărime nu mai extragem semnături (fișier anormal de mare)
 
 
-def build_project_map(project_dir: str, exclude: set[str], budget: int = 2500) -> str:
-    """Extrage o hartă compactă de semnături (clase, funcții, ID-uri XML) din restul fișierelor."""
-    lines: list[str] = []
+def _extract_signatures(rel: str, text: str) -> list[str]:
+    """Semnături compacte (clase/funcții/ID-uri) dintr-un fișier, max 40."""
+    suffix = Path(rel).suffix.lower()
+    if suffix == ".py":
+        return [m.group(0).strip() for m in _SIG_PY_RE.finditer(text)][:40]
+    if suffix in (".kt", ".java"):
+        return [m.group(0).strip() for m in _SIG_KT_RE.finditer(text)][:40]
+    if suffix in (".cpp", ".cc", ".cxx", ".h", ".hpp"):
+        return [m.group(0).strip() for m in _SIG_CPP_RE.finditer(text)][:40]
+    if suffix in (".js", ".ts"):
+        return [m.group(0).strip() for m in _SIG_JS_RE.finditer(text)][:40]
+    if suffix == ".xml":
+        ids = _SIG_XML_ID_RE.findall(text) or _SIG_XML_ANY_ID_RE.findall(text)
+        return [f"ids: {', '.join(ids[:30])}"] if ids else []
+    return []
+
+
+def build_project_map(project_dir: str, exclude: Optional[set[str]] = None, budget: int = 5000) -> str:
+    """Hartă compactă de semnături din restul fișierelor (context pentru Qwen și reviewer)."""
+    exclude = exclude or set()
+    parts: list[str] = []
     used = 0
-    for rel in list_project_files(project_dir):
+    for rel in list_project_files(project_dir, limit=300):
         if rel in exclude:
-            continue
-        suffix = Path(rel).suffix.lower()
-        if suffix not in {".py", ".kt", ".java", ".xml"}:
             continue
         try:
             path = safe_join(project_dir, rel)
-            if path.stat().st_size > MAX_CONTEXT_FILE_BYTES:
+            if path.stat().st_size > MAX_MAP_FILE_BYTES:
                 continue
-            text = path.read_text(encoding="utf-8", errors="ignore")
+            text = path.read_text(encoding="utf-8", errors="replace")
         except (OSError, ValueError):
             continue
-
-        if suffix == ".py":
-            sigs = [m.strip() for m in _SIG_PY_RE.findall(text)]
-        elif suffix in {".kt", ".java"}:
-            sigs = [m.strip() for m in _SIG_KT_RE.findall(text)]
-        else:
-            ids = _SIG_XML_ID_RE.findall(text)
-            sigs = [f"ids: {', '.join(ids)}"] if ids else []
-
+        sigs = _extract_signatures(rel, text)
         if not sigs:
             continue
-        entry = f"- {rel}: " + " | ".join(sigs[:12])
-        if used + len(entry) > budget:
+        block = f"{rel}:\n" + "\n".join(f"  {s}" for s in sigs[:20])
+        if used + len(block) > budget:
             break
-        lines.append(entry)
-        used += len(entry) + 1
-    return "\n".join(lines)
+        parts.append(block)
+        used += len(block) + 1
+    return "\n".join(parts)
+
+
+def _module_candidates_for_import(project_dir: Path, module: str) -> list[str]:
+    """Fișierele locale candidate pentru un import `a.b.C` (încearcă tulpinile descrescător)."""
+    parts = [p for p in module.split(".") if p]
+    candidates: list[str] = []
+    for end in range(len(parts), 0, -1):
+        stem = "/".join(parts[:end])
+        for cand in (f"{stem}.py", f"{stem}/__init__.py", f"{stem}.kt", f"{stem}.java"):
+            if (project_dir / cand).is_file() and cand not in candidates:
+                candidates.append(cand)
+    return candidates
+
+
+def _detect_auto_dependencies(project_dir: str, rel: str, probe_text: str = "") -> list[str]:
+    """Detectează automat dependențele locale ale unui fișier (importuri, include-uri, assets)."""
+    root = Path(project_dir)
+    target = root / rel
+    try:
+        text = probe_text or target.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        text = probe_text
+    deps: list[str] = []
+    suffix = Path(rel).suffix.lower()
+
+    if suffix == ".py" and text.strip():
+        try:
+            tree = ast.parse(text)
+            parent_parts = [p for p in Path(rel).parent.as_posix().split("/") if p not in ("", ".")]
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        deps.extend(_module_candidates_for_import(root, alias.name))
+                elif isinstance(node, ast.ImportFrom):
+                    if node.level:
+                        base = parent_parts[: len(parent_parts) - (node.level - 1)] if node.level > 1 else parent_parts
+                        module = ".".join(base + ([node.module] if node.module else []))
+                    else:
+                        module = node.module or ""
+                    if module:
+                        deps.extend(_module_candidates_for_import(root, module))
+                        for alias in node.names:
+                            deps.extend(_module_candidates_for_import(root, f"{module}.{alias.name}"))
+        except SyntaxError:
+            for mod in re.findall(r"^\s*(?:from|import)\s+([\w\.]+)", text, re.M):
+                deps.extend(_module_candidates_for_import(root, mod))
+
+    if suffix in (".kt", ".java"):
+        for imp in re.findall(r"^\s*import\s+([\w\.]+)", text, re.M):
+            deps.extend(_module_candidates_for_import(root, imp))
+        if "R.layout." in text or "R.id." in text or "R.string." in text:
+            for cand in list_project_files(project_dir):
+                if cand.startswith("res/") or cand.endswith("AndroidManifest.xml"):
+                    deps.append(cand)
+
+    if suffix in (".cpp", ".cc", ".cxx", ".h", ".hpp"):
+        for inc in re.findall(r'#include\s+"([^"]+)"', text):
+            inc_path = (target.parent / inc).resolve()
+            try:
+                rel_inc = str(inc_path.relative_to(root.resolve())).replace(os.sep, "/")
+                if (root / rel_inc).is_file():
+                    deps.append(rel_inc)
+            except ValueError:
+                pass
+
+    if suffix in (".html", ".htm", ".js", ".ts", ".css"):
+        for asset in re.findall(r'(?:src|href)\s*=\s*["\']([^"\']+)["\']', text):
+            if asset.startswith(("http://", "https://", "data:", "//")):
+                continue
+            cand = (target.parent / asset.split("?")[0].split("#")[0]).resolve()
+            try:
+                rel_cand = str(cand.relative_to(root.resolve())).replace(os.sep, "/")
+                if (root / rel_cand).is_file():
+                    deps.append(rel_cand)
+            except ValueError:
+                pass
+        if suffix in (".js", ".ts"):
+            for html_path in root.rglob("*.html"):
+                if any(part in IGNORED_DIRS for part in html_path.parts):
+                    continue
+                deps.append(str(html_path.relative_to(root)).replace(os.sep, "/"))
+
+    seen: set[str] = set()
+    out: list[str] = []
+    for dep in deps:
+        if dep != rel and dep not in seen:
+            seen.add(dep)
+            out.append(dep)
+    return out
+
+
+def _slice_symbol(rel: str, text: str, symbol: str) -> Optional[str]:
+    """Extrage doar clasa/funcția `symbol` dintr-un fișier (Python: indentare; restul: acolade)."""
+    if not symbol:
+        return None
+    lines = text.splitlines()
+    suffix = Path(rel).suffix.lower()
+    start = None
+    for idx, line in enumerate(lines):
+        if suffix == ".py" and re.match(rf"^\s*(?:async\s+)?(?:def|class)\s+{re.escape(symbol)}\b", line):
+            start = idx
+            break
+        if suffix in (".kt", ".java", ".cpp", ".cc", ".cxx", ".h", ".hpp", ".js", ".ts") and re.search(
+            rf"\b(?:class|interface|object|fun|function|struct)\s+{re.escape(symbol)}\b", line
+        ):
+            start = idx
+            break
+    if start is None:
+        return None
+    if suffix == ".py":
+        base_indent = len(lines[start]) - len(lines[start].lstrip(" "))
+        end = len(lines)
+        for idx in range(start + 1, len(lines)):
+            if lines[idx].strip() and (len(lines[idx]) - len(lines[idx].lstrip(" "))) <= base_indent and re.match(
+                r"^\s*(?:async\s+)?(?:def|class)\s+", lines[idx]
+            ):
+                end = idx
+                break
+        return "\n".join(lines[start:end])
+    depth = 0
+    started = False
+    for idx in range(start, len(lines)):
+        depth += lines[idx].count("{") - lines[idx].count("}")
+        if "{" in lines[idx]:
+            started = True
+        if started and depth <= 0:
+            return "\n".join(lines[start:idx + 1])
+    return "\n".join(lines[start:])
 # --------------------------------------------------------------------------- #
 # Sesiune (rămâne între mesajele din panoul 1)
 # --------------------------------------------------------------------------- #
@@ -164,6 +659,7 @@ class PipelineWorker(QThread):
         self.qwen = QwenWorker(
             model=settings.ollama_model,
             num_thread=settings.ollama_threads,
+            on_log=self.console.emit,
         )
         self._buffer: list[str] = []
         self._last_flush = 0.0
@@ -236,22 +732,71 @@ class PipelineWorker(QThread):
             used += len(text)
         return out
         
-    def _context_for(self, rel: str, depends_on: list[str]) -> dict[str, str]:
-        files = set(list_project_files(self.project_dir))
-        strict_deps = [d for d in depends_on if d in files and d != rel]
-        return self._read_files(strict_deps, 20000)
+    def _context_for(self, rel: str, depends_on: list[str], probe_text: str = "") -> dict[str, str]:
+        """Context: dependențe din plan + detectate automat; întregi dacă încap, altfel semnături + fragmente."""
+        auto_deps = _detect_auto_dependencies(self.project_dir, rel, probe_text=probe_text)
+        ordered: list[str] = []
+        for dep in list(depends_on or []) + auto_deps:
+            if dep and dep != rel and dep not in ordered:
+                ordered.append(dep)
 
-    def _read_requested_file(self, rel: str) -> Optional[str]:
+        context: dict[str, str] = {}
+        budget_left = CONTEXT_CHAR_BUDGET
+        for dep in ordered:
+            if Path(dep).suffix.lower() not in TEXT_SUFFIXES:
+                continue
+            try:
+                path = safe_join(self.project_dir, dep)
+                if not path.is_file():
+                    continue
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                continue
+            if len(text) <= 6000 and len(text) <= budget_left:
+                context[dep] = text
+                budget_left -= len(text)
+            else:
+                sigs = _extract_signatures(dep, text)
+                sig_text = "\n".join(sigs[:30])
+                snippet = text[:2500]
+                block = f"[signatures]\n{sig_text}\n\n[relevant start]\n{snippet}"
+                context[dep] = block[: max(500, min(4000, budget_left))]
+                budget_left -= len(context[dep])
+            if budget_left <= 500:
+                break
+        return context
+
+    def _read_requested_file(self, request: str) -> Optional[str]:
+        """NEED_FILE: `path` întreg sau `path:Symbol` doar clasa/funcția cerută."""
+        raw = (request or "").strip().replace("\\", "/")
+        if not raw or "\x00" in raw:
+            return None
+        rel, _, symbol = raw.partition(":")
+        rel = rel.strip()
+        symbol = symbol.strip()
         try:
             path = safe_join(self.project_dir, rel)
-            if not path.is_file() or path.stat().st_size > MAX_CONTEXT_FILE_BYTES:
-                self.console.emit(f"⚠ Modelul a cerut {rel}, dar nu poate fi citit.")
+            if not path.is_file():
+                self.console.emit(f"⚠ Modelul a cerut {request}, dar nu poate fi citit.")
                 return None
-            self.agent_log.emit(f"📂 Modelul local a cerut fișierul: {rel}", "info")
-            self.console.emit(f"📂 NEED_FILE satisfăcut: {rel}")
-            return path.read_text(encoding="utf-8", errors="replace")
+            text = path.read_text(encoding="utf-8", errors="replace")
         except (OSError, ValueError):
             return None
+        self.agent_log.emit(f"📂 Modelul local a cerut fișierul: {request}", "info")
+        self.console.emit(f"📂 NEED_FILE satisfăcut: {request}")
+        if symbol:
+            sliced = _slice_symbol(rel, text, symbol)
+            if sliced:
+                return f"# {rel}:{symbol}\n{sliced}"
+        if len(text) <= 30000:
+            return text
+        sigs = _extract_signatures(rel, text)
+        return (
+            f"# {rel} (fișier mare: semnături + început; cere `{rel}:Symbol` pentru o clasă/funcție anume)\n"
+            + "\n".join(sigs[:40])
+            + "\n\n"
+            + text[:8000]
+        )
 
     def _ask_gemini_hint(self, rel: str, question: str, requirements: str) -> str:
         architect = self.session.architect
@@ -263,53 +808,318 @@ class PipelineWorker(QThread):
         self.agent_log.emit(f"💡 Hint de la Gemini:\n{hint}", "info")
         return hint
 
+    # ----- generare incrementală (Faza 3): schelet -> loturi -> asamblare -- #
+    def _run_incremental_scaffold(self, step: dict, contract: Optional[dict],
+                                  pmap: str) -> Optional[str]:
+        """Asamblează un fișier mare în pași mici: schelet verificat, apoi loturi de 1-2 simboluri.
+
+        Returnează codul asamblat (posibil parțial, dacă un lot eșuează de două ori —
+        bucla standard de review îl judecă mai departe) sau None la eșec total
+        (fallback la fluxul normal de generare)."""
+        rel = step["path"]
+        target = safe_join(self.project_dir, rel)
+        deps = step.get("depends_on", [])
+        self.agent_log.emit(f"🧩 Generare incrementală pentru {rel}: schelet + loturi de simboluri…", "task")
+
+        def _ask(q: str) -> str:
+            return self._ask_gemini_hint(rel, q, step["requirements"])
+
+        try:
+            code = self.qwen.write_skeleton(
+                rel, step["description"], step["requirements"], self.project_type,
+                project_files=list_project_files(self.project_dir),
+                context=self._context_for(rel, deps, probe_text=""),
+                project_map=pmap, contract=contract,
+                on_need_file=self._read_requested_file, on_ask_gemini=_ask,
+                on_token=self._on_token, cancel=self.cancel,
+            )
+        except AgentError as exc:
+            self._flush()
+            self.console.emit(f"⚠ Scheletul pentru {rel} a eșuat ({exc}); trec la generarea normală.")
+            return None
+        self._flush()
+        self.code_set.emit(f"{rel} — schelet", code)
+
+        prob = sanity_problem(code, rel)
+        if prob:
+            self.console.emit(f"⚠ Schelet respins la sanity check: {prob}")
+            return None
+        atomic_write_verified(target, code)
+        _record_attempt_artifact(self.project_dir, rel, 0, code, "skeleton", "Schelet generat (Apelul 0).", 70)
+        _update_attempt_journal(
+            self.project_dir, rel,
+            AttemptRecord(attempt=0, code=code, sanity_ok=True, syntax_ok=True, verdict="SKELETON", score=70),
+            AttemptRecord(attempt=0, code=code, sanity_ok=True, syntax_ok=True, verdict="SKELETON", score=70),
+        )
+
+        # Verificarea scheletului: doar sintaxă/import (placeholder-ele nu trebuie rulate).
+        result = check_syntax_only(self.project_dir, rel, self.console.emit, self.cancel)
+        self.console.emit(f"{'✔' if result.ok else '✘'} Verificare schelet: {result.summary}")
+        if not result.ok:
+            self.agent_log.emit(f"🔧 Repar scheletul {rel} (o încercare)…", "task")
+            try:
+                code = self.qwen.write_file(
+                    rel, step["description"], step["requirements"], self.project_type,
+                    project_files=list_project_files(self.project_dir),
+                    context=self._context_for(rel, deps, probe_text=code),
+                    project_map=pmap,
+                    on_need_file=self._read_requested_file, on_ask_gemini=_ask,
+                    previous_code=code,
+                    feedback=(
+                        f"Skeleton verification failed:\n{result.as_log(2000)}\n"
+                        "Fix the skeleton structure (imports, signatures, placeholder bodies). "
+                        "Do NOT implement business logic yet."
+                    ),
+                    on_token=self._on_token, cancel=self.cancel, contract=contract,
+                    attempt=2,  # reparare → modelul principal, nu cel rapid
+                )
+            except AgentError as exc:
+                self._flush()
+                self.console.emit(f"⚠ Repararea scheletului {rel} a eșuat ({exc}); trec la generarea normală.")
+                return None
+            self._flush()
+            prob = sanity_problem(code, rel)
+            if prob:
+                self.console.emit(f"⚠ Schelet reparat respins la sanity check: {prob}")
+                return None
+            atomic_write_verified(target, code)
+            _record_attempt_artifact(self.project_dir, rel, 0, code, "skeleton_repair", result.summary, 70)
+            result = check_syntax_only(self.project_dir, rel, self.console.emit, self.cancel)
+            self.console.emit(f"{'✔' if result.ok else '✘'} Reverificare schelet: {result.summary}")
+            if not result.ok:
+                self.console.emit(f"⚠ Scheletul {rel} tot nu trece verificarea; trec la generarea normală.")
+                return None
+
+        # Loturi de simboluri: fiecare lot e jurnalizat; un lot eșuat de două ori oprește
+        # asamblarea, dar codul parțial merge mai departe în bucla standard de review.
+        batches = _plan_increment_batches(contract)
+        steps_done = 0
+
+        def _run_batch(batch: list[str], batch_no: int) -> bool:
+            nonlocal code
+            batch_feedback: Optional[str] = None
+            for _retry in range(2):
+                self._check()
+                try:
+                    new_code = self.qwen.implement_increment(
+                        rel, batch, code, self.project_type,
+                        project_files=list_project_files(self.project_dir),
+                        context=self._context_for(rel, deps, probe_text=code),
+                        project_map=pmap, contract=contract,
+                        feedback=batch_feedback,
+                        on_token=self._on_token, cancel=self.cancel,
+                        attempt=_retry + 1,
+                    )
+                except (AgentError, PatchError) as exc:
+                    self._flush()
+                    self.console.emit(f"⚠ Lotul {batch_no} pentru {rel} a eșuat: {exc}")
+                    batch_feedback = (
+                        f"Previous increment attempt failed: {exc}. "
+                        "Implement the batch symbols now with SEARCH/REPLACE blocks."
+                    )
+                    continue
+                self._flush()
+                prob = sanity_problem(new_code, rel)
+                if prob:
+                    batch_feedback = f"Sanity check failed: {prob}"
+                    continue
+                code = new_code
+                atomic_write_verified(target, code)
+                self.code_set.emit(f"{rel} — lotul {batch_no}", code)
+                _record_attempt_artifact(
+                    self.project_dir, rel, batch_no, code, "increment",
+                    "Lot implementat: " + ", ".join(batch), 70)
+                _update_attempt_journal(
+                    self.project_dir, rel,
+                    AttemptRecord(attempt=batch_no, code=code, sanity_ok=True, syntax_ok=True,
+                                  verdict="INCREMENT", score=70),
+                    AttemptRecord(attempt=batch_no, code=code, sanity_ok=True, syntax_ok=True,
+                                  verdict="INCREMENT", score=70),
+                )
+                return True
+            return False
+
+        for batch_no, batch in enumerate(batches, 1):
+            steps_done += 1
+            self.agent_log.emit(f"🧩 {rel}: lotul {batch_no}/{len(batches)} ({', '.join(batch)})", "task")
+            if not _run_batch(batch, batch_no):
+                self.console.emit(f"⚠ Asamblarea {rel} s-a oprit la lotul {batch_no}; codul parțial merge la review.")
+                return code
+
+        stubs = _find_remaining_stubs(rel, code, contract)
+        while stubs and steps_done < len(batches) + 2:
+            steps_done += 1
+            self.agent_log.emit(f"🧩 {rel}: lot suplimentar pentru stub-uri rămase ({', '.join(stubs[:2])})", "task")
+            if not _run_batch(stubs[:2], steps_done):
+                break
+            stubs = _find_remaining_stubs(rel, code, contract)
+
+        self.agent_log.emit(f"🧩 {rel}: asamblare incrementală terminată ({len(code.splitlines())} linii).", "ok")
+        return code
+
     # ----- un fișier: Qwen scrie -> salvare -> validare -> Gemini verifică -- #
     def _produce_file(self, step: dict) -> bool:
         rel = step["path"]
         target = safe_join(self.project_dir, rel)
         architect = self.session.architect
         assert architect is not None
-        previous = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else None
-        last_code = previous
+
+        initial_code = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else None
+        best_record: Optional[AttemptRecord] = (
+            AttemptRecord(
+                attempt=0,
+                code=initial_code,
+                sanity_ok=True,
+                syntax_ok=True,
+                verdict="INITIAL",
+                score=50,
+            )
+            if initial_code and initial_code.strip()
+            else None
+        )
         feedback: Optional[str] = None
+        escalated = False
+        contract = load_step_contract(self.project_dir, rel) or step.get("contract")
+        deps = step.get("depends_on", [])
+        # Fișierele vecine nu se schimbă în timpul producerii acestui fișier: hărțile se calculează o dată.
+        pmap = build_project_map(self.project_dir, exclude={rel, *deps})
+        peer_sigs = build_project_map(self.project_dir, exclude={rel})
+
+        # Faza 3: fișierele noi mari se asamblează incremental (schelet + loturi),
+        # apoi intră în bucla standard de validare + review ca versiune de pornire (scor 70).
+        scaffold_pending = False
+        if _should_use_incremental(step, contract, initial_code):
+            scaffold_code = self._run_incremental_scaffold(step, contract, pmap)
+            if scaffold_code:
+                best_record = AttemptRecord(
+                    attempt=0, code=scaffold_code, sanity_ok=True, syntax_ok=True,
+                    verdict="SCAFFOLD", score=70,
+                )
+                scaffold_pending = True
 
         for attempt in range(1, MAX_ATTEMPTS + 1):
             self._check()
+            current_base = best_record.code if best_record else None
+
             if attempt == 1:
                 self.agent_log.emit(f"📝 Sarcină pentru Qwen → {rel}\n{step['requirements']}", "task")
             else:
-                self.agent_log.emit(f"🔁 Refacere {rel} (încercarea {attempt}/{MAX_ATTEMPTS}) cu corecțiile lui Gemini.", "task")
+                self.agent_log.emit(
+                    f"🔁 Refacere {rel} (încercarea {attempt}/{MAX_ATTEMPTS}) pe baza versiunii #{best_record.attempt if best_record else 0}.",
+                    "task",
+                )
 
             title = f"{rel} — încercarea {attempt}/{MAX_ATTEMPTS}"
             self.code_set.emit(title, "")
-            deps = step.get("depends_on", [])
-            pmap = build_project_map(self.project_dir, exclude={rel, *deps})
-            code = self.qwen.write_file(
-                rel, step["description"], step["requirements"], self.project_type,
-                project_files=list_project_files(self.project_dir),
-                context=self._context_for(rel, deps),
-                project_map=pmap,
-                on_need_file=self._read_requested_file,
-                on_ask_gemini=lambda q: self._ask_gemini_hint(rel, q, step["requirements"]),
-                previous_code=last_code, feedback=feedback,
-                on_token=self._on_token, cancel=self.cancel,
-            )
+
+            code: Optional[str] = None
+            if scaffold_pending and attempt == 1 and best_record is not None:
+                # Codul asamblat incremental se validează și se review-uiește direct,
+                # fără un apel write_file suplimentar.
+                scaffold_pending = False
+                code = best_record.code
+                self.agent_log.emit(f"🧩 {rel}: cod asamblat incremental — trec la validare + review.", "task")
+
+            if code is None:
+                try:
+                    code = self.qwen.write_file(
+                        rel, step["description"], step["requirements"], self.project_type,
+                        project_files=list_project_files(self.project_dir),
+                        context=self._context_for(rel, deps, probe_text=current_base or ""),
+                        project_map=pmap,
+                        on_need_file=self._read_requested_file,
+                        on_ask_gemini=lambda q: self._ask_gemini_hint(rel, q, step["requirements"]),
+                        previous_code=current_base, feedback=feedback,
+                        on_token=self._on_token, cancel=self.cancel,
+                        contract=contract, attempt=attempt,
+                    )
+                except IdenticalCodeError as exc:
+                    self._flush()
+                    self.console.emit(f"⚠ {exc}")
+                    rec = AttemptRecord(
+                        attempt=attempt,
+                        code=current_base or "",
+                        sanity_ok=False,
+                        syntax_ok=False,
+                        verdict="IDENTICAL",
+                        score=-1000,
+                        unmet_issues=[str(exc)],
+                    )
+                    _record_attempt_artifact(self.project_dir, rel, attempt, current_base or "", "identical_code", str(exc), -1000)
+                    _update_attempt_journal(self.project_dir, rel, rec, best_record)
+
+                    if not escalated and current_base:
+                        escalated = True
+                        self.agent_log.emit(f"🆘 Escaladare la Gemini pentru {rel} (Qwen a repetat cod identic)…", "warn")
+                        ref_fix = architect.escalate_fix(
+                            rel,
+                            step["description"],
+                            step["requirements"],
+                            current_base,
+                            feedback or "Previous attempt produced identical code.",
+                            self.project_type,
+                            self.cancel,
+                        )
+                        feedback = (
+                            "MANDATORY REFERENCE FIX FROM ARCHITECT (apply these exact changes using SEARCH/REPLACE):\n"
+                            f"{ref_fix}"
+                        )
+                        continue
+
+                    report = (
+                        f"Raport escaladare `{rel}`: Qwen a produs cod identic chiar și după intervenția Gemini. "
+                        f"Se păstrează cea mai bună versiune (încercarea #{best_record.attempt if best_record else 'N/A'})."
+                    )
+                    self.agent_log.emit(f"🛑 {report}", "err")
+                    self.chat_message.emit("AutoDev (Escaladare)", report)
+                    break
+                except AgentError as exc:
+                    # Generare eșuată (trunchiată / buclă / Ollama): o tratăm ca încercare respinsă,
+                    # nu ca oprire a întregului pipeline — mai avem încercări rămase.
+                    self._flush()
+                    self.console.emit(f"✘ Generare eșuată (încercarea {attempt}/{MAX_ATTEMPTS}): {exc}")
+                    rec = AttemptRecord(
+                        attempt=attempt,
+                        code="",
+                        sanity_ok=False,
+                        syntax_ok=False,
+                        verdict="GENERATION_FAILED",
+                        score=-1000,
+                        unmet_issues=[str(exc)],
+                    )
+                    _record_attempt_artifact(self.project_dir, rel, attempt, "", "generation_failed", str(exc), -1000)
+                    _update_attempt_journal(self.project_dir, rel, rec, best_record)
+                    feedback = _build_clean_retry_feedback(
+                        [f"Previous generation failed: {exc}. Write a shorter, simpler, complete version."], ""
+                    )
+                    continue
+
             self._flush()
             self.code_set.emit(title, code)
-            if self.qwen.last_truncated:
-                self.console.emit("⚠ Răspunsul lui Qwen a atins limita QWEN_NUM_PREDICT și poate fi incomplet.")
 
             prob = sanity_problem(code, rel)
             if self.qwen.last_truncated or self.qwen.last_looped:
                 prob = prob or "răspunsul a fost tăiat sau blocat într-o buclă; scrie o versiune mai scurtă și simplă"
+
             if prob:
                 self.console.emit(f"✘ Răspuns respins înainte de salvare: {prob}")
-                feedback = f"Sanity check failed: {prob}. Rewrite the entire file correctly."
-                continue  # nu salvăm și nu schimbăm last_code
+                rec = AttemptRecord(
+                    attempt=attempt,
+                    code=code,
+                    sanity_ok=False,
+                    syntax_ok=False,
+                    verdict="REJECTED_SANITY",
+                    score=-1000,
+                    unmet_issues=[prob],
+                )
+                _record_attempt_artifact(self.project_dir, rel, attempt, code, "rejected_sanity", prob, -1000)
+                _update_attempt_journal(self.project_dir, rel, rec, best_record)
+                feedback = _build_clean_retry_feedback([f"Sanity check failed: {prob}"], "")
+                continue
 
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(code, encoding="utf-8")
-            self.console.emit(f"💾 Salvat: {rel} ({len(code.splitlines())} linii)")
+            # Scriem candidatul atomic pentru a-l putea valida pe disc
+            atomic_write_verified(target, code)
+            self.console.emit(f"💾 Candidat scris atomic: {rel} ({len(code.splitlines())} linii)")
 
             result = validate_file(self.project_type, self.project_dir, rel,
                                    self.session.entry_file, self.console.emit, self.cancel)
@@ -317,23 +1127,69 @@ class PipelineWorker(QThread):
 
             self._check()
             self.agent_log.emit(f"🔍 Gemini face review la {rel}…", "info")
-            verdict, notes = architect.review(
+            verdict, unmet, review_feedback = architect.review(
                 rel, step["description"], step["requirements"], code, result.as_log(4000),
-                self.project_type, attempt, self.cancel)
+                self.project_type, attempt, self.cancel,
+                contract=contract, peer_signatures=peer_sigs, run_ok=result.ok)
             if verdict == "OK" and not result.ok:
+                # Plasă de siguranță: matricea forțează deja REFA la run_ok=False.
                 verdict = "REFA"
-                notes = f"Verificarea automată a eșuat, deci fișierul nu poate fi acceptat.\n{result.as_log(3000)}"
-            self.agent_log.emit(f"Verdict {rel}: {verdict}" + (f"\n{notes}" if notes else ""),
-                                "ok" if verdict == "OK" else "warn")
+                unmet = [f"[automated verification] Verification failed -> {result.as_log(1500)}"]
+                review_feedback = _build_clean_retry_feedback(unmet, result.as_log(2500))
+
+            notes = review_feedback if verdict != "OK" else ""
+            unmet = [] if verdict == "OK" else unmet[:5]
+            score = _compute_attempt_score(True, result.ok, verdict, unmet)
+            rec = AttemptRecord(
+                attempt=attempt,
+                code=code,
+                sanity_ok=True,
+                syntax_ok=result.ok,
+                verdict=verdict,
+                score=score,
+                unmet_issues=unmet,
+                raw_notes=notes,
+            )
+
+            status_label = "accepted" if verdict == "OK" else ("review_refa" if result.ok else "validation_failed")
+            _record_attempt_artifact(self.project_dir, rel, attempt, code, status_label, notes or result.summary, score)
+
+            if best_record is None or score >= best_record.score:
+                best_record = rec
+            else:
+                # Restaurăm imediat versiunea mai bună pe disc ca să nu păstrăm o regresie
+                atomic_write_verified(target, best_record.code)
+                self.console.emit(
+                    f"↩ Versiunea #{attempt} (scor {score}) este mai slabă decât #{best_record.attempt} "
+                    f"(scor {best_record.score}); am restaurat #{best_record.attempt}."
+                )
+
+            _update_attempt_journal(self.project_dir, rel, rec, best_record)
+
+            self.agent_log.emit(
+                f"Verdict {rel}: {verdict} (scor {score})" + (f"\n{notes}" if notes else ""),
+                "ok" if verdict == "OK" else "warn",
+            )
             if verdict == "OK":
                 return True
-            feedback = notes or result.as_log(3000)
-            last_code = code
 
-        self.agent_log.emit(f"⚠ {rel}: limita de {MAX_ATTEMPTS} încercări a fost atinsă; păstrez ultima versiune.", "err")
+            feedback = _build_clean_retry_feedback(unmet, result.as_log(2500))
+
+        if best_record and best_record.attempt > 0:
+            atomic_write_verified(target, best_record.code)
+            self.agent_log.emit(
+                f"⚠ {rel}: limita de {MAX_ATTEMPTS} încercări atinsă; păstrez cea mai bună versiune "
+                f"(încercarea #{best_record.attempt}, scor {best_record.score}).",
+                "err",
+            )
+        else:
+            self.agent_log.emit(f"⚠ {rel}: nicio versiune validă generată în {MAX_ATTEMPTS} încercări.", "err")
         return False
 
-    def _save_progress(self, steps: list[dict], completed: list[str], done: bool = False) -> None:
+    def _save_progress(self, steps: list[dict], completed: list[str], done: bool = False,
+                       failed: Optional[list[str]] = None,
+                       in_progress: Optional[dict] = None,
+                       blocked: Optional[list[str]] = None) -> None:
         try:
             save_state(self.project_dir, {
                 "goal": self.text,
@@ -341,31 +1197,223 @@ class PipelineWorker(QThread):
                 "entry_file": self.session.entry_file,
                 "steps": steps,
                 "completed": completed,
+                "failed": list(failed or []),
+                "blocked": list(blocked or []),
+                "in_progress": in_progress or {},
                 "done": done,
             })
         except OSError as exc:
             self.console.emit(f"⚠ Nu am putut salva checkpoint-ul: {exc}")
 
     def _run_steps(self, steps: list[dict], completed: Optional[list[str]] = None,
-                   save_checkpoint: bool = False) -> list[str]:
+                   save_checkpoint: bool = False) -> tuple[list[str], list[str]]:
+        """Execută pașii; returnează (failed, blocked).
+
+        Pașii ale căror dependențe directe au eșuat în această rulare sunt săriți
+        (blocked_by_dependency) — modulele independente continuă. Checkpoint după fiecare pas."""
         failed: list[str] = []
+        blocked: list[str] = []
         done_list = list(completed or [])
         for index, step in enumerate(steps, 1):
             self._check()
-            if step["path"] in done_list:
-                self.agent_log.emit(f"⏭ Pasul {index}/{len(steps)}: {step['path']} (deja terminat)", "info")
+            rel = step["path"]
+            if rel in done_list:
+                self.agent_log.emit(f"⏭ Pasul {index}/{len(steps)}: {rel} (deja terminat)", "info")
                 continue
-            self.agent_log.emit(f"━━ Pasul {index}/{len(steps)}: {step['path']} ━━", "plan")
-            if self._produce_file(step):
-                done_list.append(step["path"])
+            broken_deps = [d for d in step.get("depends_on", []) if d in failed or d in blocked]
+            if broken_deps:
+                blocked.append(rel)
+                self.agent_log.emit(
+                    f"⏭ Pasul {index}/{len(steps)}: {rel} omis (dependență eșuată: {', '.join(broken_deps)})",
+                    "warn",
+                )
                 if save_checkpoint:
-                    self._save_progress(steps, done_list, done=False)
+                    self._save_progress(steps, done_list, done=False, failed=failed, blocked=blocked)
+                continue
+            if save_checkpoint:
+                self._save_progress(steps, done_list, done=False, failed=failed, blocked=blocked,
+                                    in_progress={"file": rel})
+            self.agent_log.emit(f"━━ Pasul {index}/{len(steps)}: {rel} ━━", "plan")
+            if self._produce_file(step):
+                done_list.append(rel)
             else:
-                failed.append(step["path"])
-        return failed
+                failed.append(rel)
+            if save_checkpoint:
+                self._save_progress(steps, done_list, done=False, failed=failed, blocked=blocked)
+        return failed, blocked
+
+    # ----- Android: build + reparație automată pe erorile Gradle (Faza 3) -- #
+    def _run_android_build_and_repair(self) -> tuple[bool, str]:
+        """Rulează assembleDebug și repară automat fișierele cu erori (max 3 runde de reparație)."""
+        proj_path = Path(self.project_dir)
+        architect = self.session.architect
+        assert architect is not None
+        android_spec = load_android_spec(self.project_dir)
+        last_out = ""
+        for round_idx in range(1, MAX_GRADLE_REPAIR_ROUNDS + 1):
+            self._check()
+            ok_build, build_out, gradle_errors = run_gradle_build(
+                proj_path, log=self.console.emit, cancel=self.cancel)
+            last_out = build_out
+            if ok_build:
+                self.console.emit("✔ Gradle build reușit!")
+                return True, build_out
+
+            self.agent_log.emit(
+                f"✘ Gradle build eșuat (runda {round_idx}/{MAX_GRADLE_REPAIR_ROUNDS}). "
+                f"Fișiere cu erori: {len(gradle_errors)}",
+                "warn",
+            )
+            if not gradle_errors:
+                # Eroare globală (ex. dependență Gradle lipsă) -> reparăm fișierul Gradle al modulului app.
+                fallback_gradle = ("app/build.gradle.kts" if (proj_path / "app/build.gradle.kts").is_file()
+                                   else "app/build.gradle")
+                if (proj_path / fallback_gradle).is_file():
+                    gradle_errors = {fallback_gradle: [build_out[-1200:]]}
+                else:
+                    break
+            for rel_err, err_lines in gradle_errors.items():
+                self._check()
+                try:
+                    target = safe_join(self.project_dir, rel_err)
+                except ValueError:
+                    continue
+                if not target.is_file():
+                    continue
+                current_code = target.read_text(encoding="utf-8", errors="replace")
+                contract = load_step_contract(self.project_dir, rel_err)
+                pmap = build_project_map(self.project_dir, exclude={rel_err})
+                ctx = self._context_for(rel_err, (contract or {}).get("depends_on", []), current_code)
+
+                self.agent_log.emit(f"🔧 Reparație Gradle → {rel_err} ({len(err_lines)} erori)", "task")
+                fixed: Optional[str] = None
+                try:
+                    fixed = self.qwen.fix_gradle_errors(
+                        rel_err, err_lines, current_code, android_spec,
+                        contract=contract, context=ctx, project_map=pmap,
+                        on_token=self._on_token, cancel=self.cancel,
+                        attempt=round_idx,
+                    )
+                    self._flush()
+                except (PatchError, AgentError) as exc:
+                    self._flush()
+                    self.agent_log.emit(f"🆘 Escaladare Gradle la Gemini pentru {rel_err}: {exc}", "warn")
+                    try:
+                        ref_fix = architect.escalate_fix(
+                            rel_err, "Android file failing Gradle compilation",
+                            json.dumps(android_spec, ensure_ascii=False),
+                            current_code, "\n".join(err_lines), "Android",
+                            self.cancel,
+                        )
+                        fixed = apply_patches(current_code, ref_fix, rel=rel_err)
+                    except (PatchError, AgentError) as esc_exc:
+                        self.console.emit(f"⚠ Escaladarea Gradle pentru {rel_err} a eșuat: {esc_exc}")
+                        fixed = None
+                if fixed is None:
+                    continue
+                prob = sanity_problem(fixed, rel_err)
+                if prob:
+                    self.console.emit(f"⚠ Corecția Gradle pentru {rel_err} respinsă la sanity check: {prob}")
+                    continue
+                atomic_write_verified(target, fixed)
+                _record_attempt_artifact(
+                    self.project_dir, rel_err, 100 + round_idx, fixed, "gradle_fix",
+                    "\n".join(err_lines), 90)
+                _update_attempt_journal(
+                    self.project_dir, rel_err,
+                    AttemptRecord(attempt=100 + round_idx, code=fixed, sanity_ok=True, syntax_ok=True,
+                                  verdict="GRADLE_FIX", score=90,
+                                  unmet_issues=list(err_lines)),
+                    AttemptRecord(attempt=100 + round_idx, code=fixed, sanity_ok=True, syntax_ok=True,
+                                  verdict="GRADLE_FIX", score=90),
+                )
+        # Verificare finală după ultima rundă de reparații
+        ok_final, final_out, _ = run_gradle_build(proj_path, log=self.console.emit, cancel=self.cancel)
+        if ok_final:
+            self.console.emit("✔ Gradle build reușit!")
+        return ok_final, final_out or last_out
+
+    def _android_build_repair_and_deploy(self) -> bool:
+        """Build cu reparație automată; la succes, instalare pe telefon + review vizual Gemini."""
+        architect = self.session.architect
+        assert architect is not None
+        proj_path = Path(self.project_dir)
+        pkg = resolve_android_package(proj_path)
+        ok_build, build_out = self._run_android_build_and_repair()
+        if not ok_build:
+            self.console.emit(f"✘ Gradle build eșuat:\n{build_out}")
+            return False
+        ok_adb, shot, msg = deploy_and_capture_android(proj_path, pkg, log=self.console.emit)
+        if ok_adb and shot:
+            self.agent_log.emit("👁 Gemini Vision analizează captura de pe telefon…", "info")
+            verdict, notes = architect.review_screenshot(shot, self.text, self.cancel)
+            self.agent_log.emit(f"Verdict UI telefon: {verdict}\n{notes}",
+                                "ok" if verdict == "OK" else "warn")
+            self.chat_message.emit("Gemini (Vision)", f"Verdict UI: {verdict}\n{notes}")
+        else:
+            self.console.emit(f"⚠ ADB: {msg}")
+        return True
+
+    # ----- verificare finală + raport (Faza 3) ------------------------------ #
+    def _load_contracts_map(self) -> dict[str, dict]:
+        contracts: dict[str, dict] = {}
+        for rel in list_project_files(self.project_dir):
+            contract = load_step_contract(self.project_dir, rel)
+            if contract:
+                contracts[rel] = contract
+        return contracts
+
+    def _inject_android_constraints_if_needed(self, steps: list[dict]) -> list[dict]:
+        """La Android, constrângerile din fișa salvată intră în contractele task-urilor noi."""
+        if "android" not in self.project_type.lower():
+            return steps
+        spec = load_android_spec(self.project_dir)
+        if spec:
+            return inject_android_constraints(steps, spec)
+        return steps
+
+    def _run_final_check_and_report(
+        self, steps: list[dict], failed: list[str], blocked: list[str],
+    ) -> tuple[RunResult, list[dict], list[str], list[str]]:
+        """Verificarea cap-coadă; la eșec, o singură rundă de reparație prin audit, apoi raportul.
+
+        Returnează (rezultat_final, steps_actualizate, failed, blocked)."""
+        final = run_final_project_check(
+            self.project_type, self.project_dir, self.session.entry_file,
+            self.console.emit, self.cancel)
+        self.console.emit(f"{'✔' if final.ok else '✘'} Verificare finală: {final.summary}")
+
+        if not final.ok:
+            architect = self.session.architect
+            if architect is not None:
+                self._check()
+                self.agent_log.emit("🛠 Verificarea finală a picat — o rundă de reparație prin audit…", "warn")
+                files = list_project_files(self.project_dir)
+                audit = architect.audit(
+                    (self.text or "") + f"\n\nVerificarea finală cap-coadă a eșuat:\n{final.as_log(2000)}",
+                    self.project_type, files, self._read_files(files, 80000), self.cancel,
+                    contracts=self._load_contracts_map(),
+                )
+                self.chat_message.emit("Gemini (Audit)", audit["summary"])
+                tasks = self._inject_android_constraints_if_needed(audit["tasks"])
+                if tasks:
+                    save_plan_contracts(self.project_dir, tasks)
+                    f2, b2 = self._run_steps(tasks)
+                    failed = failed + [f for f in f2 if f not in failed]
+                    blocked = blocked + [b for b in b2 if b not in blocked]
+                    known = {s["path"] for s in steps}
+                    steps = steps + [t for t in tasks if t["path"] not in known]
+                    final = run_final_project_check(
+                        self.project_type, self.project_dir, self.session.entry_file,
+                        self.console.emit, self.cancel)
+                    self.console.emit(f"{'✔' if final.ok else '✘'} Reverificare finală: {final.summary}")
+
+        report = build_final_report(self.project_dir, self.project_type, steps, failed, blocked, final)
+        self.chat_message.emit("AutoDev (Raport)", report)
+        return final, steps, failed, blocked
 
     def _maybe_push(self, commit_message: str) -> str:
-        if not (self.auto_push and self.project_type == "Python"):
+        if not self.auto_push:
             return ""
         self._check()
         self.console.emit("🚀 Upload pe GitHub…")
@@ -373,26 +1421,33 @@ class PipelineWorker(QThread):
         self.console.emit(f"{'✔' if result.ok else '✘'} {result.summary}")
         return f" GitHub: {result.summary}"
 
-    def _final_audit(self) -> list[str]:
-        """Rulează auditul global Gemini și aplică automat eventualele corecții de integrare."""
+    def _final_audit(self) -> tuple[list[str], list[str], list[dict]]:
+        """Auditul global pe contracte; aplică automat corecțiile. Returnează (failed, blocked, tasks)."""
         architect = self.session.architect
         assert architect is not None
         self._check()
         files = list_project_files(self.project_dir)
-        self.agent_log.emit("🔎 Gemini face auditul final pe tot proiectul…", "info")
+        self.agent_log.emit("🔎 Gemini face auditul final pe tot proiectul (contra fișelor-contract)…", "info")
         audit = architect.audit(self.text, self.project_type, files,
-                                self._read_files(files, 80000), self.cancel)
+                                self._read_files(files, 80000), self.cancel,
+                                contracts=self._load_contracts_map())
         self.chat_message.emit("Gemini (Audit)", audit["summary"])
-        tasks = audit["tasks"]
+        tasks = self._inject_android_constraints_if_needed(audit["tasks"])
+        save_plan_contracts(self.project_dir, tasks)
         if not tasks:
-            self.agent_log.emit(f"✔ Audit final OK: {audit['summary']}", "ok")
-            return []
+            if audit.get("ok"):
+                self.agent_log.emit(f"✔ Audit final OK: {audit['summary']}", "ok")
+            else:
+                self.agent_log.emit(
+                    f"⚠ Auditul semnalează neconformități fără task-uri concrete: {audit['summary']}", "warn")
+            return [], [], []
         self.agent_log.emit(
             "🛠 Auditul a găsit corecții de integrare:\n"
             + "\n".join(f"• {t['path']} — {t['description']}" for t in tasks),
             "warn",
         )
-        return self._run_steps(tasks)
+        failed, blocked = self._run_steps(tasks)
+        return failed, blocked, tasks
 
     # ----- moduri ---------------------------------------------------------- #
     def _build(self) -> tuple[bool, str]:
@@ -408,6 +1463,19 @@ class PipelineWorker(QThread):
         self.agent_log.emit("📐 Gemini planifică proiectul…", "info")
         plan = architect.plan(self.text, self.project_type, files,
                               self._read_files(files, 60000), self.cancel)
+        if "android" in self.project_type.lower():
+            # Fișa Android a planului se împacă cu pachetul matriței deja pregătite
+            # (prepare_android_project a fixat pachetul), apoi constrângerile intră în contracte.
+            proj_path = Path(self.project_dir)
+            spec = normalize_android_spec(plan.get("android_spec"), fallback_name=proj_path.name)
+            pkg = resolve_android_package(proj_path)
+            spec["package_name"] = pkg
+            spec["application_id"] = pkg
+            spec["namespace"] = pkg
+            save_android_spec(proj_path, spec)
+            plan["files"] = inject_android_constraints(plan["files"], spec)
+            self.console.emit(f"🤖 Fișă Android fixată: pachet {pkg}, UI {spec['ui_mode']}.")
+        save_plan_contracts(self.project_dir, plan["files"])
         self.session.entry_file = plan["entry_file"]
         self.chat_message.emit("Gemini", plan["message"])
 
@@ -416,33 +1484,30 @@ class PipelineWorker(QThread):
         self.agent_log.emit("\n".join(lines), "plan")
 
         self._save_progress(plan["files"], [], done=False)
-        failed = self._run_steps(plan["files"], completed=[], save_checkpoint=True)
-        if not failed:
-            failed.extend(self._final_audit())
+        steps_all = list(plan["files"])
+        failed, blocked = self._run_steps(plan["files"], completed=[], save_checkpoint=True)
+        if not failed and not blocked:
+            f2, b2, audit_tasks = self._final_audit()
+            failed += f2
+            blocked += b2
+            known = {s["path"] for s in steps_all}
+            steps_all += [t for t in audit_tasks if t["path"] not in known]
         if "android" in self.project_type.lower():
-            proj_path = Path(self.project_dir)
-            pkg = f"com.autodev.{re.sub(r'[^A-Za-z0-9]', '', proj_path.name).lower() or 'autodevapp'}"
-            ok_build, build_out = run_gradle_build(proj_path, log=self.console.emit)
-            self.console.emit("✔ Gradle build reușit!" if ok_build else f"✘ Gradle build eșuat:\n{build_out}")
-            if ok_build:
-                ok_adb, shot, msg = deploy_and_capture_android(proj_path, pkg, log=self.console.emit)
-                if ok_adb and shot:
-                    self.agent_log.emit("👁 Gemini Vision analizează captura de pe telefon…", "info")
-                    verdict, notes = architect.review_screenshot(shot, self.text, self.cancel)
-                    self.agent_log.emit(f"Verdict UI telefon: {verdict}\n{notes}",
-                                        "ok" if verdict == "OK" else "warn")
-                    self.chat_message.emit("Gemini (Vision)", f"Verdict UI: {verdict}\n{notes}")
-                else:
-                    self.console.emit(f"⚠ ADB: {msg}")
+            self._android_build_repair_and_deploy()
+        final, steps_all, failed, blocked = self._run_final_check_and_report(steps_all, failed, blocked)
         self.session.built = True
-        done_paths = [s["path"] for s in plan["files"] if s["path"] not in failed]
-        self._save_progress(plan["files"], done_paths, done=(not failed))
+        ok = not failed and not blocked and final.ok
+        done_paths = [s["path"] for s in plan["files"] if s["path"] not in failed and s["path"] not in blocked]
+        self._save_progress(plan["files"], done_paths, done=ok, failed=failed, blocked=blocked)
         total = len(plan["files"])
-        summary = f"Proiect generat: {total - len(failed)}/{total} fișiere acceptate."
+        summary = f"Proiect generat: {total - len(failed) - len(blocked)}/{total} fișiere acceptate."
         if failed:
             summary += " Neacceptate: " + ", ".join(failed) + "."
+        if blocked:
+            summary += " Omise (dependențe eșuate): " + ", ".join(blocked) + "."
+        summary += f" Verificare finală: {'✔' if final.ok else '✘'} {final.summary}"
         summary += self._maybe_push("AutoDev Studio: proiect generat")
-        return not failed, summary
+        return ok, summary
 
     def _resume(self) -> tuple[bool, str]:
         architect = self.session.architect
@@ -453,7 +1518,8 @@ class PipelineWorker(QThread):
 
         self.text = state.get("goal", "")
         self.session.entry_file = state.get("entry_file", "")
-        steps = state["steps"]
+        steps = self._inject_android_constraints_if_needed(state["steps"])
+        save_plan_contracts(self.project_dir, steps)
         completed = list(state.get("completed", []))
         if self.text and not architect.history:
             architect._remember(self.text, "Plan restaurat din checkpoint.")
@@ -461,35 +1527,32 @@ class PipelineWorker(QThread):
         self.agent_log.emit(
             f"▶ Reluare din checkpoint: {len(completed)}/{len(steps)} fișiere deja terminate.", "plan"
         )
-        failed = self._run_steps(steps, completed=completed, save_checkpoint=True)
-        if not failed:
-            failed.extend(self._final_audit())
+        steps_all = list(steps)
+        failed, blocked = self._run_steps(steps, completed=completed, save_checkpoint=True)
+        if not failed and not blocked:
+            f2, b2, audit_tasks = self._final_audit()
+            failed += f2
+            blocked += b2
+            known = {s["path"] for s in steps_all}
+            steps_all += [t for t in audit_tasks if t["path"] not in known]
 
         if "android" in self.project_type.lower():
-            proj_path = Path(self.project_dir)
-            pkg = f"com.autodev.{re.sub(r'[^A-Za-z0-9]', '', proj_path.name).lower() or 'autodevapp'}"
-            ok_build, build_out = run_gradle_build(proj_path, log=self.console.emit)
-            self.console.emit("✔ Gradle build reușit!" if ok_build else f"✘ Gradle build eșuat:\n{build_out}")
-            if ok_build:
-                ok_adb, shot, msg = deploy_and_capture_android(proj_path, pkg, log=self.console.emit)
-                if ok_adb and shot:
-                    self.agent_log.emit("👁 Gemini Vision analizează captura de pe telefon…", "info")
-                    verdict, notes = architect.review_screenshot(shot, self.text, self.cancel)
-                    self.agent_log.emit(f"Verdict UI telefon: {verdict}\n{notes}",
-                                        "ok" if verdict == "OK" else "warn")
-                    self.chat_message.emit("Gemini (Vision)", f"Verdict UI: {verdict}\n{notes}")
-                else:
-                    self.console.emit(f"⚠ ADB: {msg}")
+            self._android_build_repair_and_deploy()
 
+        final, steps_all, failed, blocked = self._run_final_check_and_report(steps_all, failed, blocked)
         self.session.built = True
-        done_paths = [s["path"] for s in steps if s["path"] not in failed]
-        self._save_progress(steps, done_paths, done=(not failed))
+        ok = not failed and not blocked and final.ok
+        done_paths = [s["path"] for s in steps if s["path"] not in failed and s["path"] not in blocked]
+        self._save_progress(steps, done_paths, done=ok, failed=failed, blocked=blocked)
         total = len(steps)
-        summary = f"Proiect reluat și finalizat: {total - len(failed)}/{total} fișiere acceptate."
+        summary = f"Proiect reluat și finalizat: {total - len(failed) - len(blocked)}/{total} fișiere acceptate."
         if failed:
             summary += " Neacceptate: " + ", ".join(failed) + "."
+        if blocked:
+            summary += " Omise (dependențe eșuate): " + ", ".join(blocked) + "."
+        summary += f" Verificare finală: {'✔' if final.ok else '✘'} {final.summary}"
         summary += self._maybe_push("AutoDev Studio: proiect finalizat din checkpoint")
-        return not failed, summary
+        return ok, summary
 
     def _feedback(self) -> tuple[bool, str]:
         architect = self.session.architect
@@ -501,17 +1564,25 @@ class PipelineWorker(QThread):
         self.chat_message.emit("Gemini", result["reply"])
         if result["entry_file"]:
             self.session.entry_file = result["entry_file"]
-        tasks = result["tasks"]
+        tasks = self._inject_android_constraints_if_needed(result["tasks"])
+        save_plan_contracts(self.project_dir, tasks)
         if not tasks:
             self.agent_log.emit("Gemini nu cere modificări de cod.", "info")
             return True, "Fără modificări de cod."
         self.agent_log.emit("Modificări planificate:\n" + "\n".join(f"• {t['path']} — {t['description']}" for t in tasks), "plan")
-        failed = self._run_steps(tasks)
-        summary = f"Modificări aplicate: {len(tasks) - len(failed)}/{len(tasks)} fișiere acceptate."
+        failed, blocked = self._run_steps(tasks)
+        if "android" in self.project_type.lower() and not failed and not blocked:
+            self._android_build_repair_and_deploy()
+        final, _steps, failed, blocked = self._run_final_check_and_report(tasks, failed, blocked)
+        ok = not failed and not blocked and final.ok
+        summary = f"Modificări aplicate: {len(tasks) - len(failed) - len(blocked)}/{len(tasks)} fișiere acceptate."
         if failed:
             summary += " Neacceptate: " + ", ".join(failed) + "."
+        if blocked:
+            summary += " Omise (dependențe eșuate): " + ", ".join(blocked) + "."
+        summary += f" Verificare finală: {'✔' if final.ok else '✘'} {final.summary}"
         summary += self._maybe_push("AutoDev Studio: modificări după feedback")
-        return not failed, summary
+        return ok, summary
 
     def _audit(self) -> tuple[bool, str]:
         architect = self.session.architect
@@ -527,24 +1598,37 @@ class PipelineWorker(QThread):
             files,
             self._read_files(files, 80000),
             self.cancel,
+            contracts=self._load_contracts_map(),
         )
         self.chat_message.emit("Gemini (Audit)", audit["summary"])
-        tasks = audit.get("tasks", [])
-        if audit.get("ok") or not tasks:
+        tasks = self._inject_android_constraints_if_needed(audit.get("tasks", []))
+        save_plan_contracts(self.project_dir, tasks)
+        if not tasks:
             self.agent_log.emit(f"✔ Audit finalizat: {audit['summary']}", "ok")
-            return True, "Auditul nu a găsit probleme de integrare sau fișiere gresite."
+            steps = [{"path": f} for f in files]
+            final, _s, failed, blocked = self._run_final_check_and_report(steps, [], [])
+            summary = "Auditul nu a găsit probleme de integrare sau fișiere greșite."
+            summary += f" Verificare finală: {'✔' if final.ok else '✘'} {final.summary}"
+            return final.ok and not failed and not blocked, summary
 
         self.agent_log.emit(
             "🛠 Auditul a identificat " + str(len(tasks)) + " fișier(e) de corectat/completat:\n"
             + "\n".join(f"• {t['path']} — {t['description']}" for t in tasks),
             "warn",
         )
-        failed = self._run_steps(tasks)
-        summary = f"Audit & Reparații: {len(tasks) - len(failed)}/{len(tasks)} fișiere corectate cu succes."
+        failed, blocked = self._run_steps(tasks)
+        if "android" in self.project_type.lower() and not failed and not blocked:
+            self._android_build_repair_and_deploy()
+        final, _steps, failed, blocked = self._run_final_check_and_report(tasks, failed, blocked)
+        ok = not failed and not blocked and final.ok
+        summary = f"Audit & Reparații: {len(tasks) - len(failed) - len(blocked)}/{len(tasks)} fișiere corectate cu succes."
         if failed:
             summary += " Eșuate: " + ", ".join(failed) + "."
+        if blocked:
+            summary += " Omise (dependențe eșuate): " + ", ".join(blocked) + "."
+        summary += f" Verificare finală: {'✔' if final.ok else '✘'} {final.summary}"
         summary += self._maybe_push("AutoDev Studio: reparații după auditul global")
-        return not failed, summary
+        return ok, summary
 
 # --------------------------------------------------------------------------- #
 # Worker + Dialog Chestionar de clarificare
@@ -589,6 +1673,8 @@ class ExportWorker(QThread):
                 self.console.emit, self.cancel,
             )
             self.done.emit(res.ok, res.summary)
+        except Cancelled:
+            self.done.emit(False, "Export oprit de utilizator.")
         except Exception as exc:  # noqa: BLE001
             self.done.emit(False, f"Eroare la export: {exc}")
 
@@ -842,7 +1928,7 @@ class MainWindow(QMainWindow):
         self.dir_edit.setReadOnly(True)
         self.dir_edit.setPlaceholderText("Alege folderul proiectului…")
         self.dir_button = QPushButton("Alege folder…")
-        self.push_check = QCheckBox("Auto GitHub Push (Python)")
+        self.push_check = QCheckBox("Auto GitHub Push")
         self.settings_button = QPushButton("Setări")
         self.resume_button = QPushButton("▶ Continuă")
         self.resume_button.setEnabled(False)
@@ -987,7 +2073,6 @@ class MainWindow(QMainWindow):
         self.attach_button.clicked.connect(self._attach_files)
         self.clear_attach_btn.clicked.connect(self._clear_attachments)
         self.export_button.clicked.connect(self._export_exe)
-        self.export_button.clicked.connect(self._export_exe)
         self.audit_button.clicked.connect(self._audit_project)
 
     def _restore(self) -> None:
@@ -997,6 +2082,13 @@ class MainWindow(QMainWindow):
         self.type_combo.setCurrentText(self.settings.last_type)
         if self.settings.last_dir and Path(self.settings.last_dir).is_dir():
             self.dir_edit.setText(self.settings.last_dir)
+            # Dacă proiectul restaurat era deja finalizat, sesiunea pornește în modul feedback.
+            state = load_state(self.settings.last_dir)
+            if state and state.get("done"):
+                self.session.project_dir = self.settings.last_dir
+                self.session.project_type = str(state.get("project_type") or self.settings.last_type)
+                self.session.entry_file = str(state.get("entry_file", "") or "")
+                self.session.built = True
         self.push_check.setChecked(self.qsettings.value("auto_push", False, type=bool))
         self.push_check.toggled.connect(lambda v: self.qsettings.setValue("auto_push", v))
         self._on_type_changed(self.type_combo.currentText())
@@ -1058,7 +2150,7 @@ class MainWindow(QMainWindow):
             self._update_resume_button()
 
     def _on_type_changed(self, project_type: str) -> None:
-        self.push_check.setEnabled(project_type == "Python")
+        self.push_check.setEnabled(project_type in PROJECT_TYPES)
         self.export_button.setEnabled(project_type in {"Python", "C++", "Java"})
         self._persist_choice()
 
@@ -1124,7 +2216,6 @@ class MainWindow(QMainWindow):
         self.attach_button.setEnabled(not running)
         self.clear_attach_btn.setEnabled((not running) and bool(self.attached_files))
         self.clarify_check.setEnabled(not running)
-        self.export_button.setEnabled((not running) and self.type_combo.currentText() in {"Python", "C++", "Java"})
         self.stop_button.setEnabled(running)
         if running:
             self.resume_button.setEnabled(False)
@@ -1148,6 +2239,11 @@ class MainWindow(QMainWindow):
             return False
         self.session = Session(architect=architect, api_key=keys_sig, gemini_model=gmodel,
                                project_dir=project_dir, project_type=project_type)
+        # Proiect deja finalizat într-o sesiune anterioară: următorul mesaj e feedback, nu build nou.
+        state = load_state(project_dir)
+        if state and state.get("done"):
+            self.session.built = True
+            self.session.entry_file = str(state.get("entry_file", "") or "")
         return True
 
     def _attach_files(self) -> None:
@@ -1300,7 +2396,7 @@ class MainWindow(QMainWindow):
     def _start_pipeline(self, mode: str, full_prompt: str, project_type: str) -> None:
         self.cancel = threading.Event()
         worker = PipelineWorker(self.settings, self.session, mode, full_prompt,
-                                self.push_check.isChecked() and project_type == "Python", self.cancel)
+                                self.push_check.isChecked(), self.cancel)
         worker.chat_message.connect(self._chat_add)
         worker.agent_log.connect(self._on_agent_log)
         worker.code_set.connect(self._on_code_set)
@@ -1367,7 +2463,7 @@ class MainWindow(QMainWindow):
 
         self.cancel = threading.Event()
         worker = PipelineWorker(self.settings, self.session, "resume", "",
-                                self.push_check.isChecked() and project_type == "Python", self.cancel)
+                                self.push_check.isChecked(), self.cancel)
         worker.chat_message.connect(self._chat_add)
         worker.agent_log.connect(self._on_agent_log)
         worker.code_set.connect(self._on_code_set)
@@ -1435,13 +2531,24 @@ class MainWindow(QMainWindow):
     def _on_remote_feedback(self, message: str) -> None:
         if self.worker is not None and self.worker.isRunning():
             return
-        self.input.setPlainText(message)
+        current = self.input.toPlainText().strip()
+        if current:
+            # Nu pierdem draft-ul local: adăugăm mesajul remote după textul existent.
+            self.input.setPlainText(current + "\n\n" + message)
+        else:
+            self.input.setPlainText(message)
         self._send()
 
     def closeEvent(self, event) -> None:  # noqa: N802 - convenția Qt
+        self.cancel.set()
         if self.worker is not None and self.worker.isRunning():
-            self.cancel.set()
             self.worker.wait(4000)
+        clarify_worker = getattr(self, "clarify_worker", None)
+        if clarify_worker is not None and clarify_worker.isRunning():
+            clarify_worker.wait(4000)
+        export_worker = getattr(self, "_export_worker", None)
+        if export_worker is not None and export_worker.isRunning():
+            export_worker.wait(4000)
         self.remote_api.stop()
         super().closeEvent(event)
 
