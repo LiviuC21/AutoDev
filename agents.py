@@ -13,8 +13,10 @@ from google import genai
 from google.genai import types
 
 from config import (
-    GEMINI_MODEL, MAX_ATTEMPTS, OLLAMA_URL, QWEN_MODEL, QWEN_NUM_CTX,
-    QWEN_NUM_PREDICT, QWEN_PROMPT_CHAR_BUDGET, Cancelled,GEMINI_MODELS
+    CONTEXT_CHAR_BUDGET, GEMINI_MODEL, MAX_ATTEMPTS, OLLAMA_URL, QWEN_FAST_MODEL,
+    QWEN_KEEP_ALIVE, QWEN_MODEL, QWEN_NUM_CTX, QWEN_NUM_PREDICT, QWEN_PATCH_NUM_CTX,
+    QWEN_PATCH_NUM_PREDICT, QWEN_PROMPT_CHAR_BUDGET, QWEN_TEMP_FULL, QWEN_TEMP_PATCH,
+    Cancelled, GEMINI_MODELS
 )
 
 MAX_HISTORY_PAIRS = 8  # perechi (utilizator, Gemini) păstrate în conversație
@@ -400,11 +402,11 @@ def _format_context(context: dict[str, str]) -> str:
     if not context:
         return "(none)"
     parts: list[str] = []
-    budget_left = 12000
+    budget_left = CONTEXT_CHAR_BUDGET
     for path, code in context.items():
         if budget_left < 400:
             break
-        chunk = f"Other project file {path}:\n```\n{_clip(code, max(400, min(12000, budget_left - 100)))}\n```"
+        chunk = f"Other project file {path}:\n```\n{_clip(code, max(400, min(CONTEXT_CHAR_BUDGET, budget_left - 100)))}\n```"
         parts.append(chunk)
         budget_left -= len(chunk)
     return "\n\n".join(parts)
@@ -1326,15 +1328,86 @@ def list_ollama_models(base_url: str = OLLAMA_URL) -> list[str]:
     except (requests.RequestException, ValueError):
         return []
 
+
+def select_worker_model(primary_model: str, installed_models: list[str], is_patch: bool,
+                        attempt: int, estimated_lines: int, has_dependencies: bool) -> str:
+    """Mod hibrid: modelul rapid (7B) doar pentru sarcini simple la prima încercare.
+
+    7B e folosit exclusiv dacă e instalat local ȘI (patch pe fișier ≤120 de linii
+    SAU fișier nou ≤60 de linii fără dependențe). Orice refacere (attempt ≥ 2),
+    fișier mare sau cu dependențe rămâne pe modelul principal (corectitudinea bate viteza).
+    """
+    if attempt != 1:
+        return primary_model
+    installed = set(installed_models or [])
+    if QWEN_FAST_MODEL not in installed and f"{QWEN_FAST_MODEL}:latest" not in installed:
+        return primary_model
+    if is_patch and estimated_lines <= 120:
+        return QWEN_FAST_MODEL
+    if not is_patch and estimated_lines <= 60 and not has_dependencies:
+        return QWEN_FAST_MODEL
+    return primary_model
+
+
+def _estimated_lines(contract: Optional[dict], previous_code: Optional[str]) -> int:
+    """Estimarea mărimii fișierului pentru alegerea modelului (linii)."""
+    if previous_code:
+        return len(previous_code.splitlines())
+    if contract:
+        try:
+            est = int(contract.get("estimated_lines") or 0)
+        except (TypeError, ValueError):
+            est = 0
+        if est > 0:
+            return est
+        exports = contract.get("exports") or []
+        if exports:
+            return len(exports) * 20
+    return 80
+
+
 class QwenWorker:
     """Scrie cod prin Ollama, cu streaming live și suport pentru Stop."""
 
-    def __init__(self, base_url: str = OLLAMA_URL, model: str = QWEN_MODEL, num_thread: int = 0) -> None:
+    def __init__(self, base_url: str = OLLAMA_URL, model: str = QWEN_MODEL, num_thread: int = 0,
+                 on_log: Optional[Callable[[str], None]] = None) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.num_thread = num_thread
+        self.on_log = on_log
         self.last_truncated = False
         self.last_looped = False
+        self._installed_cache: Optional[list[str]] = None  # None = încă neinterogat
+
+    # ----- alegerea modelului (mod hibrid 14B/7B) -------------------------- #
+    def _installed_models(self) -> list[str]:
+        """Modelele instalate în Ollama, interogate o singură dată și cache-uite.
+
+        La eșec de rețea întoarce [] → modul hibrid rămâne oprit (doar modelul principal).
+        """
+        if self._installed_cache is None:
+            self._installed_cache = list_ollama_models(self.base_url)
+        return self._installed_cache
+
+    def _pick_model(self, *, is_patch: bool, attempt: int, estimated_lines: int,
+                    has_dependencies: bool) -> str:
+        model = select_worker_model(self.model, self._installed_models(), is_patch,
+                                    attempt, estimated_lines, has_dependencies)
+        if model != self.model and self.on_log is not None:
+            self.on_log(
+                f"⚡ Model rapid {model} pentru sarcina simplă "
+                f"(încercarea {attempt}, ~{estimated_lines} linii)."
+            )
+        return model
+
+    @staticmethod
+    def _mode_kwargs(is_patch: bool) -> dict:
+        """Opțiuni Ollama per mod: patch = context/temperatură mici; scriere = valori complete."""
+        if is_patch:
+            return {"temperature": QWEN_TEMP_PATCH, "num_ctx": QWEN_PATCH_NUM_CTX,
+                    "num_predict": QWEN_PATCH_NUM_PREDICT}
+        return {"temperature": QWEN_TEMP_FULL, "num_ctx": QWEN_NUM_CTX,
+                "num_predict": QWEN_NUM_PREDICT}
 
     def check_available(self) -> Optional[str]:
         """Returnează un mesaj de eroare dacă Ollama/modelul nu sunt disponibile, altfel None."""
@@ -1349,15 +1422,19 @@ class QwenWorker:
         return None
 
     def unload(self) -> None:
-        """Eliberează imediat modelul din memoria RAM/VRAM a Ollama (keep_alive: 0)."""
-        try:
-            requests.post(
-                f"{self.base_url}/api/generate",
-                json={"model": self.model, "keep_alive": 0},
-                timeout=5,
-            )
-        except requests.RequestException:
-            pass
+        """Eliberează imediat modelele din memoria RAM/VRAM a Ollama (keep_alive: 0)."""
+        models = {self.model}
+        if self._installed_cache and QWEN_FAST_MODEL in self._installed_cache:
+            models.add(QWEN_FAST_MODEL)
+        for model in models:
+            try:
+                requests.post(
+                    f"{self.base_url}/api/generate",
+                    json={"model": model, "keep_alive": 0},
+                    timeout=5,
+                )
+            except requests.RequestException:
+                pass
 
     # ----- prompt ---------------------------------------------------------- #
     def build_prompt(self, rel: str, description: str, requirements: str, project_type: str,
@@ -1423,21 +1500,32 @@ class QwenWorker:
         for path, code in (context or {}).items():
             if budget < 400:
                 break
-            part_limit = max(400, min(12000, budget - 100))
+            part_limit = max(400, min(CONTEXT_CHAR_BUDGET, budget - 100))
             chunk = f"\nOther project file {path}:\n```\n{_clip(code, part_limit)}\n```\n"
             context_text += chunk
             budget -= len(chunk)
         return system_prompt, head + context_text + previous_text + feedback_text + footer
     # ----- generare -------------------------------------------------------- #
     def generate(self, system: str, prompt: str, on_token: Optional[Callable[[str], None]] = None,
-                 cancel: Optional[threading.Event] = None) -> str:
+                 cancel: Optional[threading.Event] = None,
+                 temperature: Optional[float] = None, num_ctx: Optional[int] = None,
+                 num_predict: Optional[int] = None, model: Optional[str] = None) -> str:
         _check_cancel(cancel)
         self.last_truncated = False
         self.last_looped = False
+        temperature = QWEN_TEMP_FULL if temperature is None else temperature
+        num_ctx = QWEN_NUM_CTX if num_ctx is None else num_ctx
+        num_predict = QWEN_NUM_PREDICT if num_predict is None else num_predict
+        # Estimare conservatoare (~3 caractere/token pentru cod): dacă promptul + predicția
+        # depășesc contextul cerut (patch pe fișier mare), urcăm la contextul complet, ca
+        # Ollama să nu taie promptul și să piardă sistemul/contractul.
+        est_tokens = (len(system) + len(prompt)) // 3
+        if est_tokens + num_predict > num_ctx:
+            num_ctx = QWEN_NUM_CTX
         options: dict[str, Any] = {
-            "num_ctx": QWEN_NUM_CTX,
-            "num_predict": QWEN_NUM_PREDICT,
-            "temperature": 0.1,
+            "num_ctx": num_ctx,
+            "num_predict": num_predict,
+            "temperature": temperature,
             "top_p": 0.9,
             "top_k": 40,
             "repeat_penalty": 1.05,
@@ -1446,11 +1534,11 @@ class QwenWorker:
         if self.num_thread > 0:
             options["num_thread"] = self.num_thread
         payload = {
-            "model": self.model,
+            "model": model or self.model,
             "system": system,
             "prompt": prompt,
             "stream": True,
-            "keep_alive": "30m",
+            "keep_alive": QWEN_KEEP_ALIVE,
             "options": options,
         }
         url = f"{self.base_url}/api/generate"
@@ -1531,7 +1619,8 @@ class QwenWorker:
                    feedback: Optional[str] = None,
                    on_token: Optional[Callable[[str], None]] = None,
                    cancel: Optional[threading.Event] = None,
-                   contract: Optional[dict] = None) -> str:
+                   contract: Optional[dict] = None,
+                   attempt: int = 1) -> str:
         """Generează conținutul unui fișier, cu suport pentru NEED_FILE multiplu și ASK_GEMINI."""
         ctx = dict(context or {})
         unavailable: set[str] = set()
@@ -1552,7 +1641,14 @@ class QwenWorker:
                 allow_ask_gemini=allow_ask,
                 contract=contract,
             )
-            raw = self.generate(system, prompt, on_token, cancel)
+            is_patch = use_patch_mode(previous_code)
+            model = self._pick_model(
+                is_patch=is_patch, attempt=attempt,
+                estimated_lines=_estimated_lines(contract, previous_code),
+                has_dependencies=bool(ctx),
+            )
+            raw = self.generate(system, prompt, on_token, cancel,
+                                model=model, **self._mode_kwargs(is_patch))
 
             # 1) Verifică dacă Qwen cere fișiere
             requested_files = parse_need_files(raw)
@@ -1608,7 +1704,9 @@ class QwenWorker:
                     rel, description, requirements, project_type, project_files, ctx, project_map,
                     previous_code, note, allow_need_file=False, allow_ask_gemini=False, force_full=True,
                     contract=contract)
-                fallback_raw = self.generate(system, prompt, on_token, cancel)
+                # Rescrierea completă de rezervă rămâne mereu pe modelul principal.
+                fallback_raw = self.generate(system, prompt, on_token, cancel,
+                                             model=self.model, **self._mode_kwargs(False))
                 if self.last_looped or self.last_truncated:
                     raise AgentError("Generarea completă de rezervă a fost trunchiată sau a intrat în buclă.")
                 code = extract_code(fallback_raw, rel=rel)
@@ -1655,7 +1753,9 @@ class QwenWorker:
                 allow_need_file=allow_need, allow_ask_gemini=allow_ask,
                 force_full=True, contract=contract,
             )
-            raw = self.generate(system, prompt, on_token, cancel)
+            # Scheletul rămâne mereu pe modelul principal, cu opțiuni de scriere completă.
+            raw = self.generate(system, prompt, on_token, cancel,
+                                model=self.model, **self._mode_kwargs(False))
 
             requested_files = parse_need_files(raw)
             if requested_files:
@@ -1706,7 +1806,8 @@ class QwenWorker:
                             contract: Optional[dict] = None,
                             feedback: Optional[str] = None,
                             on_token: Optional[Callable[[str], None]] = None,
-                            cancel: Optional[threading.Event] = None) -> str:
+                            cancel: Optional[threading.Event] = None,
+                            attempt: int = 1) -> str:
         """Implementează lotul curent (1-2 simboluri) prin patch SEARCH/REPLACE pe placeholder-e."""
         contract_text = format_contract_compact(contract) if contract else ""
         batch_text = "\n".join(f"  - {b}" for b in batch)
@@ -1732,7 +1833,13 @@ Current file:
 ```
 
 Return ONLY SEARCH/REPLACE blocks replacing the placeholder bodies of the CURRENT BATCH symbols."""
-        raw = self.generate(QWEN_INCREMENT_SYSTEM, prompt, on_token, cancel)
+        model = self._pick_model(
+            is_patch=True, attempt=attempt,
+            estimated_lines=len(current_code.splitlines()),
+            has_dependencies=bool(context),
+        )
+        raw = self.generate(QWEN_INCREMENT_SYSTEM, prompt, on_token, cancel,
+                            model=model, **self._mode_kwargs(True))
         if self.last_looped or self.last_truncated:
             raise AgentError("Increment Qwen trunchiat sau intrat în buclă repetitivă.")
         code = apply_patches(current_code, raw, rel=rel)
@@ -1747,7 +1854,8 @@ Return ONLY SEARCH/REPLACE blocks replacing the placeholder bodies of the CURREN
                           context: Optional[dict[str, str]] = None,
                           project_map: str = "",
                           on_token: Optional[Callable[[str], None]] = None,
-                          cancel: Optional[threading.Event] = None) -> str:
+                          cancel: Optional[threading.Event] = None,
+                          attempt: int = 1) -> str:
         """Corecție punctuală pe erorile Gradle ale unui fișier, prin patch SEARCH/REPLACE."""
         contract_text = format_contract_compact(contract) if contract else ""
         errors_text = "\n".join(f"- {e}" for e in errors[:12])
@@ -1773,7 +1881,13 @@ Current file:
 ```
 
 Return ONLY SEARCH/REPLACE blocks fixing the listed errors."""
-        raw = self.generate(QWEN_GRADLE_FIX_SYSTEM, prompt, on_token, cancel)
+        model = self._pick_model(
+            is_patch=True, attempt=attempt,
+            estimated_lines=len(current_code.splitlines()),
+            has_dependencies=bool(context),
+        )
+        raw = self.generate(QWEN_GRADLE_FIX_SYSTEM, prompt, on_token, cancel,
+                            model=model, **self._mode_kwargs(True))
         if self.last_looped or self.last_truncated:
             raise AgentError("Corecția Gradle Qwen a fost trunchiată sau a intrat în buclă.")
         code = apply_patches(current_code, raw, rel=rel)

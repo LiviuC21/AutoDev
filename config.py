@@ -23,6 +23,13 @@ QWEN_NUM_THREAD = 6                # 0 = auto (toate thread-urile); 4-6 ține la
 QWEN_NUM_CTX = 8192
 QWEN_NUM_PREDICT = 4096            # tokeni maximi generați de Qwen per fișier
 QWEN_PROMPT_CHAR_BUDGET = 22000    # ~5500-6000 tokeni de prompt, încadrat sigur în QWEN_NUM_CTX = 8192
+QWEN_FAST_MODEL = "qwen2.5-coder:7b"   # model rapid opțional (mod hibrid, doar sarcini simple)
+QWEN_PATCH_NUM_CTX = 4096          # context redus la patch-uri (eliberează VRAM); urcă automat la QWEN_NUM_CTX dacă promptul nu încape
+QWEN_PATCH_NUM_PREDICT = 1200      # patch-urile sunt scurte; plafonul mic oprește buclele de generare
+QWEN_TEMP_FULL = 0.1               # temperatură scriere completă / schelet
+QWEN_TEMP_PATCH = 0.05             # temperatură patch / corecții (potrivire exactă SEARCH)
+QWEN_KEEP_ALIVE = "20m"            # modelul rămâne cald între fișiere; eliberat la ieșire prin unload()
+CONTEXT_CHAR_BUDGET = 12000        # buget de caractere pentru fișierele de context (nu bugetul de prompt Qwen)
 MAX_ATTEMPTS = 5                   # încercări per fișier
 RUN_TIMEOUT = 12                   # secunde de rulare pentru testul unui fișier
 GRADLE_BUILD_TIMEOUT = 1800        # secunde maxime pentru un build Gradle complet

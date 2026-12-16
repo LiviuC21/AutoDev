@@ -469,6 +469,8 @@ def _validate_web_headless(project_dir: str | Path, emit: Emit,
     js_errors: list[str] = []
     http_errors: list[str] = []
     try:
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
         emit("▶ Verific aplicația Web în browser headless…")
         with sync_playwright() as pw:
             browser = pw.chromium.launch(headless=True)
@@ -486,6 +488,8 @@ def _validate_web_headless(project_dir: str | Path, emit: Emit,
                 page.wait_for_timeout(1000)
             finally:
                 browser.close()
+    except Cancelled:
+        raise
     except Exception as exc:  # noqa: BLE001 — infrastructura de test nu trebuie să pice aplicația
         emit(f"⚠ Verificarea în browser nu a putut rula ({exc}) — o sar.")
         return RunResult(True, "Salvat (verificarea în browser nu a putut rula).")
@@ -817,7 +821,7 @@ def prepare_android_project(project_dir: Path, app_name: str = "", log=None,
                 new_txt = txt.replace("com.autodev.apptemplate", package_name).replace("AppTemplate", clean_name)
                 if new_txt != txt:
                     f.write_text(new_txt, encoding="utf-8")
-            except Exception:
+            except (OSError, UnicodeDecodeError):
                 pass
 
     # Mută folderele de pachet (main, test, androidTest) pe calea pachetului fixat

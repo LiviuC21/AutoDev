@@ -10,12 +10,19 @@ from urllib.parse import quote
 
 import requests
 
-from config import Cancelled, Settings, slugify_repo
+from config import IGNORED_DIRS, IGNORED_FILES, Cancelled, Settings, slugify_repo
 from runner import Emit, RunResult, stream_command
 
 API = "https://api.github.com"
 GIT_ENV = {"GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}
-GITIGNORE_ENTRIES = (".venv/", "__pycache__/", ".env", "*.pyc")
+# .gitignore derivat din config: directoarele interne (.autodev, .build_java, .build_cpp,
+# dist…) și fișierele interne (.env, .autodev_state.json) nu ajung niciodată pe GitHub.
+GITIGNORE_ENTRIES = (
+    tuple(sorted(f"{d}/" for d in IGNORED_DIRS))
+    + tuple(sorted(IGNORED_FILES))
+    + ("*.pyc",)
+)
+INTERNAL_PATHS = tuple(sorted(IGNORED_DIRS)) + tuple(sorted(IGNORED_FILES))
 
 
 def _headers(token: str) -> dict[str, str]:
@@ -91,6 +98,11 @@ def _ensure_gitignore(project: Path, emit: Emit) -> None:
     emit(f"✔ .gitignore actualizat ({', '.join(missing) if missing else 'creat'})")
 
 
+def _untrack_internal_files(project: Path) -> None:
+    """Scoate din index fișierele interne comise de versiuni vechi (rămân pe disc)."""
+    _git_quiet(project, "rm", "-r", "--cached", "--ignore-unmatch", "--", *INTERNAL_PATHS)
+
+
 def push_project(project_dir: str | Path, settings: Settings, emit: Emit,
                  cancel: Optional[threading.Event] = None,
                  commit_message: str = "AutoDev Studio: actualizare proiect") -> RunResult:
@@ -139,6 +151,7 @@ def push_project(project_dir: str | Path, settings: Settings, emit: Emit,
     rc, out = git("add", ".")
     if rc != 0:
         return RunResult(False, "git add a eșuat.", out)
+    _untrack_internal_files(project)
 
     has_changes = bool(_git_quiet(project, "status", "--porcelain").stdout.strip())
     has_head = _git_quiet(project, "rev-parse", "--verify", "HEAD").returncode == 0

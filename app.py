@@ -37,8 +37,8 @@ from agents import (
     normalize_android_spec, sanity_problem,
 )
 from config import (
-    GEMINI_MODELS, IGNORED_DIRS, MAX_ATTEMPTS, PROJECT_TYPES, Cancelled, Settings,
-    list_project_files, safe_join,
+    CONTEXT_CHAR_BUDGET, GEMINI_MODELS, IGNORED_DIRS, MAX_ATTEMPTS, PROJECT_TYPES,
+    Cancelled, Settings, list_project_files, safe_join,
 )
 from github_manager import push_project
 
@@ -137,9 +137,6 @@ def _record_attempt_artifact(
     return code_path
 
 
-_NUMBERED_ITEM_RE = re.compile(r"^\s*(?:\d+[\.\)]|[-*]\s*R\d+\s*:)", re.M)
-
-
 @dataclass
 class AttemptRecord:
     attempt: int
@@ -150,17 +147,6 @@ class AttemptRecord:
     score: int
     unmet_issues: list[str] = field(default_factory=list)
     raw_notes: str = ""
-
-
-def _extract_unmet_issues(notes: str, max_items: int = 5) -> list[str]:
-    """Extrage lista punctuală de corecții numerotate din review (fără text introductiv)."""
-    if not notes or not notes.strip():
-        return []
-    lines = [ln.strip() for ln in notes.strip().splitlines() if ln.strip()]
-    numbered = [ln for ln in lines if _NUMBERED_ITEM_RE.match(ln)]
-    if numbered:
-        return numbered[:max_items]
-    return lines[:max_items]
 
 
 def _compute_attempt_score(
@@ -673,6 +659,7 @@ class PipelineWorker(QThread):
         self.qwen = QwenWorker(
             model=settings.ollama_model,
             num_thread=settings.ollama_threads,
+            on_log=self.console.emit,
         )
         self._buffer: list[str] = []
         self._last_flush = 0.0
@@ -754,7 +741,7 @@ class PipelineWorker(QThread):
                 ordered.append(dep)
 
         context: dict[str, str] = {}
-        budget_left = 12000
+        budget_left = CONTEXT_CHAR_BUDGET
         for dep in ordered:
             if Path(dep).suffix.lower() not in TEXT_SUFFIXES:
                 continue
@@ -884,6 +871,7 @@ class PipelineWorker(QThread):
                         "Do NOT implement business logic yet."
                     ),
                     on_token=self._on_token, cancel=self.cancel, contract=contract,
+                    attempt=2,  # reparare → modelul principal, nu cel rapid
                 )
             except AgentError as exc:
                 self._flush()
@@ -920,6 +908,7 @@ class PipelineWorker(QThread):
                         project_map=pmap, contract=contract,
                         feedback=batch_feedback,
                         on_token=self._on_token, cancel=self.cancel,
+                        attempt=_retry + 1,
                     )
                 except (AgentError, PatchError) as exc:
                     self._flush()
@@ -1042,7 +1031,7 @@ class PipelineWorker(QThread):
                         on_ask_gemini=lambda q: self._ask_gemini_hint(rel, q, step["requirements"]),
                         previous_code=current_base, feedback=feedback,
                         on_token=self._on_token, cancel=self.cancel,
-                        contract=contract,
+                        contract=contract, attempt=attempt,
                     )
                 except IdenticalCodeError as exc:
                     self._flush()
@@ -1303,6 +1292,7 @@ class PipelineWorker(QThread):
                         rel_err, err_lines, current_code, android_spec,
                         contract=contract, context=ctx, project_map=pmap,
                         on_token=self._on_token, cancel=self.cancel,
+                        attempt=round_idx,
                     )
                     self._flush()
                 except (PatchError, AgentError) as exc:
@@ -1683,6 +1673,8 @@ class ExportWorker(QThread):
                 self.console.emit, self.cancel,
             )
             self.done.emit(res.ok, res.summary)
+        except Cancelled:
+            self.done.emit(False, "Export oprit de utilizator.")
         except Exception as exc:  # noqa: BLE001
             self.done.emit(False, f"Eroare la export: {exc}")
 
