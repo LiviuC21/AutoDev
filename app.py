@@ -1,6 +1,7 @@
 """app.py — AutoDev Studio: interfață PyQt6 (temă dark) care orchestrează Gemini (Arhitect) și Qwen (Muncitor)."""
 from __future__ import annotations
 
+import ast
 import html
 import json
 import os
@@ -30,7 +31,7 @@ from PyQt6.QtWidgets import (
 
 from agents import AgentError, GeminiArchitect, IdenticalCodeError, QwenWorker, list_ollama_models, sanity_problem
 from config import (
-    GEMINI_MODELS, MAX_ATTEMPTS, PROJECT_TYPES, Cancelled, Settings,
+    GEMINI_MODELS, IGNORED_DIRS, MAX_ATTEMPTS, PROJECT_TYPES, Cancelled, Settings,
     list_project_files, safe_join,
 )
 from github_manager import push_project
@@ -218,6 +219,57 @@ def _build_clean_retry_feedback(unmet_issues: list[str], fallback_log: str) -> s
     return f"Fix the validation error below:\n{trimmed}" if trimmed else "Fix all remaining errors."
 
 
+# --------------------------------------------------------------------------- #
+# Fișe-contract per fișier (Faza 2): salvate în .autodev/contracts/
+# --------------------------------------------------------------------------- #
+CONTRACTS_DIRNAME = ".autodev/contracts"
+
+
+def _contract_path_for(project_dir: str, rel: str) -> Path:
+    base = Path(project_dir).resolve()
+    contracts_root = (base / CONTRACTS_DIRNAME).resolve()
+    path = (contracts_root / f"{rel}.json").resolve()
+    if contracts_root not in path.parents:
+        raise ValueError(f"Cale contract nesigură: {rel}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def save_plan_contracts(project_dir: str, steps: list[dict]) -> None:
+    """Salvează/actualizează fișele-contract la planificare, feedback și audit.
+
+    Contractele sunt un strat de optimizare: o eroare de scriere la un fișier nu
+    oprește pipeline-ul (la producție se cade pe contractul din pas)."""
+    for step in steps or []:
+        rel = str(step.get("path") or "").strip()
+        if not rel:
+            continue
+        contract = step.get("contract")
+        if not isinstance(contract, dict):
+            continue
+        try:
+            atomic_write_verified(
+                _contract_path_for(project_dir, rel),
+                json.dumps(contract, ensure_ascii=False, indent=2),
+            )
+        except (OSError, ValueError, RuntimeError):
+            continue
+
+
+def load_step_contract(project_dir: str, rel: str) -> Optional[dict]:
+    try:
+        path = _contract_path_for(project_dir, rel)
+    except ValueError:
+        return None
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
 COLORS = {
     "info": "#9aa7b8", "plan": "#c792ea", "task": "#e5c07b", "ok": "#7fd18b",
     "warn": "#f0a35e", "err": "#f07178", "user": "#61afef", "gemini": "#7fd18b", "sys": "#9aa7b8",
@@ -244,44 +296,184 @@ def read_cpu_temp() -> Optional[float]:
     return None
 
 _SIG_PY_RE = re.compile(r"^\s*(?:async\s+)?(?:def|class)\s+[^\n:]+", re.M)
-_SIG_KT_RE = re.compile(r"^\s*(?:(?:public|private|internal|protected|data|sealed|open|abstract|override|suspend)\s+)*(?:class|interface|object|enum\s+class|fun)\s+[^\n{=]+", re.M)
+_SIG_KT_RE = re.compile(r"^\s*(?:(?:public|private|internal|protected|data|sealed|open|abstract|override|suspend)\s+)*(?:class|interface|object|enum\s+class|fun|val|var)\s+[^\n{=]+", re.M)
+_SIG_CPP_RE = re.compile(r"^\s*(?:class|struct|enum)\s+\w+[^\n{;]*|^\s*[\w:<>\*&]+\s+\w+\s*\([^;{]*\)\s*[{;]", re.M)
+_SIG_JS_RE = re.compile(r"^\s*(?:export\s+)?(?:async\s+)?(?:function\s+\w+\s*\([^)]*\)|class\s+\w+|const\s+\w+\s*=\s*(?:async\s*)?\([^)]*\)\s*=>)", re.M)
 _SIG_XML_ID_RE = re.compile(r'android:id="@\+id/([^"]+)"')
+_SIG_XML_ANY_ID_RE = re.compile(r"@\+?id/([A-Za-z0-9_]+)")
+
+MAX_MAP_FILE_BYTES = 500_000  # peste această mărime nu mai extragem semnături (fișier anormal de mare)
 
 
-def build_project_map(project_dir: str, exclude: set[str], budget: int = 2500) -> str:
-    """Extrage o hartă compactă de semnături (clase, funcții, ID-uri XML) din restul fișierelor."""
-    lines: list[str] = []
+def _extract_signatures(rel: str, text: str) -> list[str]:
+    """Semnături compacte (clase/funcții/ID-uri) dintr-un fișier, max 40."""
+    suffix = Path(rel).suffix.lower()
+    if suffix == ".py":
+        return [m.group(0).strip() for m in _SIG_PY_RE.finditer(text)][:40]
+    if suffix in (".kt", ".java"):
+        return [m.group(0).strip() for m in _SIG_KT_RE.finditer(text)][:40]
+    if suffix in (".cpp", ".cc", ".cxx", ".h", ".hpp"):
+        return [m.group(0).strip() for m in _SIG_CPP_RE.finditer(text)][:40]
+    if suffix in (".js", ".ts"):
+        return [m.group(0).strip() for m in _SIG_JS_RE.finditer(text)][:40]
+    if suffix == ".xml":
+        ids = _SIG_XML_ID_RE.findall(text) or _SIG_XML_ANY_ID_RE.findall(text)
+        return [f"ids: {', '.join(ids[:30])}"] if ids else []
+    return []
+
+
+def build_project_map(project_dir: str, exclude: Optional[set[str]] = None, budget: int = 5000) -> str:
+    """Hartă compactă de semnături din restul fișierelor (context pentru Qwen și reviewer)."""
+    exclude = exclude or set()
+    parts: list[str] = []
     used = 0
-    for rel in list_project_files(project_dir):
+    for rel in list_project_files(project_dir, limit=300):
         if rel in exclude:
-            continue
-        suffix = Path(rel).suffix.lower()
-        if suffix not in {".py", ".kt", ".java", ".xml"}:
             continue
         try:
             path = safe_join(project_dir, rel)
-            if path.stat().st_size > MAX_CONTEXT_FILE_BYTES:
+            if path.stat().st_size > MAX_MAP_FILE_BYTES:
                 continue
-            text = path.read_text(encoding="utf-8", errors="ignore")
+            text = path.read_text(encoding="utf-8", errors="replace")
         except (OSError, ValueError):
             continue
-
-        if suffix == ".py":
-            sigs = [m.strip() for m in _SIG_PY_RE.findall(text)]
-        elif suffix in {".kt", ".java"}:
-            sigs = [m.strip() for m in _SIG_KT_RE.findall(text)]
-        else:
-            ids = _SIG_XML_ID_RE.findall(text)
-            sigs = [f"ids: {', '.join(ids)}"] if ids else []
-
+        sigs = _extract_signatures(rel, text)
         if not sigs:
             continue
-        entry = f"- {rel}: " + " | ".join(sigs[:12])
-        if used + len(entry) > budget:
+        block = f"{rel}:\n" + "\n".join(f"  {s}" for s in sigs[:20])
+        if used + len(block) > budget:
             break
-        lines.append(entry)
-        used += len(entry) + 1
-    return "\n".join(lines)
+        parts.append(block)
+        used += len(block) + 1
+    return "\n".join(parts)
+
+
+def _module_candidates_for_import(project_dir: Path, module: str) -> list[str]:
+    """Fișierele locale candidate pentru un import `a.b.C` (încearcă tulpinile descrescător)."""
+    parts = [p for p in module.split(".") if p]
+    candidates: list[str] = []
+    for end in range(len(parts), 0, -1):
+        stem = "/".join(parts[:end])
+        for cand in (f"{stem}.py", f"{stem}/__init__.py", f"{stem}.kt", f"{stem}.java"):
+            if (project_dir / cand).is_file() and cand not in candidates:
+                candidates.append(cand)
+    return candidates
+
+
+def _detect_auto_dependencies(project_dir: str, rel: str, probe_text: str = "") -> list[str]:
+    """Detectează automat dependențele locale ale unui fișier (importuri, include-uri, assets)."""
+    root = Path(project_dir)
+    target = root / rel
+    try:
+        text = probe_text or target.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        text = probe_text
+    deps: list[str] = []
+    suffix = Path(rel).suffix.lower()
+
+    if suffix == ".py" and text.strip():
+        try:
+            tree = ast.parse(text)
+            parent_parts = [p for p in Path(rel).parent.as_posix().split("/") if p not in ("", ".")]
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        deps.extend(_module_candidates_for_import(root, alias.name))
+                elif isinstance(node, ast.ImportFrom):
+                    if node.level:
+                        base = parent_parts[: len(parent_parts) - (node.level - 1)] if node.level > 1 else parent_parts
+                        module = ".".join(base + ([node.module] if node.module else []))
+                    else:
+                        module = node.module or ""
+                    if module:
+                        deps.extend(_module_candidates_for_import(root, module))
+                        for alias in node.names:
+                            deps.extend(_module_candidates_for_import(root, f"{module}.{alias.name}"))
+        except SyntaxError:
+            for mod in re.findall(r"^\s*(?:from|import)\s+([\w\.]+)", text, re.M):
+                deps.extend(_module_candidates_for_import(root, mod))
+
+    if suffix in (".kt", ".java"):
+        for imp in re.findall(r"^\s*import\s+([\w\.]+)", text, re.M):
+            deps.extend(_module_candidates_for_import(root, imp))
+        if "R.layout." in text or "R.id." in text or "R.string." in text:
+            for cand in list_project_files(project_dir):
+                if cand.startswith("res/") or cand.endswith("AndroidManifest.xml"):
+                    deps.append(cand)
+
+    if suffix in (".cpp", ".cc", ".cxx", ".h", ".hpp"):
+        for inc in re.findall(r'#include\s+"([^"]+)"', text):
+            inc_path = (target.parent / inc).resolve()
+            try:
+                rel_inc = str(inc_path.relative_to(root.resolve())).replace(os.sep, "/")
+                if (root / rel_inc).is_file():
+                    deps.append(rel_inc)
+            except ValueError:
+                pass
+
+    if suffix in (".html", ".htm", ".js", ".ts", ".css"):
+        for asset in re.findall(r'(?:src|href)\s*=\s*["\']([^"\']+)["\']', text):
+            if asset.startswith(("http://", "https://", "data:", "//")):
+                continue
+            cand = (target.parent / asset.split("?")[0].split("#")[0]).resolve()
+            try:
+                rel_cand = str(cand.relative_to(root.resolve())).replace(os.sep, "/")
+                if (root / rel_cand).is_file():
+                    deps.append(rel_cand)
+            except ValueError:
+                pass
+        if suffix in (".js", ".ts"):
+            for html_path in root.rglob("*.html"):
+                if any(part in IGNORED_DIRS for part in html_path.parts):
+                    continue
+                deps.append(str(html_path.relative_to(root)).replace(os.sep, "/"))
+
+    seen: set[str] = set()
+    out: list[str] = []
+    for dep in deps:
+        if dep != rel and dep not in seen:
+            seen.add(dep)
+            out.append(dep)
+    return out
+
+
+def _slice_symbol(rel: str, text: str, symbol: str) -> Optional[str]:
+    """Extrage doar clasa/funcția `symbol` dintr-un fișier (Python: indentare; restul: acolade)."""
+    if not symbol:
+        return None
+    lines = text.splitlines()
+    suffix = Path(rel).suffix.lower()
+    start = None
+    for idx, line in enumerate(lines):
+        if suffix == ".py" and re.match(rf"^\s*(?:async\s+)?(?:def|class)\s+{re.escape(symbol)}\b", line):
+            start = idx
+            break
+        if suffix in (".kt", ".java", ".cpp", ".cc", ".cxx", ".h", ".hpp", ".js", ".ts") and re.search(
+            rf"\b(?:class|interface|object|fun|function|struct)\s+{re.escape(symbol)}\b", line
+        ):
+            start = idx
+            break
+    if start is None:
+        return None
+    if suffix == ".py":
+        base_indent = len(lines[start]) - len(lines[start].lstrip(" "))
+        end = len(lines)
+        for idx in range(start + 1, len(lines)):
+            if lines[idx].strip() and (len(lines[idx]) - len(lines[idx].lstrip(" "))) <= base_indent and re.match(
+                r"^\s*(?:async\s+)?(?:def|class)\s+", lines[idx]
+            ):
+                end = idx
+                break
+        return "\n".join(lines[start:end])
+    depth = 0
+    started = False
+    for idx in range(start, len(lines)):
+        depth += lines[idx].count("{") - lines[idx].count("}")
+        if "{" in lines[idx]:
+            started = True
+        if started and depth <= 0:
+            return "\n".join(lines[start:idx + 1])
+    return "\n".join(lines[start:])
 # --------------------------------------------------------------------------- #
 # Sesiune (rămâne între mesajele din panoul 1)
 # --------------------------------------------------------------------------- #
@@ -392,22 +584,71 @@ class PipelineWorker(QThread):
             used += len(text)
         return out
         
-    def _context_for(self, rel: str, depends_on: list[str]) -> dict[str, str]:
-        files = set(list_project_files(self.project_dir))
-        strict_deps = [d for d in depends_on if d in files and d != rel]
-        return self._read_files(strict_deps, 20000)
+    def _context_for(self, rel: str, depends_on: list[str], probe_text: str = "") -> dict[str, str]:
+        """Context: dependențe din plan + detectate automat; întregi dacă încap, altfel semnături + fragmente."""
+        auto_deps = _detect_auto_dependencies(self.project_dir, rel, probe_text=probe_text)
+        ordered: list[str] = []
+        for dep in list(depends_on or []) + auto_deps:
+            if dep and dep != rel and dep not in ordered:
+                ordered.append(dep)
 
-    def _read_requested_file(self, rel: str) -> Optional[str]:
+        context: dict[str, str] = {}
+        budget_left = 12000
+        for dep in ordered:
+            if Path(dep).suffix.lower() not in TEXT_SUFFIXES:
+                continue
+            try:
+                path = safe_join(self.project_dir, dep)
+                if not path.is_file():
+                    continue
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                continue
+            if len(text) <= 6000 and len(text) <= budget_left:
+                context[dep] = text
+                budget_left -= len(text)
+            else:
+                sigs = _extract_signatures(dep, text)
+                sig_text = "\n".join(sigs[:30])
+                snippet = text[:2500]
+                block = f"[signatures]\n{sig_text}\n\n[relevant start]\n{snippet}"
+                context[dep] = block[: max(500, min(4000, budget_left))]
+                budget_left -= len(context[dep])
+            if budget_left <= 500:
+                break
+        return context
+
+    def _read_requested_file(self, request: str) -> Optional[str]:
+        """NEED_FILE: `path` întreg sau `path:Symbol` doar clasa/funcția cerută."""
+        raw = (request or "").strip().replace("\\", "/")
+        if not raw or "\x00" in raw:
+            return None
+        rel, _, symbol = raw.partition(":")
+        rel = rel.strip()
+        symbol = symbol.strip()
         try:
             path = safe_join(self.project_dir, rel)
-            if not path.is_file() or path.stat().st_size > MAX_CONTEXT_FILE_BYTES:
-                self.console.emit(f"⚠ Modelul a cerut {rel}, dar nu poate fi citit.")
+            if not path.is_file():
+                self.console.emit(f"⚠ Modelul a cerut {request}, dar nu poate fi citit.")
                 return None
-            self.agent_log.emit(f"📂 Modelul local a cerut fișierul: {rel}", "info")
-            self.console.emit(f"📂 NEED_FILE satisfăcut: {rel}")
-            return path.read_text(encoding="utf-8", errors="replace")
+            text = path.read_text(encoding="utf-8", errors="replace")
         except (OSError, ValueError):
             return None
+        self.agent_log.emit(f"📂 Modelul local a cerut fișierul: {request}", "info")
+        self.console.emit(f"📂 NEED_FILE satisfăcut: {request}")
+        if symbol:
+            sliced = _slice_symbol(rel, text, symbol)
+            if sliced:
+                return f"# {rel}:{symbol}\n{sliced}"
+        if len(text) <= 30000:
+            return text
+        sigs = _extract_signatures(rel, text)
+        return (
+            f"# {rel} (fișier mare: semnături + început; cere `{rel}:Symbol` pentru o clasă/funcție anume)\n"
+            + "\n".join(sigs[:40])
+            + "\n\n"
+            + text[:8000]
+        )
 
     def _ask_gemini_hint(self, rel: str, question: str, requirements: str) -> str:
         architect = self.session.architect
@@ -441,6 +682,11 @@ class PipelineWorker(QThread):
         )
         feedback: Optional[str] = None
         escalated = False
+        contract = load_step_contract(self.project_dir, rel) or step.get("contract")
+        deps = step.get("depends_on", [])
+        # Fișierele vecine nu se schimbă în timpul producerii acestui fișier: hărțile se calculează o dată.
+        pmap = build_project_map(self.project_dir, exclude={rel, *deps})
+        peer_sigs = build_project_map(self.project_dir, exclude={rel})
 
         for attempt in range(1, MAX_ATTEMPTS + 1):
             self._check()
@@ -456,19 +702,18 @@ class PipelineWorker(QThread):
 
             title = f"{rel} — încercarea {attempt}/{MAX_ATTEMPTS}"
             self.code_set.emit(title, "")
-            deps = step.get("depends_on", [])
-            pmap = build_project_map(self.project_dir, exclude={rel, *deps})
 
             try:
                 code = self.qwen.write_file(
                     rel, step["description"], step["requirements"], self.project_type,
                     project_files=list_project_files(self.project_dir),
-                    context=self._context_for(rel, deps),
+                    context=self._context_for(rel, deps, probe_text=current_base or ""),
                     project_map=pmap,
                     on_need_file=self._read_requested_file,
                     on_ask_gemini=lambda q: self._ask_gemini_hint(rel, q, step["requirements"]),
                     previous_code=current_base, feedback=feedback,
                     on_token=self._on_token, cancel=self.cancel,
+                    contract=contract,
                 )
             except IdenticalCodeError as exc:
                 self._flush()
@@ -564,14 +809,18 @@ class PipelineWorker(QThread):
 
             self._check()
             self.agent_log.emit(f"🔍 Gemini face review la {rel}…", "info")
-            verdict, notes = architect.review(
+            verdict, unmet, review_feedback = architect.review(
                 rel, step["description"], step["requirements"], code, result.as_log(4000),
-                self.project_type, attempt, self.cancel)
+                self.project_type, attempt, self.cancel,
+                contract=contract, peer_signatures=peer_sigs, run_ok=result.ok)
             if verdict == "OK" and not result.ok:
+                # Plasă de siguranță: matricea forțează deja REFA la run_ok=False.
                 verdict = "REFA"
-                notes = f"1. Verificarea automată a eșuat:\n{result.as_log(2500)}"
+                unmet = [f"[automated verification] Verification failed -> {result.as_log(1500)}"]
+                review_feedback = _build_clean_retry_feedback(unmet, result.as_log(2500))
 
-            unmet = [] if verdict == "OK" else _extract_unmet_issues(notes, max_items=5)
+            notes = review_feedback if verdict != "OK" else ""
+            unmet = [] if verdict == "OK" else unmet[:5]
             score = _compute_attempt_score(True, result.ok, verdict, unmet)
             rec = AttemptRecord(
                 attempt=attempt,
@@ -670,6 +919,7 @@ class PipelineWorker(QThread):
                                 self._read_files(files, 80000), self.cancel)
         self.chat_message.emit("Gemini (Audit)", audit["summary"])
         tasks = audit["tasks"]
+        save_plan_contracts(self.project_dir, tasks)
         if not tasks:
             self.agent_log.emit(f"✔ Audit final OK: {audit['summary']}", "ok")
             return []
@@ -694,6 +944,7 @@ class PipelineWorker(QThread):
         self.agent_log.emit("📐 Gemini planifică proiectul…", "info")
         plan = architect.plan(self.text, self.project_type, files,
                               self._read_files(files, 60000), self.cancel)
+        save_plan_contracts(self.project_dir, plan["files"])
         self.session.entry_file = plan["entry_file"]
         self.chat_message.emit("Gemini", plan["message"])
 
@@ -744,6 +995,7 @@ class PipelineWorker(QThread):
         self.text = state.get("goal", "")
         self.session.entry_file = state.get("entry_file", "")
         steps = state["steps"]
+        save_plan_contracts(self.project_dir, steps)
         completed = list(state.get("completed", []))
         if self.text and not architect.history:
             architect._remember(self.text, "Plan restaurat din checkpoint.")
@@ -796,6 +1048,7 @@ class PipelineWorker(QThread):
         if result["entry_file"]:
             self.session.entry_file = result["entry_file"]
         tasks = result["tasks"]
+        save_plan_contracts(self.project_dir, tasks)
         if not tasks:
             self.agent_log.emit("Gemini nu cere modificări de cod.", "info")
             return True, "Fără modificări de cod."
@@ -824,6 +1077,7 @@ class PipelineWorker(QThread):
         )
         self.chat_message.emit("Gemini (Audit)", audit["summary"])
         tasks = audit.get("tasks", [])
+        save_plan_contracts(self.project_dir, tasks)
         if audit.get("ok") or not tasks:
             self.agent_log.emit(f"✔ Audit finalizat: {audit['summary']}", "ok")
             return True, "Auditul nu a găsit probleme de integrare sau fișiere gresite."

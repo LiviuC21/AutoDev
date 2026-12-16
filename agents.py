@@ -102,7 +102,158 @@ def parse_json(text: str) -> dict[str, Any]:
     return data
 
 
-def _clean_steps(raw: Any) -> list[dict[str, Any]]:
+def _extract_json_object(raw: Optional[str]) -> Optional[dict[str, Any]]:
+    """Extrage tolerant primul obiect JSON dintr-un răspuns (garduri ```, proză în jur).
+
+    Returnează dict-ul sau None dacă nu se poate parsa nimic — spre deosebire de
+    `parse_json`, nu ridică excepții (folosit de review-ul structurat)."""
+    if not raw or not str(raw).strip():
+        return None
+    text = str(raw).strip()
+    fence = re.search(r"```(?:json)?\s*(.*?)```", text, re.S)
+    if fence:
+        text = fence.group(1).strip()
+    try:
+        data = json.loads(text)
+        return data if isinstance(data, dict) else None
+    except ValueError:
+        pass
+    # Fallback: primul obiect {...} cu acolade echilibrate, respectând string-urile.
+    start = text.find("{")
+    if start == -1:
+        return None
+    depth = 0
+    in_string = False
+    escaped = False
+    for idx in range(start, len(text)):
+        ch = text[idx]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                try:
+                    data = json.loads(text[start:idx + 1])
+                    return data if isinstance(data, dict) else None
+                except ValueError:
+                    return None
+    return None
+
+
+def _build_step_contract(
+    rel: str,
+    description: str,
+    requirements: Any,
+    depends_on: list[str],
+    raw_contract: Any = None,
+) -> dict[str, Any]:
+    """Normalizează contractul primit de la Arhitect; fallback determinist dacă lipsește sau e incomplet."""
+    base: dict[str, Any] = {
+        "file_path": rel,
+        "purpose": str(description or "").strip(),
+        "depends_on": list(depends_on or []),
+        "exports": [],
+        "requirements": [],
+        "constraints": [],
+    }
+    if isinstance(raw_contract, dict):
+        purpose = str(raw_contract.get("purpose") or "").strip()
+        if purpose:
+            base["purpose"] = purpose
+        if isinstance(raw_contract.get("exports"), list):
+            base["exports"] = [str(x).strip() for x in raw_contract["exports"] if str(x).strip()][:20]
+        if isinstance(raw_contract.get("constraints"), list):
+            base["constraints"] = [str(x).strip() for x in raw_contract["constraints"] if str(x).strip()][:12]
+        raw_reqs = raw_contract.get("requirements")
+        if isinstance(raw_reqs, list):
+            reqs: list[dict[str, str]] = []
+            for idx, item in enumerate(raw_reqs[:20], start=1):
+                if isinstance(item, dict):
+                    rid = str(item.get("id") or f"R{idx}").strip().upper()
+                    desc = str(item.get("desc") or item.get("description") or "").strip()
+                else:
+                    rid = f"R{idx}"
+                    desc = str(item).strip()
+                if desc:
+                    reqs.append({"id": rid if re.fullmatch(r"R\d+", rid) else f"R{idx}", "desc": desc})
+            if reqs:
+                base["requirements"] = reqs
+    if not base["requirements"]:
+        if isinstance(requirements, list):
+            chunks = [str(x).strip() for x in requirements if str(x).strip()]
+        else:
+            text = requirements if isinstance(requirements, str) else str(requirements or "")
+            chunks = [c.strip(" -\t") for c in re.split(r"\n+|(?<=[.!?])\s+(?=[A-Z0-9])", text) if c.strip()]
+            if not chunks and text.strip():
+                chunks = [text.strip()]
+        base["requirements"] = [{"id": f"R{i}", "desc": c[:300]} for i, c in enumerate(chunks[:12], start=1)]
+    return base
+
+
+def format_contract_compact(contract: Optional[dict]) -> str:
+    """Format compact pentru promptul Qwen: ~200-500 caractere, fără JSON brut risipitor."""
+    if not isinstance(contract, dict) or not contract:
+        return ""
+    lines = ["FILE CONTRACT (authoritative; implement exactly):"]
+    lines.append(f"Path: {contract.get('file_path', '')}")
+    purpose = str(contract.get("purpose") or "").strip()
+    if purpose:
+        lines.append(f"Purpose: {purpose}")
+    exports = contract.get("exports") or []
+    if exports:
+        lines.append("Exports (exact signatures/names):")
+        lines.extend(f"  - {e}" for e in exports)
+    reqs = contract.get("requirements") or []
+    if reqs:
+        lines.append("Requirements (satisfy in order):")
+        for r in reqs:
+            if isinstance(r, dict):
+                lines.append(f"  {r.get('id', 'R?')}: {r.get('desc', '')}")
+    deps = contract.get("depends_on") or []
+    if deps:
+        lines.append("Depends on: " + ", ".join(str(d) for d in deps))
+    constraints = contract.get("constraints") or []
+    if constraints:
+        lines.append("Constraints: " + "; ".join(str(c) for c in constraints))
+    return "\n".join(lines)
+
+
+def _topo_sort_steps(steps: list[dict[str, Any]], entry_file: str = "") -> list[dict[str, Any]]:
+    """Sortează topologic: dependențele întâi, entry_file ultimul. Ciclurile păstrează ordinea inițială."""
+    by_path = {s["path"]: s for s in steps}
+    visited: set[str] = set()
+    visiting: set[str] = set()
+    ordered: list[dict[str, Any]] = []
+
+    def visit(path: str) -> None:
+        if path in visited or path in visiting or path not in by_path:
+            return
+        visiting.add(path)
+        for dep in by_path[path].get("depends_on", []):
+            visit(dep)
+        visiting.discard(path)
+        visited.add(path)
+        ordered.append(by_path[path])
+
+    for step in steps:
+        visit(step["path"])
+    if entry_file and entry_file in by_path:
+        entry = by_path[entry_file]
+        ordered = [s for s in ordered if s["path"] != entry_file] + [entry]
+    return ordered
+
+
+def _clean_steps(raw: Any, entry_file: str = "") -> list[dict[str, Any]]:
     steps: list[dict[str, Any]] = []
     seen: set[str] = set()
     for item in raw or []:
@@ -113,16 +264,25 @@ def _clean_steps(raw: Any) -> list[dict[str, Any]]:
             continue
         seen.add(rel)
         description = str(item.get("description", "")).strip()
-        requirements = str(item.get("requirements", "")).strip() or description
+        requirements_raw = item.get("requirements", "")
         deps_raw = item.get("depends_on", [])
         deps = [normalize_rel(d) for d in deps_raw if isinstance(d, str)] if isinstance(deps_raw, list) else []
+        deps = [d for d in deps if d and d != rel]
+        contract = _build_step_contract(rel, description, requirements_raw, deps, item.get("contract"))
+        if isinstance(requirements_raw, list):
+            req_text = "\n".join(f"{r['id']}: {r['desc']}" for r in contract["requirements"])
+        else:
+            req_text = str(requirements_raw).strip() or "\n".join(
+                f"{r['id']}: {r['desc']}" for r in contract["requirements"]
+            )
         steps.append({
             "path": rel,
             "description": description,
-            "requirements": requirements,
-            "depends_on": [d for d in deps if d],
+            "requirements": req_text or description,
+            "depends_on": deps,
+            "contract": contract,
         })
-    return steps
+    return _topo_sort_steps(steps, entry_file=entry_file)
 
 
 def _format_files(contents: Optional[dict[str, str]]) -> str:
@@ -135,34 +295,69 @@ def _format_files(contents: Optional[dict[str, str]]) -> str:
 # Gemini — Arhitect + Reviewer
 # --------------------------------------------------------------------------- #
 ARCHITECT_SYSTEM = """Ești Arhitectul software și Reviewer-ul unui sistem cu doi agenți.
-Un model local mic (Qwen2.5-Coder) scrie codul, CÂTE UN FIȘIER PE RÂND, fără să vadă tot proiectul și
-cu un context foarte mic. De aceea:
-- împarți proiectul în fișiere mici, cu o singură responsabilitate (maximum ~120 de linii; dacă depășește, împarte în mai multe fișiere);
-- pentru fiecare fișier scrii cerințe foarte concrete: nume exacte de clase/funcții/metode, semnături,
-  importuri dintre fișiere, formate de date, comportament, tratarea erorilor;
-- ordonezi fișierele astfel încât fiecare să importe doar fișiere scrise înaintea lui.
-Răspunzi în limba română în câmpurile `message` și `reply` (pentru utilizator), dar scrii ÎNTOTDEAUNA în limba ENGLEZĂ câmpurile `description`, `requirements` și notele de review `REFA` (pentru Qwen).
-Proiecte Python: țintă Linux, Python 3.11+, rulează într-un .venv. Doar fișierul de intrare are blocul
-`if __name__ == "__main__":`; celelalte module trebuie să poată fi importate fără efecte secundare
-(fără input(), fără rețea, fără ferestre la import). Dacă folosești biblioteci externe, primul fișier din plan
-este `requirements.txt`. Proiecte Android: Kotlin + Gradle, structură standard (app/src/main/...).Reguli stricte de UI/UX (Design 2026):
+Un model local (Qwen2.5-Coder 14B prin Ollama) scrie codul, CÂTE UN FIȘIER PE RÂND, pe un laptop cu
+16 GB RAM și GTX 4 GB VRAM, fără să vadă tot proiectul și cu un context limitat. Tu planifici proiectul
+în fișiere mici și verifici fiecare fișier cu o matrice strictă R#/exports.
+
+Reguli obligatorii de planificare:
+- Fiecare fișier are maximum ~120 de linii (ideal 60-100), cu o singură responsabilitate. Dacă un fișier
+  ar depăși 120 de linii, împarte-l în module mai mici.
+- Pentru FIECARE fișier produci o fișă-contract completă: purpose, exports (semnături exacte),
+  requirements numerotate R1, R2, ... (atomice, verificabile), depends_on și constraints.
+- exports trebuie să conțină semnăturile exacte (nume, parametri, tip returnat) pe care celelalte
+  fișiere le vor folosi. Nu lăsa semnături vagi.
+- requirements: fiecare R# descrie UN comportament verificabil (ex.: "R2: loadTasks() calls
+  repo.getTasks() on viewModelScope and maps exceptions to the Error state."). Maximum 12 cerințe per fișier.
+- depends_on listează DOAR fișierele ale căror semnături sunt necesare pentru a scrie fișierul curent.
+- ORDINE TOPOLOGICĂ OBLIGATORIE: dependențele întâi, entry_file ULTIMUL. Pentru C++/Java, modulele de
+  bază înaintea main; pentru Web, CSS/JS/assets înaintea index.html; pentru Android:
+  Gradle -> Manifest -> res/values -> data/model -> viewmodel -> ui.
+- Pentru Android: fixezi o singură paradigmă UI (COMPOSE sau XML, niciodată amestecate), un singur
+  package_name/applicationId și versiuni SDK/AGP/Kotlin consistente în toate fișierele.
+- Răspunzi în limba română în câmpurile `message`, `reply` și `summary` (pentru utilizator), dar scrii
+  ÎNTOTDEAUNA în limba ENGLEZĂ câmpurile `description`, `requirements` și toate câmpurile contractului
+  (purpose, exports, desc, constraints) — sunt pentru Qwen.
+- Răspunzi DOAR cu JSON valid conform schemei cerute, fără text în afara JSON-ului.
+
+Reguli per limbaj:
+- Proiecte Python: țintă Linux, Python 3.11+, rulează într-un .venv. Doar fișierul de intrare are blocul
+  `if __name__ == "__main__":`; celelalte module trebuie să poată fi importate fără efecte secundare
+  (fără input(), fără rețea, fără ferestre la import). Dacă folosești biblioteci externe, primul fișier
+  din plan este `requirements.txt`.
+- Proiecte Android: Kotlin + Gradle, structură standard (app/src/main/...).
+- Proiecte Web: HTML5 + CSS3 + JavaScript modern (fără build-step obligatoriu, fișier de intrare
+  `index.html`), design responsive și temă dark curată.
+- Proiecte C++: C++17/20 standard, fișier de intrare `main.cpp`, cod portabil (Linux și Windows/MinGW),
+  fără dependențe externe care nu sunt standard decât dacă utilizatorul le cere explicit.
+- Proiecte Java: JDK 17+, structură curată cu fișier de intrare `Main.java` (cu `public static void main`),
+  fără dependențe externe obligatorii (sau cu `pom.xml`/`build.gradle` doar dacă se cere).
+
+Reguli stricte de UI/UX (Design 2026):
 - Pentru aplicații desktop Python cu GUI, NU folosi Tkinter standard. Folosește PyQt6 (cu Fusion + stylesheet QSS modern) sau CustomTkinter (dark mode), adăugând librăria în requirements.txt.
 - Design modern: temă dark curată (#18181b / #27272a), culori de accent moderne (ex. #3b82f6 sau #8b5cf6), colțuri rotunjite (border-radius 8px-10px), spațiere generoasă (padding/margins), etichete clare și placeholder-e pe fiecare câmp de input, butoane cu efect hover și layout aerisit.
-- Pentru aplicații Android: folosește Material Design 3 (MaterialComponents / Jetpack Compose sau XML modern cu carduri rotunjite, temă dark/dinamică și spațiere corectă).
-- Proiecte Web: HTML5 + CSS3 + JavaScript modern (fără build-step obligatoriu, fișier de intrare `index.html`), design responsive și temă dark curată.
-- Proiecte C++: C++17/20 standard, fișier de intrare `main.cpp`, cod portabil (Linux și Windows/MinGW), fără dependențe externe care nu sunt standard decât dacă utilizatorul le cere explicit.
-- Proiecte Java: JDK 17+, structură curată cu fișier de intrare `Main.java` (cu `public static void main`), fără dependențe externe obligatorii (sau cu `pom.xml`/`build.gradle` doar dacă se cere)."""
+- Pentru aplicații Android: folosește Material Design 3 (MaterialComponents / Jetpack Compose sau XML modern cu carduri rotunjite, temă dark/dinamică și spațiere corectă)."""
+
+_STEP_SCHEMA = """{
+      "path": "cale/relativă/fișier.ext",
+      "description": "rolul fișierului într-o frază (în engleză)",
+      "requirements": "rezumat text al cerințelor, în engleză (pentru compatibilitate)",
+      "depends_on": ["alte/fișiere/din/proiect de care depinde"],
+      "contract": {
+        "purpose": "scopul fișierului într-o frază (în engleză)",
+        "exports": ["semnătura exactă 1", "semnătura exactă 2"],
+        "requirements": [
+          {"id": "R1", "desc": "comportament verificabil 1 (în engleză)"},
+          {"id": "R2", "desc": "comportament verificabil 2 (în engleză)"}
+        ],
+        "constraints": ["constrângere explicită (în engleză)"]
+      }
+    }"""
 
 PLAN_SCHEMA = """{
   "message": "scurt răspuns pentru utilizator (2-4 propoziții): ce vei construi",
   "entry_file": "calea fișierului de intrare (Python: ex. main.py; Android: activitatea principală)",
   "files": [
-    {
-      "path": "cale/relativă/fișier.ext",
-      "description": "rolul fișierului într-o frază",
-      "requirements": "cerințe detaliate și concrete pentru Qwen",
-      "depends_on": ["alte/fișiere/din/proiect.py de care depinde"]
-    }
+    """ + _STEP_SCHEMA + """
   ]
 }"""
 
@@ -170,12 +365,7 @@ CHAT_SCHEMA = """{
   "reply": "răspunsul pentru utilizator, în română",
   "entry_file": "(opțional) noul fișier de intrare, doar dacă se schimbă",
   "tasks": [
-    {
-      "path": "fișier de creat sau modificat",
-      "description": "rolul fișierului",
-      "requirements": "descrierea COMPLETĂ a ce trebuie să facă fișierul după modificare, cu detalii concrete",
-      "depends_on": ["fișiere de care depinde"]
-    }
+    """ + _STEP_SCHEMA + """
   ]
 }"""
 
@@ -195,14 +385,120 @@ AUDIT_SCHEMA = """{
   "ok": true,
   "summary": "scurt rezumat în română al verificării globale (1-3 propoziții)",
   "tasks": [
-    {
-      "path": "fișier de creat sau modificat",
-      "description": "rolul fișierului în engleză",
-      "requirements": "descrierea COMPLETĂ și concretă în ENGLEZĂ a ce trebuie reparat sau adăugat",
-      "depends_on": ["fișiere de care depinde"]
-    }
+    """ + _STEP_SCHEMA + """
   ]
 }"""
+
+REVIEW_SCHEMA = """{
+  "verdict": "OK",
+  "summary": "1 propoziție scurtă",
+  "exports_check": [
+    {"export": "semnătura exactă", "status": "PASS", "detail": "scurt"}
+  ],
+  "requirements_check": [
+    {"id": "R1", "status": "PASS", "detail": "scurt"}
+  ],
+  "fixes": [
+    {"severity": 1, "target": "linia 42 / toggleTask()", "problem": "descriere scurtă", "action": "corecție concretă"}
+  ]
+}"""
+
+
+def _normalize_check_items(raw_items: Any, contract_items: list[Any], kind: str) -> list[dict[str, str]]:
+    """Potrivește matricea reviewer-ului cu contractul; elementele lipsă devin FAIL."""
+    by_key: dict[str, dict[str, str]] = {}
+    if isinstance(raw_items, list):
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            key = str(item.get("id") or item.get("export") or "").strip()
+            status = str(item.get("status") or "").strip().upper()
+            if key and status in ("PASS", "FAIL"):
+                by_key[key] = {"status": status, "detail": str(item.get("detail") or "").strip()[:240]}
+    normalized: list[dict[str, str]] = []
+    for expected in contract_items:
+        if kind == "requirements":
+            key = str(expected.get("id") if isinstance(expected, dict) else expected)
+        else:
+            key = str(expected)
+        found = by_key.get(key)
+        if found is None and kind == "exports":
+            for raw_key, raw_val in by_key.items():
+                if raw_key == key or raw_key.split("(")[0].strip().endswith(key.split("(")[0].strip()):
+                    found = raw_val
+                    break
+        normalized.append({
+            ("id" if kind == "requirements" else "export"): key,
+            "status": found["status"] if found else "FAIL",
+            "detail": found["detail"] if found else "Neevaluat de reviewer (lipsește din matrice).",
+        })
+    return normalized
+
+
+def parse_review_matrix(
+    raw: str,
+    contract: Optional[dict],
+    run_ok: bool,
+    run_log: str = "",
+) -> tuple[str, list[str], str]:
+    """Parser tolerant pentru review-ul JSON. Returnează (verdict, unmet_issues, feedback_pentru_muncitor)."""
+    data = _extract_json_object(raw)
+    contract = contract or {}
+    expected_reqs = contract.get("requirements") or []
+    expected_exports = contract.get("exports") or []
+
+    if not isinstance(data, dict):
+        detail = (run_log or raw or "Reviewer a returnat un răspuns neparsabil.").strip()[-2000:]
+        return "REFA", [detail], f"Fix the validation/review error below:\n{detail}"
+
+    req_checks = _normalize_check_items(data.get("requirements_check"), expected_reqs, "requirements")
+    exp_checks = _normalize_check_items(data.get("exports_check"), expected_exports, "exports")
+
+    raw_fixes = data.get("fixes") if isinstance(data.get("fixes"), list) else []
+    fixes: list[dict[str, Any]] = []
+    for f in raw_fixes:
+        if not isinstance(f, dict):
+            continue
+        try:
+            severity = int(f.get("severity") or 3)
+        except (TypeError, ValueError):
+            severity = 3
+        problem = str(f.get("problem") or "").strip()
+        action = str(f.get("action") or "").strip()
+        target = str(f.get("target") or "").strip()
+        if problem or action:
+            fixes.append({"severity": min(3, max(1, severity)), "target": target, "problem": problem, "action": action})
+    fixes.sort(key=lambda x: x["severity"])
+
+    for check in req_checks:
+        if check["status"] != "PASS" and not any(check["id"] in (f["target"] + f["problem"]) for f in fixes):
+            fixes.append({"severity": 2, "target": check["id"], "problem": check["detail"],
+                          "action": f"Satisfy {check['id']} exactly as specified in the file contract."})
+    for check in exp_checks:
+        if check["status"] != "PASS":
+            fixes.append({"severity": 1, "target": check["export"], "problem": check["detail"],
+                          "action": f"Provide the exact export signature: {check['export']}"})
+    if not run_ok:
+        fixes.insert(0, {"severity": 1, "target": "automated verification",
+                         "problem": "Syntax/import/build/run verification failed.",
+                         "action": (run_log or "Fix the reported verification error.")[-1500:]})
+    # Re-sortăm după adăugarea fix-urilor generate (exporturi/R# lipsă), ca cele critice
+    # să nu fie împinse afară din top 5 de fix-urile minore ale reviewer-ului.
+    fixes.sort(key=lambda x: x["severity"])
+
+    all_pass = (
+        run_ok
+        and all(c["status"] == "PASS" for c in req_checks)
+        and all(c["status"] == "PASS" for c in exp_checks)
+    )
+    verdict = "OK" if all_pass else "REFA"
+    top_fixes = fixes[:5]
+    unmet = [f"[{f['target']}] {f['problem']} -> {f['action']}".strip() for f in top_fixes]
+    if verdict == "OK":
+        return verdict, [], ""
+    bullets = "\n".join(f"- {u}" for u in unmet) or "- Fix all remaining contract mismatches."
+    return verdict, unmet, f"Fix ONLY these exact issues in the current version:\n{bullets}"
+
 
 class GeminiArchitect:
     """Arhitect și Reviewer bazat pe `google-genai` cu rotație automată de chei."""
@@ -351,15 +647,16 @@ final complet dorit). Folosește căi relative cu `/`, fără `..`.
 Răspunde DOAR cu JSON valid, exact în această schemă:
 {PLAN_SCHEMA}"""
         data = self._json_call(prompt, use_history=False, cancel=cancel)
-        steps = _clean_steps(data.get("files"))
+        entry = normalize_rel(str(data.get("entry_file", "")))
+        steps = _clean_steps(data.get("files"), entry_file=entry)
         if not steps:
             raise AgentError("Planul primit de la Gemini nu conține niciun fișier.")
         paths = {s["path"] for s in steps}
         known = paths | set(existing_files)
-        entry = normalize_rel(str(data.get("entry_file", "")))
         if project_type == "Python" and entry not in known:
             python_files = [s["path"] for s in steps if s["path"].endswith(".py")]
             entry = "main.py" if "main.py" in paths else (python_files[-1] if python_files else "")
+            steps = _topo_sort_steps(steps, entry_file=entry)
         message = str(data.get("message", "")).strip() or "Planul este gata, încep implementarea."
         self._remember(requirements, message)
         return {"message": message, "entry_file": entry, "files": steps}
@@ -407,43 +704,41 @@ Răspunde DOAR cu JSON valid, exact în această schemă:
     # ----- review ---------------------------------------------------------- #
     def review(self, rel: str, description: str, requirements: str, code: str, run_log: str,
                project_type: str, attempt: int,
-               cancel: Optional[threading.Event] = None) -> tuple[str, str]:
-        """Returnează ("OK" | "REFA", corecții)."""
-        prompt = f"""Fă review la un fișier scris de Qwen.
+               cancel: Optional[threading.Event] = None,
+               contract: Optional[dict] = None,
+               peer_signatures: str = "",
+               run_ok: bool = True) -> tuple[str, list[str], str]:
+        """Review structurat cu matrice R#/exports. Returnează (verdict, unmet, feedback)."""
+        contract_text = format_contract_compact(contract) if contract else f"Requirements:\n{_clip(requirements, 4000)}"
+        prompt = f"""You are the strict code reviewer for ONE file in a {project_type} project.
 
-Fișier: {rel} (proiect {project_type})
-Rol: {description}
-Încercarea {attempt}/{MAX_ATTEMPTS}.
+File: `{rel}` (attempt {attempt}/{MAX_ATTEMPTS})
+Role: {description}
 
-Cerințele date lui Qwen:
-{requirements}
+{contract_text}
 
-Codul scris de Qwen:
+Peer file signatures (use ONLY these names/signatures for cross-file references):
+{_clip(peer_signatures, 3500) or "(none)"}
+
+Code to review:
 ```
 {_clip_middle(code, 30000)}
 ```
 
-Rezultatul verificării automate (sintaxă / rulare / import):
-{_clip(run_log, 4000) or "(fără log)"}
+Automated verification result (syntax / import / build / run):
+{_clip(run_log, 4000) or "(no log)"}
 
-Reguli de răspuns:
-- Prima linie trebuie să fie EXACT `OK` sau `REFA`, fără alt text pe ea.
-- Dacă logul arată o excepție, o eroare de sintaxă sau un import eșuat, răspunsul este `REFA`.
-- `REFA` doar pentru probleme reale: bug-uri, cerințe neîndeplinite, nume/semnături diferite de cele cerute,
-  cod incomplet, placeholdere. Nu cere refacere pentru stil minor.
-- După `REFA`, listează corecții numerotate și concrete (funcția/zona, ce e greșit, cum se repară), maximum 10,
-  cu cel mult fragmente scurte de cod. Nu rescrie tot fișierul.
-- După `OK` poți adăuga o singură propoziție."""
-        text = self._generate(prompt, json_mode=False, use_history=False, cancel=cancel)
-        match = re.match(r"\W*(OK|REFA)\b", text.strip(), re.I)
-        if match:
-            verdict = match.group(1).upper()
-            notes = text.strip()[match.end():].strip()
-        elif re.search(r"\bREFA\b", text):
-            verdict, notes = "REFA", text.strip()
-        else:
-            verdict, notes = "REFA", "Verdict neclar de la reviewer; cod retrimis spre refacere.\n" + text.strip()
-        return verdict, notes
+Strict review rules:
+- Check EVERY required export signature in `exports_check` (PASS or FAIL).
+- Check EVERY requirement R1..Rn in `requirements_check` (PASS or FAIL).
+- If the automated verification failed, verdict MUST be `REFA`.
+- Set `"verdict": "OK"` ONLY if ALL exports are PASS, ALL requirements are PASS, and there are no runtime/syntax/integration bugs.
+- Do NOT fail for minor formatting or style preferences.
+- In `fixes`, list at most 5 concrete issues sorted by severity (1=crash/syntax/wrong signature, 2=missing R#, 3=logic/edge case). Write `problem` and `action` in ENGLISH.
+- Respond ONLY with valid JSON matching this schema:
+{REVIEW_SCHEMA}"""
+        raw = self._generate(prompt, json_mode=True, use_history=False, cancel=cancel)
+        return parse_review_matrix(raw, contract, run_ok=run_ok, run_log=run_log)
 
     # ----- conversație / feedback ------------------------------------------ #
     def chat(self, message: str, project_type: str, files: list[str],
@@ -469,8 +764,8 @@ Răspunde DOAR cu JSON valid, exact în această schemă:
 {CHAT_SCHEMA}"""
         data = self._json_call(prompt, use_history=True, cancel=cancel)
         reply = str(data.get("reply", "")).strip() or "Am înțeles."
-        tasks = _clean_steps(data.get("tasks"))
         entry = normalize_rel(str(data.get("entry_file", "")))
+        tasks = _clean_steps(data.get("tasks"), entry_file=entry)
         self._remember(message, reply)
         return {"reply": reply, "entry_file": entry, "tasks": tasks}
 
@@ -588,16 +883,26 @@ Do NOT rewrite unrelated parts of the file. Reply in ENGLISH with concise techni
 # --------------------------------------------------------------------------- #
 # Qwen — Muncitorul (Ollama, streaming)
 # --------------------------------------------------------------------------- #
-QWEN_SYSTEM = """You are an expert software engineer writing exactly ONE file of a larger project.
-Output ONLY the complete final content of that file inside a single fenced code block. No explanations
-before or after the block. No placeholders, no TODO, no "..." elisions: the file must be complete and working.
-Use the exact names, imports and signatures given in the requirements and in the other project files shown.
-Do not import modules that are not part of the project or the standard library unless the requirements list them.
-Write comments and docstrings in Romanian; keep identifiers in English.
-If a previous version and review notes are provided, apply EVERY correction and return the whole corrected file.
-If you strictly need to inspect other project files not shown in context, reply ONLY with: NEED_FILE: path1, path2
-If a requirement or signature is unclear, reply ONLY with: ASK_GEMINI: <one short technical question>
-Never output diffs, SEARCH/REPLACE blocks or partial files.
+QWEN_SYSTEM = """You are an expert software engineer implementing ONE project file strictly according to its FILE CONTRACT.
+Rules (mandatory):
+- Implement the requirements R1, R2, ... in order. Do not skip any R#.
+- Provide EXACTLY the exports/signatures listed in the contract (same names, parameters, and return types).
+- Use ONLY names, classes, functions, and signatures that appear in the contract, the provided context, or the peer signatures. Never invent cross-file APIs.
+- Respect every constraint in the contract (imports, forbidden libraries, UI paradigm, package names, line limits).
+- Keep the file self-contained and complete: no placeholders, no TODO, no "...", no truncated code.
+- Do not import modules that are not part of the project or the standard library unless the contract or requirements list them.
+- Write comments and docstrings in Romanian; keep identifiers in English.
+- If a previous version and review notes are provided, apply EVERY correction and return the whole corrected file.
+- For Python: put executable code under if __name__ == "__main__": in entry files; auxiliary modules must not run loops, GUI, servers, or input() at import time.
+- For Android/Web/C++/Java: follow the contract's package, asset names, DOM ids, headers, and class names exactly.
+- If a required file or symbol is truly missing from the context, output ONLY lines like:
+NEED_FILE: path/to/file.ext
+- You may also request a single symbol like:
+NEED_FILE: path/to/file.ext:SymbolName
+- Use at most 4 such request lines. Do NOT ask for files already provided.
+- If the contract itself is ambiguous and no file can resolve it, output ONLY:
+ASK_GEMINI: <one precise question>
+- Output format: return ONLY the complete file code in one fenced code block. No explanations, no markdown prose outside the code block. Never output diffs, SEARCH/REPLACE blocks or partial files.
 """
 
 _FENCE_RE = re.compile(r"```[ \t]*[\w+#.\-]*[ \t]*\n(.*?)```", re.S)
@@ -643,21 +948,27 @@ def extract_code(text: str, rel: str = "") -> str:
             code = text
     return sanitize_code_output(code, rel)
 
-QWEN_EDIT_SYSTEM = """You are an expert software engineer modifying an EXISTING file.
-DO NOT rewrite the whole file. Output ONLY one or more SEARCH/REPLACE blocks for the exact lines that must change:
-
+QWEN_EDIT_SYSTEM = """You are an expert software engineer EDITING one existing file strictly according to its FILE CONTRACT and the FIX list.
+Rules (mandatory):
+- Apply ONLY the listed fixes. Do not refactor unrelated code, rename symbols, or change public signatures unless a fix explicitly requires it.
+- Keep every requirement R1, R2, ... satisfied after your edit, and keep all contract exports/signatures exact.
+- Use ONLY names and signatures from the contract, context, and peer signatures. Never invent cross-file APIs.
+- Write comments and docstrings in Romanian; keep identifiers in English.
+- Output ONLY SEARCH/REPLACE blocks in this exact format:
 <<<<<<< SEARCH
-exact existing lines from the current file
+<exact existing lines, starting at line start, preserving indentation>
 =======
-new replacement lines
+<replacement lines>
 >>>>>>> REPLACE
-
-Rules:
-- Copy the SEARCH lines EXACTLY as they appear in the current file (same indentation and spacing).
-- Keep SEARCH blocks short (3-10 lines of context) so they match uniquely.
-- Never output the whole file unless every single line changes. No explanations outside the blocks.
-- If you strictly need to inspect other project files not shown in context, reply ONLY with: NEED_FILE: path1, path2
-- If a requirement or signature is unclear, reply ONLY with: ASK_GEMINI: <one short technical question>
+- SEARCH blocks must be unique, copied exactly from the current file (including indentation), and start at the beginning of a line. Keep each SEARCH block as small as possible while staying unique.
+- If a required file or symbol is truly missing from the context, output ONLY lines like:
+NEED_FILE: path/to/file.ext
+- You may also request a single symbol like:
+NEED_FILE: path/to/file.ext:SymbolName
+- Use at most 4 such request lines. Do NOT ask for files already provided.
+- If the fix is impossible without clarification, output ONLY:
+ASK_GEMINI: <one precise question>
+- No explanations, no full-file rewrite, no markdown prose outside SEARCH/REPLACE blocks.
 """
 
 _PATCH_RE = re.compile(
@@ -758,20 +1069,27 @@ _ASK_GEMINI_RE = re.compile(r"^\s*ASK_GEMINI:\s*(.+)", re.I | re.S)
 
 
 def parse_need_files(raw: str) -> list[str]:
-    """Returnează lista de căi cerute prin `NEED_FILE: a.py, b.py`, sau []."""
-    cleaned = raw.strip()
-    if len(cleaned) > 400:
+    """Returnează cererile `NEED_FILE: a.py, b.py:ClassName` (max 4, fără duplicate).
+
+    Un răspuns cu bloc de cod fenced este cod, nu o cerere — îl ignorăm, ca un
+    fișier generat care conține literalul `NEED_FILE:` să nu declanșeze cereri false."""
+    if not raw or "```" in raw:
         return []
-    match = _NEED_FILE_RE.match(cleaned)
-    if not match:
-        return []
-    parts = re.split(r"[,;]+", match.group(1))
-    result: list[str] = []
-    for p in parts:
-        norm = normalize_rel(p)
-        if norm and norm not in result:
-            result.append(norm)
-    return result
+    out: list[str] = []
+    for match in re.finditer(r"NEED_FILE:\s*([^\n]+)", raw):
+        for part in match.group(1).split(","):
+            req = part.strip().strip("`'\"")
+            if not req:
+                continue
+            path_part, sep, symbol = req.partition(":")
+            norm = normalize_rel(path_part)
+            if not norm:
+                continue
+            symbol = symbol.strip() if sep else ""
+            normalized = f"{norm}:{symbol}" if symbol and re.fullmatch(r"[\w$]+", symbol) else norm
+            if normalized not in out:
+                out.append(normalized)
+    return out[:4]
 
 def parse_ask_gemini(raw: str) -> Optional[str]:
     """Returnează întrebarea dacă Qwen a răspuns cu `ASK_GEMINI: ...`, altfel None."""
@@ -832,7 +1150,8 @@ class QwenWorker:
                      feedback: Optional[str] = None,
                      allow_need_file: bool = True,
                      allow_ask_gemini: bool = True,
-                     force_full: bool = False) -> tuple[str, str]:
+                     force_full: bool = False,
+                     contract: Optional[dict] = None) -> tuple[str, str]:
         """Construiește (system, prompt) încadrat în QWEN_PROMPT_CHAR_BUDGET."""
         is_edit = use_patch_mode(previous_code) and not force_full
         system_prompt = QWEN_EDIT_SYSTEM if is_edit else QWEN_SYSTEM
@@ -847,6 +1166,9 @@ class QwenWorker:
 
         requirements = _clip(requirements, QWEN_PROMPT_CHAR_BUDGET // 3)
         head = f"Project type: {project_type}\nFile to write: {rel}\nRole: {description}\n\nRequirements:\n{requirements}\n"
+        contract_text = format_contract_compact(contract)
+        if contract_text:
+            head += f"\n{_clip(contract_text, 3000)}\n"
         if project_files:
             names = "\n".join(f"- {f}" for f in project_files[:60])
             head += f"\nProject files:\n{names}\n"
@@ -883,7 +1205,7 @@ class QwenWorker:
         for path, code in (context or {}).items():
             if budget < 400:
                 break
-            part_limit = max(200, min(3000, budget - 100))
+            part_limit = max(400, min(12000, budget - 100))
             chunk = f"\nOther project file {path}:\n```\n{_clip(code, part_limit)}\n```\n"
             context_text += chunk
             budget -= len(chunk)
@@ -990,7 +1312,8 @@ class QwenWorker:
                    previous_code: Optional[str] = None,
                    feedback: Optional[str] = None,
                    on_token: Optional[Callable[[str], None]] = None,
-                   cancel: Optional[threading.Event] = None) -> str:
+                   cancel: Optional[threading.Event] = None,
+                   contract: Optional[dict] = None) -> str:
         """Generează conținutul unui fișier, cu suport pentru NEED_FILE multiplu și ASK_GEMINI."""
         ctx = dict(context or {})
         unavailable: set[str] = set()
@@ -999,8 +1322,8 @@ class QwenWorker:
         file_asks = 0
         gemini_asks = 0
 
-        for _ in range(5):  # maxim 2 runde NEED_FILE + 2 runde ASK_GEMINI + generarea finală
-            allow_need = (on_need_file is not None) and (file_asks < 2)
+        for _ in range(8):  # maxim 4 runde NEED_FILE + 2 runde ASK_GEMINI + generarea finală
+            allow_need = (on_need_file is not None) and (file_asks < 4)
             allow_ask = (on_ask_gemini is not None) and (gemini_asks < 2)
 
             system, prompt = self.build_prompt(
@@ -1009,6 +1332,7 @@ class QwenWorker:
                 current_feedback or None,
                 allow_need_file=allow_need,
                 allow_ask_gemini=allow_ask,
+                contract=contract,
             )
             raw = self.generate(system, prompt, on_token, cancel)
 
@@ -1018,7 +1342,7 @@ class QwenWorker:
                 if allow_need:
                     file_asks += 1
                     added = False
-                    for req in requested_files[:3]:
+                    for req in requested_files[:4]:
                         if req != rel and req not in ctx and req not in unavailable:
                             extra = on_need_file(req)
                             if extra is not None:
@@ -1064,7 +1388,8 @@ class QwenWorker:
                 ).strip()
                 system, prompt = self.build_prompt(
                     rel, description, requirements, project_type, project_files, ctx, project_map,
-                    previous_code, note, allow_need_file=False, allow_ask_gemini=False, force_full=True)
+                    previous_code, note, allow_need_file=False, allow_ask_gemini=False, force_full=True,
+                    contract=contract)
                 fallback_raw = self.generate(system, prompt, on_token, cancel)
                 if self.last_looped or self.last_truncated:
                     raise AgentError("Generarea completă de rezervă a fost trunchiată sau a intrat în buclă.")
