@@ -33,7 +33,8 @@ from PyQt6.QtWidgets import (
 
 from agents import (
     AgentError, GeminiArchitect, IdenticalCodeError, PatchError, QwenWorker,
-    apply_patches, inject_android_constraints, list_ollama_models,
+    apply_patches, extract_code, format_contract_compact,
+    inject_android_constraints, list_ollama_models,
     normalize_android_spec, sanity_problem,
 )
 from config import (
@@ -660,6 +661,7 @@ class PipelineWorker(QThread):
             model=settings.ollama_model,
             num_thread=settings.ollama_threads,
             on_log=self.console.emit,
+            hybrid_enabled=settings.hybrid_fast_model,
         )
         self._buffer: list[str] = []
         self._last_flush = 0.0
@@ -979,6 +981,7 @@ class PipelineWorker(QThread):
         )
         feedback: Optional[str] = None
         escalated = False
+        rejection_reasons: list[str] = []  # motivele respingerilor, pentru o eventuală escaladare finală
         contract = load_step_contract(self.project_dir, rel) or step.get("contract")
         deps = step.get("depends_on", [])
         # Fișierele vecine nu se schimbă în timpul producerii acestui fișier: hărțile se calculează o dată.
@@ -1036,6 +1039,7 @@ class PipelineWorker(QThread):
                 except IdenticalCodeError as exc:
                     self._flush()
                     self.console.emit(f"⚠ {exc}")
+                    rejection_reasons.append(str(exc))
                     rec = AttemptRecord(
                         attempt=attempt,
                         code=current_base or "",
@@ -1078,6 +1082,7 @@ class PipelineWorker(QThread):
                     # nu ca oprire a întregului pipeline — mai avem încercări rămase.
                     self._flush()
                     self.console.emit(f"✘ Generare eșuată (încercarea {attempt}/{MAX_ATTEMPTS}): {exc}")
+                    rejection_reasons.append(f"Generation failed: {exc}")
                     rec = AttemptRecord(
                         attempt=attempt,
                         code="",
@@ -1103,6 +1108,7 @@ class PipelineWorker(QThread):
 
             if prob:
                 self.console.emit(f"✘ Răspuns respins înainte de salvare: {prob}")
+                rejection_reasons.append(f"Sanity check failed: {prob}")
                 rec = AttemptRecord(
                     attempt=attempt,
                     code=code,
@@ -1173,6 +1179,7 @@ class PipelineWorker(QThread):
             if verdict == "OK":
                 return True
 
+            rejection_reasons.extend(unmet)
             feedback = _build_clean_retry_feedback(unmet, result.as_log(2500))
 
         if best_record and best_record.attempt > 0:
@@ -1183,7 +1190,137 @@ class PipelineWorker(QThread):
                 "err",
             )
         else:
+            # Nicio versiune validă de la Qwen: o ultimă șansă prin escaladare la Gemini
+            # (corecția de referință e aplicată direct, validată și review-uită ca o încercare normală).
+            if not escalated and self._escalate_no_valid_version(
+                step, target, best_record, initial_code, rejection_reasons, contract, peer_sigs
+            ):
+                return True
             self.agent_log.emit(f"⚠ {rel}: nicio versiune validă generată în {MAX_ATTEMPTS} încercări.", "err")
+        return False
+
+    def _escalate_no_valid_version(self, step: dict, target: Path,
+                                   best_record: Optional[AttemptRecord],
+                                   initial_code: Optional[str],
+                                   rejection_reasons: list[str],
+                                   contract: Optional[dict], peer_sigs: str) -> bool:
+        """Escaladare finală când Qwen nu a produs nicio versiune validă în MAX_ATTEMPTS încercări.
+
+        Cere lui Gemini o corecție de referință (contract + ultimele motive de respingere),
+        o aplică (patch peste codul de bază, altfel cod complet), o validează și o trece
+        prin review ca pe o încercare normală. Întoarce True doar dacă verdictul e OK;
+        altfel restaurează starea inițială (nu se salvează gunoi).
+        """
+        rel = step["path"]
+        architect = self.session.architect
+        assert architect is not None
+        self._check()
+
+        base_code = best_record.code if best_record else ""
+        # Motive unice, în ordinea apariției; feedback curat (max 5 corecții punctuale).
+        unique_reasons = list(dict.fromkeys(r for r in rejection_reasons if r.strip()))
+        issues = _build_clean_retry_feedback(unique_reasons[-5:], "")
+        if not base_code:
+            issues += (
+                "\nThe local model produced NO valid code at all for this file. "
+                "Return the COMPLETE file content (not a patch)."
+            )
+        requirements = step["requirements"]
+        contract_text = format_contract_compact(contract)
+        if contract_text:
+            requirements = f"{requirements}\n\n{contract_text}"
+
+        self.agent_log.emit(
+            f"🆘 Escaladare la Gemini pentru {rel} (nicio versiune validă de la Qwen în {MAX_ATTEMPTS} încercări)…",
+            "warn",
+        )
+        try:
+            ref_fix = architect.escalate_fix(
+                rel, step["description"], requirements, base_code, issues,
+                self.project_type, self.cancel,
+            )
+        except Cancelled:
+            raise
+        except AgentError as exc:
+            self.console.emit(f"⚠ Escaladarea la Gemini pentru {rel} a eșuat: {exc}")
+            return False
+
+        esc_attempt = MAX_ATTEMPTS + 1
+        title = f"{rel} — escaladare Gemini"
+        self.code_set.emit(title, "")
+
+        code = ""
+        if base_code:
+            try:
+                code = apply_patches(base_code, ref_fix, rel=rel)
+            except PatchError:
+                # Gemini a întors poate fișierul complet în loc de patch: îl acceptăm dacă trece sanity.
+                code = extract_code(ref_fix, rel=rel)
+        else:
+            code = extract_code(ref_fix, rel=rel)
+
+        prob = sanity_problem(code, rel) if code.strip() else "Corecția Gemini este goală."
+        if prob:
+            self.console.emit(f"✘ Corecția Gemini pentru {rel} respinsă înainte de salvare: {prob}")
+            rec = AttemptRecord(
+                attempt=esc_attempt, code=code, sanity_ok=False, syntax_ok=False,
+                verdict="REJECTED_SANITY", score=-1000, unmet_issues=[prob],
+            )
+            _record_attempt_artifact(
+                self.project_dir, rel, esc_attempt, code, "escalated",
+                f"Escaladare Gemini respinsă la sanity check: {prob}", -1000)
+            _update_attempt_journal(self.project_dir, rel, rec, best_record)
+            return False
+
+        self._flush()
+        self.code_set.emit(title, code)
+        atomic_write_verified(target, code)
+        self.console.emit(f"💾 Candidat din escaladare scris atomic: {rel} ({len(code.splitlines())} linii)")
+
+        result = validate_file(self.project_type, self.project_dir, rel,
+                               self.session.entry_file, self.console.emit, self.cancel)
+        self.console.emit(f"{'✔' if result.ok else '✘'} {result.summary}")
+
+        self._check()
+        self.agent_log.emit(f"🔍 Gemini face review la {rel} (escaladare)…", "info")
+        verdict, unmet, review_feedback = architect.review(
+            rel, step["description"], step["requirements"], code, result.as_log(4000),
+            self.project_type, esc_attempt, self.cancel,
+            contract=contract, peer_signatures=peer_sigs, run_ok=result.ok)
+        if verdict == "OK" and not result.ok:
+            verdict = "REFA"
+            unmet = [f"[automated verification] Verification failed -> {result.as_log(1500)}"]
+            review_feedback = _build_clean_retry_feedback(unmet, result.as_log(2500))
+
+        notes = review_feedback if verdict != "OK" else ""
+        unmet = [] if verdict == "OK" else unmet[:5]
+        score = _compute_attempt_score(True, result.ok, verdict, unmet)
+        rec = AttemptRecord(
+            attempt=esc_attempt, code=code, sanity_ok=True, syntax_ok=result.ok,
+            verdict=verdict, score=score, unmet_issues=unmet, raw_notes=notes,
+        )
+        _record_attempt_artifact(
+            self.project_dir, rel, esc_attempt, code, "escalated",
+            notes or result.summary, score)
+
+        if verdict == "OK":
+            _update_attempt_journal(self.project_dir, rel, rec, rec)
+            self.agent_log.emit(
+                f"✔ {rel}: versiune validă obținută prin escaladare la Gemini (scor {score}).", "ok")
+            return True
+
+        # Escaladarea nu a convins review-ul: restaurăm starea inițială, fără gunoi pe disc.
+        _update_attempt_journal(self.project_dir, rel, rec, best_record)
+        if initial_code is not None:
+            atomic_write_verified(target, initial_code)
+        else:
+            try:
+                target.unlink()
+            except OSError:
+                pass
+        self.agent_log.emit(
+            f"⚠ {rel}: nici escaladarea la Gemini nu a produs o versiune validă (scor {score}); "
+            "am restaurat starea inițială.", "err")
         return False
 
     def _save_progress(self, steps: list[dict], completed: list[str], done: bool = False,
@@ -1962,6 +2099,12 @@ class MainWindow(QMainWindow):
         self.refresh_ollama_btn.setToolTip("Reîncarcă lista de modele din Ollama")
         self.refresh_ollama_btn.setFixedWidth(34)
 
+        self.hybrid_check = QCheckBox("⚡ Model rapid (7B) pentru sarcini simple")
+        self.hybrid_check.setToolTip(
+            "Debifat: modelul local selectat mai sus e folosit întotdeauna, exact cum l-ai ales. "
+            "Bifat: sarcinile simple (prima încercare, fișiere mici) pot fi preluate de modelul rapid 7B, dacă e instalat."
+        )
+
         self.gemini_combo = QComboBox()
         self.gemini_combo.addItems(GEMINI_MODELS)
         self.gemini_combo.setMinimumWidth(180)
@@ -1980,6 +2123,7 @@ class MainWindow(QMainWindow):
         bar2.addWidget(QLabel("Model local (Ollama):"))
         bar2.addWidget(self.ollama_combo)
         bar2.addWidget(self.refresh_ollama_btn)
+        bar2.addWidget(self.hybrid_check)
         bar2.addSpacing(14)
         bar2.addWidget(QLabel("Model Gemini:"))
         bar2.addWidget(self.gemini_combo)
@@ -2062,6 +2206,7 @@ class MainWindow(QMainWindow):
             QShortcut(QKeySequence(key), self.input).activated.connect(self._send)
         self.refresh_ollama_btn.clicked.connect(self._refresh_ollama_models)
         self.ollama_combo.currentTextChanged.connect(self._persist_choice)
+        self.hybrid_check.toggled.connect(self._persist_choice)
         self.gemini_combo.currentTextChanged.connect(self._persist_choice)
         self.threads_spin.valueChanged.connect(self._persist_choice)
         self.api_check.toggled.connect(self._toggle_api)
@@ -2077,6 +2222,9 @@ class MainWindow(QMainWindow):
 
     def _restore(self) -> None:
         self._refresh_ollama_models()
+        self.hybrid_check.blockSignals(True)
+        self.hybrid_check.setChecked(self.settings.hybrid_fast_model)
+        self.hybrid_check.blockSignals(False)
         self.gemini_combo.setCurrentText(self.settings.gemini_model)
         self.threads_spin.setValue(self.settings.ollama_threads)
         self.type_combo.setCurrentText(self.settings.last_type)
@@ -2185,6 +2333,7 @@ class MainWindow(QMainWindow):
         self.settings.last_type = self.type_combo.currentText()
         if self.ollama_combo.currentText():
             self.settings.ollama_model = self.ollama_combo.currentText()
+        self.settings.hybrid_fast_model = self.hybrid_check.isChecked()
         if self.gemini_combo.currentText():
             self.settings.gemini_model = self.gemini_combo.currentText()
         self.settings.ollama_threads = self.threads_spin.value()
@@ -2209,6 +2358,7 @@ class MainWindow(QMainWindow):
         self.settings_button.setEnabled(not running)
         self.ollama_combo.setEnabled(not running)
         self.refresh_ollama_btn.setEnabled(not running)
+        self.hybrid_check.setEnabled(not running)
         self.gemini_combo.setEnabled(not running)
         self.threads_spin.setEnabled(not running)
         self.export_button.setEnabled((not running) and self.type_combo.currentText() in {"Python", "C++", "Java"})

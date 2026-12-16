@@ -23,7 +23,7 @@ QWEN_NUM_THREAD = 6                # 0 = auto (toate thread-urile); 4-6 ține la
 QWEN_NUM_CTX = 8192
 QWEN_NUM_PREDICT = 4096            # tokeni maximi generați de Qwen per fișier
 QWEN_PROMPT_CHAR_BUDGET = 22000    # ~5500-6000 tokeni de prompt, încadrat sigur în QWEN_NUM_CTX = 8192
-QWEN_FAST_MODEL = "qwen2.5-coder:7b"   # model rapid opțional (mod hibrid, doar sarcini simple)
+QWEN_FAST_MODEL = "qwen2.5-coder:7b"   # model rapid opțional (mod hibrid, doar sarcini simple și doar dacă utilizatorul îl activează)
 QWEN_PATCH_NUM_CTX = 4096          # context redus la patch-uri (eliberează VRAM); urcă automat la QWEN_NUM_CTX dacă promptul nu încape
 QWEN_PATCH_NUM_PREDICT = 1200      # patch-urile sunt scurte; plafonul mic oprește buclele de generare
 QWEN_TEMP_FULL = 0.1               # temperatură scriere completă / schelet
@@ -114,6 +114,7 @@ class Settings:
     last_dir: str = ""
     last_type: str = "Python"
     ollama_model: str = QWEN_MODEL
+    hybrid_fast_model: bool = False  # True = modelul rapid (7B) poate prelua sarcinile simple; False = modelul ales de utilizator e mereu respectat
     gemini_model: str = GEMINI_MODEL
     ollama_threads: int = QWEN_NUM_THREAD
 
@@ -147,6 +148,7 @@ class Settings:
             last_dir=values.get("LAST_PROJECT_DIR", ""),
             last_type=last_type if last_type in PROJECT_TYPES else "Python",
             ollama_model=values.get("OLLAMA_MODEL", QWEN_MODEL) or QWEN_MODEL,
+            hybrid_fast_model=values.get("HYBRID_FAST_MODEL", "0").strip().lower() in ("1", "true", "yes"),
             gemini_model=gemini_model if gemini_model in GEMINI_MODELS else GEMINI_MODEL,
             ollama_threads=max(0, min(32, threads)),
         )
@@ -164,6 +166,7 @@ class Settings:
             "LAST_PROJECT_DIR": self.last_dir,
             "LAST_PROJECT_TYPE": self.last_type,
             "OLLAMA_MODEL": self.ollama_model,
+            "HYBRID_FAST_MODEL": "1" if self.hybrid_fast_model else "0",
             "GEMINI_MODEL": self.gemini_model,
             "OLLAMA_THREADS": str(self.ollama_threads),
         })
