@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from runner import (
     deploy_and_capture_android, export_windows_exe, open_android_studio,
-    prepare_android_project, run_gradle_build, validate_file,
+    prepare_android_project, resolve_android_package, run_gradle_build, validate_file,
 )
 from pathlib import Path
 from typing import Optional
@@ -707,9 +707,13 @@ class PipelineWorker(QThread):
             failed.extend(self._final_audit())
         if "android" in self.project_type.lower():
             proj_path = Path(self.project_dir)
-            pkg = f"com.autodev.{re.sub(r'[^A-Za-z0-9]', '', proj_path.name).lower() or 'autodevapp'}"
-            ok_build, build_out = run_gradle_build(proj_path, log=self.console.emit)
+            pkg = resolve_android_package(proj_path)
+            ok_build, build_out, build_errors = run_gradle_build(
+                proj_path, log=self.console.emit, cancel=self.cancel)
             self.console.emit("✔ Gradle build reușit!" if ok_build else f"✘ Gradle build eșuat:\n{build_out}")
+            if not ok_build and build_errors:
+                self.agent_log.emit(
+                    "Fișiere cu erori de compilare: " + ", ".join(sorted(build_errors)), "warn")
             if ok_build:
                 ok_adb, shot, msg = deploy_and_capture_android(proj_path, pkg, log=self.console.emit)
                 if ok_adb and shot:
@@ -753,9 +757,13 @@ class PipelineWorker(QThread):
 
         if "android" in self.project_type.lower():
             proj_path = Path(self.project_dir)
-            pkg = f"com.autodev.{re.sub(r'[^A-Za-z0-9]', '', proj_path.name).lower() or 'autodevapp'}"
-            ok_build, build_out = run_gradle_build(proj_path, log=self.console.emit)
+            pkg = resolve_android_package(proj_path)
+            ok_build, build_out, build_errors = run_gradle_build(
+                proj_path, log=self.console.emit, cancel=self.cancel)
             self.console.emit("✔ Gradle build reușit!" if ok_build else f"✘ Gradle build eșuat:\n{build_out}")
+            if not ok_build and build_errors:
+                self.agent_log.emit(
+                    "Fișiere cu erori de compilare: " + ", ".join(sorted(build_errors)), "warn")
             if ok_build:
                 ok_adb, shot, msg = deploy_and_capture_android(proj_path, pkg, log=self.console.emit)
                 if ok_adb and shot:
