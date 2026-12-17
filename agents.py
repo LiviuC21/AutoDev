@@ -22,6 +22,10 @@ from config import (
 MAX_HISTORY_PAIRS = 8  # perechi (utilizator, Gemini) păstrate în conversație
 TRANSIENT_MARKERS = ("429", "500", "503", "unavailable", "resource_exhausted", "overloaded", "deadline")
 INVALID_KEY_MARKERS = ("api_key_invalid", "api key not valid", "invalid api key", "permission_denied", "403")
+QUOTA_WAIT_LADDER = (60, 180, 600, 900)  # scară blândă de așteptare la epuizare de cotă (secunde, pe runde)
+QUOTA_UNLOAD_MIN_WAIT = 600  # de la această așteptare în sus, modelul local e eliberat din RAM
+QUOTA_HEARTBEAT_SEC = 60  # semn de viață în timpul așteptărilor de cotă mai lungi de un minut
+QUOTA_MAX_TOTAL_WAIT_SEC = 2 * 3600  # după 2 ore de așteptare la același apel: ieșire curată cu raport
 
 
 class AgentError(RuntimeError):
@@ -41,6 +45,46 @@ def _sleep_cancellable(seconds: int, cancel: Optional[threading.Event]) -> None:
     while time.monotonic() < end:
         _check_cancel(cancel)
         time.sleep(min(0.25, max(0.0, end - time.monotonic())))
+
+_RETRY_DELAY_RES = (
+    re.compile(r"retrydelay[^0-9]*(\d+(?:\.\d+)?)\s*s"),
+    re.compile(r"retry in (\d+(?:\.\d+)?)\s*s"),
+    re.compile(r"retry[- ]after[^0-9]*(\d+(?:\.\d+)?)"),
+)
+
+def _parse_retry_delay_seconds(msg: str) -> Optional[int]:
+    """Timpul de așteptare cerut de Google în eroarea de cotă („retry in 26s" / `retryDelay`).
+
+    Returnează secundele prins între 5 și 900, sau None dacă eroarea nu poartă un timp."""
+    lowered = msg.lower()
+    for rx in _RETRY_DELAY_RES:
+        match = rx.search(lowered)
+        if match:
+            return max(5, min(900, int(round(float(match.group(1))))))
+    return None
+
+def _quota_wait_sleep(wait_sec: int, cancel: Optional[threading.Event],
+                      on_status: Optional[Callable[[str], None]]) -> None:
+    """Așteaptă resetarea cotei: Stop verificat la 0,25 s; la așteptări >60 s,
+    semn de viață la fiecare minut, cu ora următoarei reîncercări."""
+    end = time.monotonic() + wait_sec
+    next_beat = time.monotonic() + QUOTA_HEARTBEAT_SEC
+    heartbeat = wait_sec > QUOTA_HEARTBEAT_SEC and on_status is not None
+    while True:
+        _check_cancel(cancel)
+        now = time.monotonic()
+        remaining = end - now
+        if remaining <= 0:
+            return
+        if heartbeat and now >= next_beat:
+            retry_at = time.strftime("%H:%M:%S", time.localtime(time.time() + remaining))
+            on_status(f"⏳ Încă aștept cota Gemini; următoarea încercare la {retry_at}")
+            next_beat += QUOTA_HEARTBEAT_SEC
+            continue
+        nap = min(0.25, remaining)
+        if heartbeat:
+            nap = min(nap, max(0.0, next_beat - now))
+        time.sleep(nap)
 
 def run_cancellable(func: Callable[[], Any], cancel: Optional[threading.Event]) -> Any:
     """Rulează o funcție blocantă într-un thread și o abandonează dacă se apasă Stop."""
@@ -806,10 +850,13 @@ class GeminiArchitect:
                          cancel: Optional[threading.Event]) -> str:
         """Încearcă toate modelele pe cheia curentă, apoi rotește prin toate cheile API disponibile."""
         round_num = 0
+        total_waited = 0  # secunde așteptate pe cotă la acest apel (plafon: QUOTA_MAX_TOTAL_WAIT_SEC)
+        unloaded = False  # modelul local a fost deja eliberat din RAM în timpul așteptării
         while True:
             round_num += 1
             keys_count = len(self.api_keys)
             invalid_keys: set[int] = set()
+            server_hint: Optional[int] = None  # cel mai mare retryDelay cerut de Google în runda curentă
 
             for offset in range(keys_count):
                 current_idx = (self.key_index + offset) % keys_count
@@ -843,6 +890,9 @@ class GeminiArchitect:
                                 )
                             break  # cheia e problema, nu modelul: trecem la cheia următoare
                         if any(k in msg for k in TRANSIENT_MARKERS):
+                            hint = _parse_retry_delay_seconds(msg)
+                            if hint:
+                                server_hint = max(server_hint or 0, hint)
                             if self.on_status:
                                 self.on_status(
                                     f"⚠ Limită/eroare pe {model_name} (cheia #{self.key_index + 1}), încerc următorul…"
@@ -856,19 +906,30 @@ class GeminiArchitect:
                 )
 
             # Toate cheile și toate modelele au dat limită în runda curentă
-            if round_num == 1:
-                wait_sec = 60
-                if self.on_status:
-                    self.on_status("⏳ Limită atinsă pe toate cheile Gemini. Aștept 60s și reîncerc automat…")
-            else:
-                wait_sec = 900  # 15 minute
-                if self.on_quota_wait:
-                    self.on_quota_wait()
-                if self.on_status:
+            if total_waited >= QUOTA_MAX_TOTAL_WAIT_SEC:
+                raise AgentError(
+                    "Cotă Gemini epuizată de peste 2 ore; starea e păstrată — "
+                    "reia cu Continuă după resetarea cotei."
+                )
+            wait_sec = server_hint or QUOTA_WAIT_LADDER[min(round_num - 1, len(QUOTA_WAIT_LADDER) - 1)]
+            wait_sec = min(wait_sec, QUOTA_MAX_TOTAL_WAIT_SEC - total_waited)
+            unload_now = wait_sec >= QUOTA_UNLOAD_MIN_WAIT and not unloaded
+            if unload_now and self.on_quota_wait:
+                self.on_quota_wait()
+                unloaded = True
+            if self.on_status:
+                if unload_now:
                     self.on_status(
-                        "⏳ Cotă epuizată pe toate cheile. Am eliberat RAM-ul Ollama și reîncerc peste 15 min…"
+                        f"⏳ Cotă epuizată pe toate cheile. Am eliberat RAM-ul Ollama și reîncerc peste {wait_sec}s…"
                     )
-            _sleep_cancellable(wait_sec, cancel)
+                elif round_num == 1:
+                    self.on_status(
+                        f"⏳ Limită atinsă pe toate cheile Gemini. Aștept {wait_sec}s și reîncerc automat…"
+                    )
+                else:
+                    self.on_status(f"⏳ Cotă epuizată pe toate cheile. Reîncerc peste {wait_sec}s…")
+            _quota_wait_sleep(wait_sec, cancel, self.on_status)
+            total_waited += wait_sec
 
     def _contents(self, prompt: str, use_history: bool) -> list[types.Content]:
         items: list[types.Content] = []
@@ -1482,6 +1543,29 @@ def sanity_problem(code: str, rel: str = "") -> Optional[str]:
         return "Răspunsul este o cerere, nu cod."
     if rel.endswith((".kt", ".java", ".kts", ".gradle")) and code.count("{") != code.count("}"):
         return "Acolade neechilibrate: fișierul pare tăiat."
+    if rel.endswith((".kts", ".gradle")):
+        gradle_prob = _gradle_sanity_problem(code, rel)
+        if gradle_prob:
+            return gradle_prob
+    return None
+
+def _gradle_sanity_problem(code: str, rel: str) -> Optional[str]:
+    """Plasă locală pentru fișierele Gradle: prinde candidații goi/trunchiați fără să aștepte Gemini."""
+    name = Path(rel).name.lower()
+    code_lines = [ln for ln in code.splitlines() if ln.strip() and not ln.strip().startswith("//")]
+    if len(code_lines) < 3:
+        return (f"{rel} are doar {len(code_lines)} linii de cod; un fișier Gradle valid conține "
+                "blocuri (plugins/android/dependencies), nu o singură linie.")
+    if name in ("build.gradle.kts", "build.gradle"):
+        is_app_module = rel.startswith("app/") or "/app/" in rel
+        if is_app_module:
+            if not re.search(r"\bandroid\s*\{", code):
+                return f"{rel} nu conține blocul android {{ ... }} (obligatoriu în modulul app)."
+        elif not re.search(r"\b(?:plugins|buildscript|android)\s*\{", code):
+            return f"{rel} nu conține niciun bloc plugins/buildscript/android."
+    elif name in ("settings.gradle.kts", "settings.gradle"):
+        if not re.search(r"\binclude\s*\(", code) and "rootProject" not in code:
+            return f"{rel} nu conține include(...) sau rootProject (obligatoriu în settings)."
     return None
 
 _NEED_FILE_RE = re.compile(r"^\s*NEED_FILE:\s*([^\n\r`]+)", re.I)
