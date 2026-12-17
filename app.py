@@ -873,11 +873,28 @@ def _detect_auto_dependencies(project_dir: str, rel: str, probe_text: str = "") 
 
 
 def _slice_symbol(rel: str, text: str, symbol: str) -> Optional[str]:
-    """Extrage doar clasa/funcția `symbol` dintr-un fișier (Python: indentare; restul: acolade)."""
+    """Extrage doar clasa/funcția `symbol` dintr-un fișier (Python: indentare; TOML: secțiune; restul: acolade)."""
     if not symbol:
         return None
     lines = text.splitlines()
     suffix = Path(rel).suffix.lower()
+    if suffix == ".toml":
+        # Simbolul e numele secțiunii: `[versions]` → textul până la următoarea secțiune.
+        header_re = re.compile(r"^\s*\[\[?\s*[A-Za-z0-9_.\-\"']+\s*\]\]?\s*(?:#.*)?$")
+        section_re = re.compile(rf"^\s*\[\s*{re.escape(symbol)}\s*\]\s*(?:#.*)?$")
+        start = None
+        for idx, line in enumerate(lines):
+            if section_re.match(line):
+                start = idx
+                break
+        if start is None:
+            return None
+        end = len(lines)
+        for idx in range(start + 1, len(lines)):
+            if header_re.match(lines[idx]):
+                end = idx
+                break
+        return "\n".join(lines[start:end]).rstrip("\n")
     start = None
     for idx, line in enumerate(lines):
         if suffix == ".py" and re.match(rf"^\s*(?:async\s+)?(?:def|class)\s+{re.escape(symbol)}\b", line):

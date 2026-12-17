@@ -1973,6 +1973,63 @@ class QwenWorker:
         _check_cancel(cancel)
         return "".join(chunks)
 
+    def _satisfy_need_files(self, requested_files: list[str], rel: str,
+                            project_files: Optional[list[str]], project_type: str,
+                            ctx: dict[str, str], provided: set[str],
+                            unavailable: set[str],
+                            on_need_file: Callable[[str], Optional[str]],
+                            ) -> tuple[dict[str, str], bool, list[str], list[str]]:
+        """Satisface cererile NEED_FILE dintr-un răspuns al modelului.
+
+        Întoarce (ctx, added, repeated, failed):
+        - added: s-a adăugat cel puțin un fișier nou în context;
+        - repeated: cereri canonice deja furnizate în această încercare
+          (cheie: cale rezolvată + simbol) — pentru ele NU se mai cheamă
+          `on_need_file`, modelul primește nota fermă „already received";
+        - failed: cereri nesatisfăcute (indisponibile sau fișierul curent).
+        """
+        added = False
+        repeated: list[str] = []
+        failed: list[str] = []
+        index_paths = [path for _, path, _ in build_file_index(project_files or [], project_type)]
+        for req in requested_files[:4]:
+            # Canonicalizăm cererea (cifră/cale-placeholder → cale reală), ca
+            # același fișier cerut în două forme să nu intre de două ori în context.
+            resolved = resolve_need_request(req, index_paths)
+            canonical = req
+            if resolved is not None:
+                canonical = f"{resolved[0]}:{resolved[1]}" if resolved[1] else resolved[0]
+            if canonical in provided:
+                if canonical not in repeated:
+                    repeated.append(canonical)
+                continue
+            if canonical == rel or canonical in unavailable:
+                failed.append(req)
+                continue
+            extra = on_need_file(canonical)
+            if extra is not None:
+                ctx = {canonical: extra, **ctx}
+                provided.add(canonical)
+                added = True
+            else:
+                unavailable.add(canonical)
+                failed.append(req)
+        return ctx, added, repeated, failed
+
+    @staticmethod
+    def _need_file_note(repeated: list[str], failed: list[str], write_now: str) -> str:
+        """Nota de feedback după o rundă NEED_FILE fără fișiere noi adăugate."""
+        parts = [
+            f"You already received `{canonical}` above. Do not request it again — {write_now}."
+            for canonical in repeated
+        ]
+        if failed:
+            parts.append(
+                f"Requested files ({', '.join(failed)}) are unavailable. "
+                f"Request files BY THEIR NUMBER from the project file index (e.g. NEED_FILE: 3), or {write_now}."
+            )
+        return "\n".join(parts)
+
     def write_file(self, rel: str, description: str, requirements: str, project_type: str,
                    project_files: Optional[list[str]] = None,
                    context: Optional[dict[str, str]] = None,
@@ -1993,6 +2050,7 @@ class QwenWorker:
         folosit după eșecuri repetate de patch (bucle/trunchieri)."""
         ctx = dict(context or {})
         unavailable: set[str] = set()
+        provided: set[str] = set(ctx)  # cereri canonice deja furnizate în această încercare
         current_feedback = feedback or ""
         raw = ""
         file_asks = 0
@@ -2023,29 +2081,17 @@ class QwenWorker:
             # 1) Verifică dacă Qwen cere fișiere
             requested_files = parse_need_files(raw)
             if requested_files:
+                repeated: list[str] = []
+                failed: list[str] = list(requested_files)
                 if allow_need:
                     file_asks += 1
-                    added = False
-                    index_paths = [path for _, path, _ in build_file_index(project_files or [], project_type)]
-                    for req in requested_files[:4]:
-                        # Canonicalizăm cererea (cifră/cale-placeholder → cale reală), ca
-                        # același fișier cerut în două forme să nu intre de două ori în context.
-                        resolved = resolve_need_request(req, index_paths)
-                        canonical = req
-                        if resolved is not None:
-                            canonical = f"{resolved[0]}:{resolved[1]}" if resolved[1] else resolved[0]
-                        if canonical != rel and canonical not in ctx and canonical not in unavailable:
-                            extra = on_need_file(canonical)
-                            if extra is not None:
-                                ctx = {canonical: extra, **ctx}
-                                added = True
-                            else:
-                                unavailable.add(canonical)
+                    ctx, added, repeated, failed = self._satisfy_need_files(
+                        requested_files, rel, project_files, project_type,
+                        ctx, provided, unavailable, on_need_file)
                     if added:
                         continue
-                note = (f"\nRequested files ({', '.join(requested_files)}) are unavailable or already shown. "
-                        "Request files BY THEIR NUMBER from the project file index (e.g. NEED_FILE: 3), or write the code now.")
-                current_feedback = (current_feedback + note).strip()
+                note = self._need_file_note(repeated, failed, "write the code now")
+                current_feedback = (current_feedback + "\n" + note).strip()
                 continue
 
             # 2) Verifică dacă Qwen pune o întrebare lui Gemini
@@ -2111,6 +2157,7 @@ class QwenWorker:
         """Generare schelet compilat (Apelul 0) pentru fișiere mari: semnături + placeholder-e valide."""
         ctx = dict(context or {})
         unavailable: set[str] = set()
+        provided: set[str] = set(ctx)  # cereri canonice deja furnizate în această încercare
         current_feedback = ""
         raw = ""
         file_asks = 0
@@ -2138,27 +2185,17 @@ class QwenWorker:
 
             requested_files = parse_need_files(raw)
             if requested_files:
+                repeated: list[str] = []
+                failed: list[str] = list(requested_files)
                 if allow_need:
                     file_asks += 1
-                    added = False
-                    index_paths = [path for _, path, _ in build_file_index(project_files or [], project_type)]
-                    for req in requested_files[:4]:
-                        # Canonicalizăm cererea (cifră/cale-placeholder → cale reală), ca
-                        # același fișier cerut în două forme să nu intre de două ori în context.
-                        resolved = resolve_need_request(req, index_paths)
-                        canonical = req
-                        if resolved is not None:
-                            canonical = f"{resolved[0]}:{resolved[1]}" if resolved[1] else resolved[0]
-                        if canonical != rel and canonical not in ctx and canonical not in unavailable:
-                            extra = on_need_file(canonical)
-                            if extra is not None:
-                                ctx = {canonical: extra, **ctx}
-                                added = True
-                            else:
-                                unavailable.add(canonical)
+                    ctx, added, repeated, failed = self._satisfy_need_files(
+                        requested_files, rel, project_files, project_type,
+                        ctx, provided, unavailable, on_need_file)
                     if added:
                         continue
-                current_feedback = (current_feedback + f"\nRequested files ({', '.join(requested_files)}) are unavailable or already shown. Request files BY THEIR NUMBER from the project file index (e.g. NEED_FILE: 3), or write the skeleton now.").strip()
+                note = self._need_file_note(repeated, failed, "write the skeleton now")
+                current_feedback = (current_feedback + "\n" + note).strip()
                 continue
 
             question = parse_ask_gemini(raw)
