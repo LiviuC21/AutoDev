@@ -74,6 +74,136 @@ def normalize_rel(path: str) -> str:
     return "/".join(parts)
 
 
+# --------------------------------------------------------------------------- #
+# Hartă numerotată de fișiere (PR #6): modelul local cere fișiere prin cifră,
+# nu prin cale lungă — căile exacte sunt punctul slab al unui model mic.
+# --------------------------------------------------------------------------- #
+FILE_INDEX_LIMIT = 80
+
+# Roluri standard per tip de proiect: cale (sau sufix de cale) -> rol într-o linie.
+# Ordinea contează: fișierele standard apar primele în index, în ordinea de aici.
+STANDARD_FILE_ROLES: dict[str, dict[str, str]] = {
+    "android": {
+        "gradle/libs.versions.toml": "Gradle version catalog (dependency aliases and versions)",
+        "app/build.gradle.kts": "app module build config (dependencies, SDK versions)",
+        "build.gradle.kts": "root build config (plugins)",
+        "settings.gradle.kts": "Gradle settings (modules, repositories)",
+        "gradle.properties": "Gradle properties (AndroidX flags)",
+        "app/src/main/AndroidManifest.xml": "Android manifest (permissions, activities)",
+        "/res/values/strings.xml": "string resources",
+        "/res/values/colors.xml": "color resources",
+        "/res/values/themes.xml": "theme/style resources",
+        "/res/values/styles.xml": "style resources",
+        "/res/values/dimens.xml": "dimension resources",
+    },
+    "python": {
+        "requirements.txt": "Python dependencies (pip)",
+        "pyproject.toml": "project metadata and dependencies",
+        "main.py": "entry point",
+    },
+    "web": {
+        "index.html": "entry page",
+        "package.json": "JS dependencies and scripts",
+    },
+    "c++": {
+        "CMakeLists.txt": "CMake build config",
+        "main.cpp": "entry point",
+    },
+    "java": {
+        "pom.xml": "Maven build config (dependencies)",
+        "build.gradle": "Gradle build config (dependencies)",
+        "build.gradle.kts": "Gradle build config (dependencies)",
+    },
+}
+
+
+def _standard_role(rel: str, project_type: str) -> str:
+    """Rolul standard al unui fișier: potrivire exactă, apoi sufix de cale; '' dacă nu e standard."""
+    roles = STANDARD_FILE_ROLES.get((project_type or "").strip().lower(), {})
+    if rel in roles:
+        return roles[rel]
+    for key, role in roles.items():
+        if key.startswith("/") and rel.endswith(key):
+            return role
+    return ""
+
+
+def build_file_index(project_files: Optional[list[str]], project_type: str,
+                     limit: int = FILE_INDEX_LIMIT) -> list[tuple[int, str, str]]:
+    """Index numerotat stabil: fișierele standard primele (în ordinea rolurilor),
+    restul alfabetic. Returnează [(număr, cale, rol)] cu numerotare de la 1.
+
+    Determinist pentru aceeași listă de intrare — aplicat de două ori dă același
+    rezultat, deci promptul și rezolvarea NEED_FILE văd aceeași hartă."""
+    seen: list[str] = []
+    for f in project_files or []:
+        norm = normalize_rel(f)
+        if norm and norm not in seen:
+            seen.append(norm)
+    roles = STANDARD_FILE_ROLES.get((project_type or "").strip().lower(), {})
+    standard: list[str] = []
+    for key in roles:
+        for rel in seen:
+            if rel == key or (key.startswith("/") and rel.endswith(key)):
+                if rel not in standard:
+                    standard.append(rel)
+    rest = sorted(rel for rel in seen if rel not in standard)
+    ordered = (standard + rest)[:limit]
+    return [(i + 1, rel, _standard_role(rel, project_type)) for i, rel in enumerate(ordered)]
+
+
+def format_file_index(index: list[tuple[int, str, str]]) -> str:
+    """Rândurile indexului pentru prompt: `3. gradle/libs.versions.toml — rol`."""
+    lines = []
+    for num, rel, role in index:
+        lines.append(f"{num}. {rel} — {role}" if role else f"{num}. {rel}")
+    return "\n".join(lines)
+
+
+def resolve_need_request(request: str, index_paths: list[str]) -> Optional[tuple[str, str]]:
+    """Rezolvă o cerere NEED_FILE la (cale_reală, simbol) sau None.
+
+    Acceptă: cifră (`3`), cifră:Simbol (`3:Song`), cale (`a/b.py`),
+    cale:Simbol (`gradle/libs.versions.toml:libs`). Ordinea rezolvării:
+    cifră → index; cale exactă; cale cu segmente-placeholder în față
+    (`path/to/gradle/libs.versions.toml` → se taie segmentele până la
+    potrivirea exactă); potrivire unică după numele fișierului.
+    Basename ambiguu (mai multe fișiere cu același nume) → None."""
+    raw = (request or "").strip().replace("\\", "/").strip("`'\"")
+    if not raw or "\x00" in raw:
+        return None
+    path_part, symbol = raw, ""
+    if ":" in raw:
+        head, _, tail = raw.rpartition(":")
+        if head and re.fullmatch(r"[\w$]+", tail.strip()):
+            path_part, symbol = head.strip(), tail.strip()
+    paths = [p for p in (normalize_rel(p) for p in index_paths or []) if p]
+    # 1) Cifră → index
+    if path_part.isdigit():
+        num = int(path_part)
+        if 1 <= num <= len(paths):
+            return paths[num - 1], symbol
+        return None
+    norm = normalize_rel(path_part)
+    if not norm:
+        return None
+    # 2) Cale exactă
+    if norm in paths:
+        return norm, symbol
+    # 3) Taie segmentele din față (placeholder-uri ca `path/to/`) până la potrivire exactă
+    parts = norm.split("/")
+    for start in range(1, len(parts)):
+        cand = "/".join(parts[start:])
+        if cand in paths:
+            return cand, symbol
+    # 4) Potrivire unică după numele fișierului
+    base = parts[-1]
+    matches = [p for p in paths if p.rsplit("/", 1)[-1] == base]
+    if len(matches) == 1:
+        return matches[0], symbol
+    return None
+
+
 def _clip(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
@@ -1082,10 +1212,11 @@ Rules (mandatory):
 - If a previous version and review notes are provided, apply EVERY correction and return the whole corrected file.
 - For Python: put executable code under if __name__ == "__main__": in entry files; auxiliary modules must not run loops, GUI, servers, or input() at import time.
 - For Android/Web/C++/Java: follow the contract's package, asset names, DOM ids, headers, and class names exactly.
-- If a required file or symbol is truly missing from the context, output ONLY lines like:
-NEED_FILE: path/to/file.ext
-- You may also request a single symbol like:
-NEED_FILE: path/to/file.ext:SymbolName
+- If a required file or symbol is truly missing from the context, request it BY ITS NUMBER from the project file index in the prompt, outputting ONLY lines like:
+NEED_FILE: 3
+- You may also request a single symbol from a numbered file:
+NEED_FILE: 3:SymbolName
+- A real relative path also works (e.g. NEED_FILE: gradle/libs.versions.toml:libs), but the NUMBER is preferred — never invent paths.
 - Use at most 4 such request lines. Do NOT ask for files already provided. Put NEED_FILE lines FIRST, before any code.
 - If the contract itself is ambiguous and no file can resolve it, output ONLY:
 ASK_GEMINI: <one precise question>
@@ -1105,10 +1236,11 @@ Rules:
 - Use ONLY names/signatures from the contract, context, and peer signatures.
 - The skeleton MUST be syntactically valid and compile/parse cleanly.
 - Write comments and docstrings in Romanian; keep identifiers in English.
-- If a required file or symbol is truly missing from the context, output ONLY lines like:
-NEED_FILE: path/to/file.ext
-- You may also request a single symbol like:
-NEED_FILE: path/to/file.ext:SymbolName
+- If a required file or symbol is truly missing from the context, request it BY ITS NUMBER from the project file index in the prompt, outputting ONLY lines like:
+NEED_FILE: 3
+- You may also request a single symbol from a numbered file:
+NEED_FILE: 3:SymbolName
+- A real relative path also works (e.g. NEED_FILE: gradle/libs.versions.toml:libs), but the NUMBER is preferred — never invent paths.
 - If the contract itself is ambiguous and no file can resolve it, output ONLY:
 ASK_GEMINI: <one precise question>"""
 
@@ -1134,8 +1266,8 @@ Rules:
 - Keep placeholders minimal: layout_width/layout_height and the id only. Do NOT fill in texts, colors, or detailed styling yet.
 - Do NOT reference project resources (@color/, @string/, @dimen/, @style/) unless they appear in the provided context files. Standard Android attributes are fine.
 - Do NOT add IDs that are not required. Do NOT output SEARCH/REPLACE blocks or explanations.
-- If a required file is truly missing from the context, output ONLY lines like:
-NEED_FILE: path/to/file.ext
+- If a required file is truly missing from the context, request it BY ITS NUMBER from the project file index in the prompt, outputting ONLY lines like:
+NEED_FILE: 3
 - Put NEED_FILE lines FIRST, before any XML."""
 
 QWEN_XML_INCREMENT_SYSTEM = """You are an expert Android engineer FILLING the next assigned section(s) of an existing XML layout skeleton.
@@ -1237,10 +1369,11 @@ Rules (mandatory):
 <replacement lines>
 >>>>>>> REPLACE
 - SEARCH blocks must be unique, copied exactly from the current file (including indentation), and start at the beginning of a line. Keep each SEARCH block as small as possible while staying unique.
-- If a required file or symbol is truly missing from the context, output ONLY lines like:
-NEED_FILE: path/to/file.ext
-- You may also request a single symbol like:
-NEED_FILE: path/to/file.ext:SymbolName
+- If a required file or symbol is truly missing from the context, request it BY ITS NUMBER from the project file index in the prompt, outputting ONLY lines like:
+NEED_FILE: 3
+- You may also request a single symbol from a numbered file:
+NEED_FILE: 3:SymbolName
+- A real relative path also works (e.g. NEED_FILE: gradle/libs.versions.toml:libs), but the NUMBER is preferred — never invent paths.
 - Use at most 4 such request lines. Do NOT ask for files already provided. Put NEED_FILE lines FIRST, before any SEARCH/REPLACE blocks.
 - If the fix is impossible without clarification, output ONLY:
 ASK_GEMINI: <one precise question>
@@ -1693,8 +1826,11 @@ class QwenWorker:
         if contract_text:
             head += f"\n{_clip(contract_text, 3000)}\n"
         if project_files:
-            names = "\n".join(f"- {f}" for f in project_files[:60])
-            head += f"\nProject files:\n{names}\n"
+            index_text = format_file_index(build_file_index(project_files, project_type))
+            head += (
+                "\nProject file index (request missing files BY NUMBER, e.g. NEED_FILE: 3):\n"
+                f"{index_text}\n"
+            )
         if project_map:
             head += f"\nProject signatures map (other files):\n{_clip(project_map, 2500)}\n"
 
@@ -1890,17 +2026,25 @@ class QwenWorker:
                 if allow_need:
                     file_asks += 1
                     added = False
+                    index_paths = [path for _, path, _ in build_file_index(project_files or [], project_type)]
                     for req in requested_files[:4]:
-                        if req != rel and req not in ctx and req not in unavailable:
-                            extra = on_need_file(req)
+                        # Canonicalizăm cererea (cifră/cale-placeholder → cale reală), ca
+                        # același fișier cerut în două forme să nu intre de două ori în context.
+                        resolved = resolve_need_request(req, index_paths)
+                        canonical = req
+                        if resolved is not None:
+                            canonical = f"{resolved[0]}:{resolved[1]}" if resolved[1] else resolved[0]
+                        if canonical != rel and canonical not in ctx and canonical not in unavailable:
+                            extra = on_need_file(canonical)
                             if extra is not None:
-                                ctx = {req: extra, **ctx}
+                                ctx = {canonical: extra, **ctx}
                                 added = True
                             else:
-                                unavailable.add(req)
+                                unavailable.add(canonical)
                     if added:
                         continue
-                note = f"\nRequested files ({', '.join(requested_files)}) are unavailable or already shown. Write the code now."
+                note = (f"\nRequested files ({', '.join(requested_files)}) are unavailable or already shown. "
+                        "Request files BY THEIR NUMBER from the project file index (e.g. NEED_FILE: 3), or write the code now.")
                 current_feedback = (current_feedback + note).strip()
                 continue
 
@@ -1997,17 +2141,24 @@ class QwenWorker:
                 if allow_need:
                     file_asks += 1
                     added = False
+                    index_paths = [path for _, path, _ in build_file_index(project_files or [], project_type)]
                     for req in requested_files[:4]:
-                        if req != rel and req not in ctx and req not in unavailable:
-                            extra = on_need_file(req)
+                        # Canonicalizăm cererea (cifră/cale-placeholder → cale reală), ca
+                        # același fișier cerut în două forme să nu intre de două ori în context.
+                        resolved = resolve_need_request(req, index_paths)
+                        canonical = req
+                        if resolved is not None:
+                            canonical = f"{resolved[0]}:{resolved[1]}" if resolved[1] else resolved[0]
+                        if canonical != rel and canonical not in ctx and canonical not in unavailable:
+                            extra = on_need_file(canonical)
                             if extra is not None:
-                                ctx = {req: extra, **ctx}
+                                ctx = {canonical: extra, **ctx}
                                 added = True
                             else:
-                                unavailable.add(req)
+                                unavailable.add(canonical)
                     if added:
                         continue
-                current_feedback = (current_feedback + f"\nRequested files ({', '.join(requested_files)}) are unavailable or already shown. Write the skeleton now.").strip()
+                current_feedback = (current_feedback + f"\nRequested files ({', '.join(requested_files)}) are unavailable or already shown. Request files BY THEIR NUMBER from the project file index (e.g. NEED_FILE: 3), or write the skeleton now.").strip()
                 continue
 
             question = parse_ask_gemini(raw)
@@ -2066,7 +2217,7 @@ class QwenWorker:
             remaining_lines.append(f"  - {item}{mark}")
         remaining_text = "\n".join(remaining_lines) or "  (none)"
         feedback_text = f"\nFixes to apply:\n{feedback}\n" if feedback else ""
-        files_text = ", ".join(project_files or []) or "(none)"
+        files_text = format_file_index(build_file_index(project_files or [], project_type)) or "(none)"
         prompt = f"""Implement the CURRENT SYMBOL in `{rel}` ({project_type}) — one small piece at a time.
 
 {contract_text}
@@ -2077,7 +2228,8 @@ ALREADY WRITTEN (finished and verified — do NOT rewrite, repeat, or modify the
 STILL TO WRITE (in order):
 {remaining_text}
 {feedback_text}
-Project files: {files_text}
+Project file index:
+{files_text}
 Peer signatures:
 {_clip(project_map or "", 2500) or "(none)"}
 
@@ -2117,7 +2269,7 @@ Return ONLY SEARCH/REPLACE blocks replacing the placeholder body of the CURRENT 
         contract_text = format_contract_compact(contract) if contract else ""
         batch_text = "\n".join(f"  - {b}" for b in batch)
         feedback_text = f"\nFixes to apply:\n{feedback}\n" if feedback else ""
-        files_text = ", ".join(project_files or []) or "(none)"
+        files_text = format_file_index(build_file_index(project_files or [], project_type)) or "(none)"
         prompt = f"""Fill the CURRENT BATCH of sections in the Android layout `{rel}` ({project_type}).
 
 {contract_text}
@@ -2125,7 +2277,8 @@ Return ONLY SEARCH/REPLACE blocks replacing the placeholder body of the CURRENT 
 CURRENT BATCH (fill ONLY these view IDs):
 {batch_text}
 {feedback_text}
-Project files: {files_text}
+Project file index:
+{files_text}
 Peer signatures:
 {_clip(project_map or "", 2500) or "(none)"}
 
@@ -2158,12 +2311,15 @@ Return ONLY SEARCH/REPLACE blocks replacing the <!-- SECTION: <id> --> marker + 
                           contract: Optional[dict] = None,
                           context: Optional[dict[str, str]] = None,
                           project_map: str = "",
+                          project_files: Optional[list[str]] = None,
                           on_token: Optional[Callable[[str], None]] = None,
                           cancel: Optional[threading.Event] = None,
                           attempt: int = 1) -> str:
         """Corecție punctuală pe erorile Gradle ale unui fișier, prin patch SEARCH/REPLACE."""
         contract_text = format_contract_compact(contract) if contract else ""
         errors_text = "\n".join(f"- {e}" for e in errors[:12])
+        index_text = format_file_index(build_file_index(project_files or [], "Android"))
+        index_block = f"\nProject file index:\n{index_text}\n" if index_text else ""
         prompt = f"""Fix the Gradle compilation errors in `{rel}`.
 
 Android spec (immutable):
@@ -2173,7 +2329,7 @@ Android spec (immutable):
 
 Gradle errors for this file:
 {errors_text}
-
+{index_block}
 Peer signatures:
 {_clip(project_map, 2500) or "(none)"}
 
