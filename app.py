@@ -2087,7 +2087,10 @@ class PipelineWorker(QThread):
         if "android" in self.project_type.lower():
             proj_path = Path(self.project_dir)
             prepare_android_project(proj_path, proj_path.name, log=self.console.emit)
-            open_android_studio(proj_path, log=self.console.emit)
+            if self.settings.open_android_studio:
+                open_android_studio(proj_path, log=self.console.emit)
+            else:
+                self.console.emit("ℹ Android Studio nu e deschis (bifa e oprită, ca să nu consume RAM); compilarea merge prin Gradle.")
 
         files = list_project_files(self.project_dir)
         self.agent_log.emit("📐 Gemini planifică proiectul…", "info")
@@ -2613,6 +2616,12 @@ class MainWindow(QMainWindow):
         self.api_check = QCheckBox("📡 API :8765")
         self.api_check.setToolTip("Pornește serverul API pentru telecomanda Android (Tailscale)")
 
+        self.studio_check = QCheckBox("🛠 Deschide Android Studio")
+        self.studio_check.setToolTip(
+            "Debifat (implicit): la proiectele Android, Android Studio NU se deschide — compilarea merge prin Gradle, fără RAM consumat de Studio lângă modelul local. "
+            "Bifat: Android Studio se deschide automat pe folderul proiectului, ca înainte."
+        )
+
         bar2.addWidget(QLabel("Model local (Ollama):"))
         bar2.addWidget(self.ollama_combo)
         bar2.addWidget(self.refresh_ollama_btn)
@@ -2625,6 +2634,7 @@ class MainWindow(QMainWindow):
         bar2.addWidget(self.threads_spin)
         bar2.addSpacing(14)
         bar2.addWidget(self.api_check)
+        bar2.addWidget(self.studio_check)
         bar2.addStretch(1)
         bar2.addWidget(self.temp_label)
         root.addLayout(bar2)
@@ -2700,6 +2710,7 @@ class MainWindow(QMainWindow):
         self.refresh_ollama_btn.clicked.connect(self._refresh_ollama_models)
         self.ollama_combo.currentTextChanged.connect(self._persist_choice)
         self.hybrid_check.toggled.connect(self._persist_choice)
+        self.studio_check.toggled.connect(self._persist_choice)
         self.gemini_combo.currentTextChanged.connect(self._persist_choice)
         self.threads_spin.valueChanged.connect(self._persist_choice)
         self.api_check.toggled.connect(self._toggle_api)
@@ -2718,6 +2729,9 @@ class MainWindow(QMainWindow):
         self.hybrid_check.blockSignals(True)
         self.hybrid_check.setChecked(self.settings.hybrid_fast_model)
         self.hybrid_check.blockSignals(False)
+        self.studio_check.blockSignals(True)
+        self.studio_check.setChecked(self.settings.open_android_studio)
+        self.studio_check.blockSignals(False)
         self.gemini_combo.setCurrentText(self.settings.gemini_model)
         self.threads_spin.setValue(self.settings.ollama_threads)
         self.type_combo.setCurrentText(self.settings.last_type)
@@ -2827,6 +2841,7 @@ class MainWindow(QMainWindow):
         if self.ollama_combo.currentText():
             self.settings.ollama_model = self.ollama_combo.currentText()
         self.settings.hybrid_fast_model = self.hybrid_check.isChecked()
+        self.settings.open_android_studio = self.studio_check.isChecked()
         if self.gemini_combo.currentText():
             self.settings.gemini_model = self.gemini_combo.currentText()
         self.settings.ollama_threads = self.threads_spin.value()
@@ -2852,6 +2867,7 @@ class MainWindow(QMainWindow):
         self.ollama_combo.setEnabled(not running)
         self.refresh_ollama_btn.setEnabled(not running)
         self.hybrid_check.setEnabled(not running)
+        self.studio_check.setEnabled(not running)
         self.gemini_combo.setEnabled(not running)
         self.threads_spin.setEnabled(not running)
         self.export_button.setEnabled((not running) and self.type_combo.currentText() in {"Python", "C++", "Java"})
