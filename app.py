@@ -205,6 +205,68 @@ def _update_attempt_journal(
     return journal
 
 
+def _load_attempt_journal(project_dir: str, rel: str) -> dict:
+    """Citește jurnalul încercărilor unui fișier ({} dacă lipsește sau e corupt)."""
+    try:
+        journal_path = _history_dir_for(project_dir, rel) / "journal.json"
+    except ValueError:
+        return {}
+    if not journal_path.is_file():
+        return {}
+    try:
+        data = json.loads(journal_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _journal_resume_state(journal: dict) -> tuple[int, list[str], Optional[int], Optional[int]]:
+    """Starea de reluare din jurnal: (încercări consumate în ciclul curent,
+    unmet din ultima încercare, best_attempt, best_score).
+
+    Un ciclu nou de producere se recunoaște după o intrare cu attempt=1 apărută
+    după încercări anterioare (numerotarea a repornit) — contează doar ciclul
+    curent. Intrările cu attempt=0 (INVALID_BASE) nu consumă buget. O intrare
+    de escaladare (attempt=MAX_ATTEMPTS+1) înseamnă buget consumat complet.
+    """
+    entries = [e for e in journal.get("entries", []) if isinstance(e, dict)]
+    attempts_done = 0
+    last_unmet: list[str] = []
+    for entry in entries:
+        att = entry.get("attempt")
+        if not isinstance(att, int) or att < 1:
+            continue
+        if att == 1 and attempts_done >= 1:
+            attempts_done = 1  # ciclu nou de producere
+        else:
+            attempts_done = max(attempts_done, att)
+        last_unmet = [str(u) for u in entry.get("unmet_issues", []) if str(u).strip()]
+    best_attempt = journal.get("best_attempt")
+    best_score = journal.get("best_score")
+    return (
+        min(attempts_done, MAX_ATTEMPTS),
+        last_unmet,
+        best_attempt if isinstance(best_attempt, int) else None,
+        best_score if isinstance(best_score, int) else None,
+    )
+
+
+def _load_attempt_artifact_code(project_dir: str, rel: str, attempt: int) -> Optional[str]:
+    """Codul salvat al unei încercări din .autodev/history (None dacă lipsește)."""
+    try:
+        hist_dir = _history_dir_for(project_dir, rel)
+    except ValueError:
+        return None
+    suffix = Path(rel).suffix or ".txt"
+    artifact = hist_dir / f"attempt_{attempt}{suffix}"
+    if not artifact.is_file():
+        return None
+    try:
+        return artifact.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
 def _build_clean_retry_feedback(unmet_issues: list[str], fallback_log: str) -> str:
     """Construiește feedback curat, fără istoricul eșecurilor anterioare (previne context poisoning)."""
     if unmet_issues:
@@ -1445,10 +1507,49 @@ class PipelineWorker(QThread):
         # schelet, la toate încercările și la cererile NEED_FILE ale acestui fișier.
         self._refresh_file_index()
 
+        # Reluare (PR #7): în modul resume, bugetul de încercări continuă din
+        # jurnal (2/5, 3/5...), cu feedback-ul ultimei încercări — nu se
+        # repornește de la 1/5 și modelul nu repetă aceleași greșeli. În celelalte
+        # moduri (build/feedback/audit) producerea e nouă: buget proaspăt, ca acum.
+        start_attempt = 1
+        if getattr(self, "mode", "build") == "resume":
+            attempts_done, last_unmet, j_best_attempt, j_best_score = _journal_resume_state(
+                _load_attempt_journal(self.project_dir, rel))
+            if attempts_done > 0:
+                start_attempt = attempts_done + 1
+                if last_unmet:
+                    rejection_reasons.extend(last_unmet)
+                    if feedback is None:
+                        feedback = _build_clean_retry_feedback(last_unmet, "")
+                # Cea mai bună versiune din jurnal rămâne protejată cu scorul ei
+                # real (codul de pe disc sau, dacă fișierul lipsește, artefactul).
+                if j_best_attempt and j_best_attempt >= 1 and not base_invalid:
+                    best_code = initial_code
+                    if not best_code or not best_code.strip():
+                        best_code = _load_attempt_artifact_code(
+                            self.project_dir, rel, j_best_attempt)
+                    if best_code and best_code.strip():
+                        best_record = AttemptRecord(
+                            attempt=j_best_attempt,
+                            code=best_code,
+                            sanity_ok=True,
+                            syntax_ok=(j_best_score or 0) >= 100,
+                            verdict="RESUMED_BEST",
+                            score=j_best_score if j_best_score is not None else 50,
+                        )
+                if start_attempt <= MAX_ATTEMPTS:
+                    self.console.emit(
+                        f"↻ Reluare: {rel} avea {attempts_done} încercări; "
+                        f"continui de la {start_attempt}/{MAX_ATTEMPTS}.")
+                else:
+                    self.console.emit(
+                        f"↻ Reluare: {rel} avea deja {attempts_done} încercări; "
+                        "merg direct la escaladarea Gemini.")
+
         # Faza 3: fișierele noi mari se asamblează incremental (schelet + loturi),
         # apoi intră în bucla standard de validare + review ca versiune de pornire (scor 70).
         scaffold_pending = False
-        if _should_use_incremental(step, contract, initial_code, base_invalid=base_invalid):
+        if start_attempt <= MAX_ATTEMPTS and _should_use_incremental(step, contract, initial_code, base_invalid=base_invalid):
             scaffold_code = self._run_incremental_scaffold(step, contract, pmap)
             if scaffold_code:
                 best_record = AttemptRecord(
@@ -1457,7 +1558,7 @@ class PipelineWorker(QThread):
                 )
                 scaffold_pending = True
 
-        for attempt in range(1, MAX_ATTEMPTS + 1):
+        for attempt in range(start_attempt, MAX_ATTEMPTS + 1):
             self._check()
             current_base = best_record.code if best_record else None
 
@@ -1473,7 +1574,7 @@ class PipelineWorker(QThread):
             self.code_set.emit(title, "")
 
             code: Optional[str] = None
-            if scaffold_pending and attempt == 1 and best_record is not None:
+            if scaffold_pending and attempt == start_attempt and best_record is not None:
                 # Codul asamblat incremental se validează și se review-uiește direct,
                 # fără un apel write_file suplimentar.
                 scaffold_pending = False
@@ -1678,6 +1779,27 @@ class PipelineWorker(QThread):
 
             rejection_reasons.extend(unmet)
             feedback = _build_clean_retry_feedback(unmet, result.as_log(2500))
+
+        if start_attempt > MAX_ATTEMPTS:
+            # Bugetul de încercări a fost consumat într-o rulare anterioară:
+            # direct escaladarea Gemini, fără rescrierea fișierului de la zero.
+            # Dacă nici escaladarea nu convinge, cea mai bună versiune din
+            # jurnal rămâne pe disc (protejată ca până acum).
+            if not escalated and self._escalate_no_valid_version(
+                step, target, best_record, initial_code, rejection_reasons, contract, peer_sigs
+            ):
+                return True
+            if best_record and best_record.code:
+                atomic_write_verified(target, best_record.code)
+                self.agent_log.emit(
+                    f"⚠ {rel}: nici escaladarea nu a produs o versiune validă; "
+                    f"păstrez cea mai bună versiune din jurnal "
+                    f"(încercarea #{best_record.attempt}, scor {best_record.score}).",
+                    "err",
+                )
+            else:
+                self.agent_log.emit(f"⚠ {rel}: nicio versiune validă generată în {MAX_ATTEMPTS} încercări.", "err")
+            return False
 
         if best_record and best_record.attempt > 0:
             atomic_write_verified(target, best_record.code)
@@ -2518,6 +2640,7 @@ class MainWindow(QMainWindow):
         self.qsettings = QSettings("AutoDevStudio", "AutoDevStudio")
         self.session = Session()
         self.worker: Optional[PipelineWorker] = None
+        self._resume_when_idle = False  # reluare cerută în timpul opririi; pornește la idle
         self.cancel = threading.Event()
         self.attached_files: list[str] = []
         self.remote_api = RemoteAPIServer(port=8765, parent=self)
@@ -2719,6 +2842,13 @@ class MainWindow(QMainWindow):
         self.temp_timer.timeout.connect(self._update_temp)
         self.temp_timer.start(3000)
         self._update_temp()
+        # Sincronizare periodică pentru telecomandă: butonul Continuă și
+        # statusul serverului (can_resume, progres) rămân proaspete pe telefon
+        # fără acțiuni manuale. update_status e un simplu dict sub lock, sigur
+        # și cu serverul oprit.
+        self.api_status_timer = QTimer(self)
+        self.api_status_timer.timeout.connect(self._tick_api_status)
+        self.api_status_timer.start(2000)
         self.attach_button.clicked.connect(self._attach_files)
         self.clear_attach_btn.clicked.connect(self._clear_attachments)
         self.export_button.clicked.connect(self._export_exe)
@@ -3053,6 +3183,7 @@ class MainWindow(QMainWindow):
             self.input.setPlainText(pending[0])
 
     def _start_pipeline(self, mode: str, full_prompt: str, project_type: str) -> None:
+        self._resume_when_idle = False  # o rulare nouă anulează reluarea pusă în coadă
         self.cancel = threading.Event()
         worker = PipelineWorker(self.settings, self.session, mode, full_prompt,
                                 self.push_check.isChecked(), self.cancel)
@@ -3071,6 +3202,21 @@ class MainWindow(QMainWindow):
         self._set_running(False)
         self._chat_add("Sistem", ("✅ " if ok else "⚠ ") + summary)
         self._update_resume_button()
+        self._maybe_consume_queued_resume()
+
+    def _tick_api_status(self) -> None:
+        """Tick la 2 s: butonul Continuă + statusul serverului rămân proaspete."""
+        self._update_resume_button()
+        self._maybe_consume_queued_resume()
+
+    def _maybe_consume_queued_resume(self) -> None:
+        """Pornește reluarea pusă în coadă, o singură dată, când workerul e liber."""
+        if not getattr(self, "_resume_when_idle", False):
+            return
+        if self.worker is not None and self.worker.isRunning():
+            return
+        self._resume_when_idle = False
+        self._resume()
 
     def _update_resume_button(self) -> None:
         running = self.worker is not None and self.worker.isRunning()
@@ -3083,7 +3229,9 @@ class MainWindow(QMainWindow):
         else:
             self.resume_button.setText("▶ Continuă")
             self.resume_button.setEnabled(False)
-            self._sync_api_status()
+        # Sincronizarea se face pe AMBELE ramuri: altfel, când butonul devine
+        # activ, can_resume rămâne false pentru telefon la nesfârșit.
+        self._sync_api_status()
 
     def _export_exe(self) -> None:
         if self.worker is not None and self.worker.isRunning():
@@ -3104,6 +3252,11 @@ class MainWindow(QMainWindow):
 
     def _resume(self) -> None:
         if self.worker is not None and self.worker.isRunning():
+            # Reluarea cerută în timpul opririi nu mai e un no-op tăcut (serverul
+            # răspundea ok, dar nu se întâmpla nimic): se pune în coadă și
+            # pornește automat când workerul se oprește.
+            self._resume_when_idle = True
+            self._on_console("⏳ Reluare cerută; pornește automat când workerul se oprește.")
             return
         if not self.settings.gemini_api_key:
             QMessageBox.information(self, "Setări", "Adaugă mai întâi cheia Gemini API.")
@@ -3130,6 +3283,7 @@ class MainWindow(QMainWindow):
         worker.console.connect(self._on_console)
         worker.finished_run.connect(self._on_finished)
         self.worker = worker
+        self._resume_when_idle = False
         self._set_running(True)
         self._on_agent_log("━━ Reluare proiect din checkpoint ━━", "plan")
         worker.start()
