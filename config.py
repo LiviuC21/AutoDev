@@ -50,6 +50,7 @@ SOURCE_EXTS = {
     ".py", ".kt", ".java", ".xml", ".kts", ".gradle", ".json",
     ".html", ".htm", ".css", ".js", ".ts",
     ".cpp", ".cc", ".cxx", ".h", ".hpp", ".txt", ".md",
+    ".toml", ".properties",
 }
 
 

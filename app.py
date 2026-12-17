@@ -34,10 +34,10 @@ from PyQt6.QtWidgets import (
 
 from agents import (
     AgentError, GeminiArchitect, IdenticalCodeError, PatchError, QwenWorker,
-    apply_patches, extract_code, format_contract_compact,
+    apply_patches, build_file_index, extract_code, format_contract_compact,
     inject_android_constraints, list_ollama_models,
     escalation_json_content, normalize_android_spec, parse_escalation_response,
-    sanity_problem, sanitize_code_output, use_patch_mode,
+    resolve_need_request, sanity_problem, sanitize_code_output, use_patch_mode,
 )
 from config import (
     CONTEXT_CHAR_BUDGET, GEMINI_MODELS, IGNORED_DIRS, MAX_ATTEMPTS, PROJECT_TYPES,
@@ -783,6 +783,24 @@ def _detect_auto_dependencies(project_dir: str, rel: str, probe_text: str = "") 
                     continue
                 deps.append(str(html_path.relative_to(root)).replace(os.sep, "/"))
 
+    if suffix in (".kts", ".gradle", ".toml", ".properties") or Path(rel).name in (
+            "build.gradle", "settings.gradle"):
+        # Fișierele Gradle se citesc împreună: catalogul de versiuni definește
+        # aliasurile folosite în build.gradle.kts, deci intră automat în context
+        # la producerea/repararea oricărui fișier Gradle (PR #6).
+        gradle_files = (
+            "gradle/libs.versions.toml", "settings.gradle.kts", "build.gradle.kts",
+            "app/build.gradle.kts", "gradle.properties",
+            "settings.gradle", "build.gradle", "app/build.gradle",
+        )
+        for cand in gradle_files:
+            if (root / cand).is_file():
+                deps.append(cand)
+        for cand in list_project_files(project_dir):
+            norm = cand.replace("\\", "/")
+            if norm.endswith((".gradle.kts", ".gradle")) or Path(norm).name == "libs.versions.toml":
+                deps.append(cand)
+
     seen: set[str] = set()
     out: list[str] = []
     for dep in deps:
@@ -872,6 +890,21 @@ class PipelineWorker(QThread):
         )
         self._buffer: list[str] = []
         self._last_flush = 0.0
+        # Harta numerotată curentă (PR #6): construită o dată per fișier produs,
+        # ca numerotarea să fie identică la toate încercările aceluiași fișier.
+        self._file_index: list[tuple[int, str, str]] = []
+
+    def _refresh_file_index(self) -> list[str]:
+        """Reconstruiește harta numerotată din fișierele curente; returnează căile în ordinea hărții."""
+        self._file_index = build_file_index(
+            list_project_files(self.project_dir), getattr(self, "project_type", ""))
+        return [path for _, path, _ in self._file_index]
+
+    def _index_paths(self) -> list[str]:
+        """Căile din harta curentă (o construiește dacă lipsește)."""
+        if not getattr(self, "_file_index", None):
+            return self._refresh_file_index()
+        return [path for _, path, _ in self._file_index]
 
     # ----- ciclu de viață -------------------------------------------------- #
     def run(self) -> None:
@@ -976,23 +1009,29 @@ class PipelineWorker(QThread):
         return context
 
     def _read_requested_file(self, request: str) -> Optional[str]:
-        """NEED_FILE: `path` întreg sau `path:Symbol` doar clasa/funcția cerută."""
-        raw = (request or "").strip().replace("\\", "/")
-        if not raw or "\x00" in raw:
+        """NEED_FILE: cifră (`3`), cifră:Simbol, cale sau cale:Simbol — rezolvate prin harta numerotată."""
+        resolved = resolve_need_request(request, self._index_paths())
+        if resolved is None:
+            # Un fișier apărut după construirea hărții (ex. scris între timp):
+            # reconstruim harta o dată și reîncercăm rezolvarea.
+            resolved = resolve_need_request(request, self._refresh_file_index())
+        if resolved is None:
+            self.console.emit(
+                f"⚠ Modelul a cerut {request}, dar nu poate fi citit. "
+                "Cererile prin numărul din index (ex. NEED_FILE: 3) sunt cele sigure."
+            )
             return None
-        rel, _, symbol = raw.partition(":")
-        rel = rel.strip()
-        symbol = symbol.strip()
+        rel, symbol = resolved
         try:
             path = safe_join(self.project_dir, rel)
             if not path.is_file():
-                self.console.emit(f"⚠ Modelul a cerut {request}, dar nu poate fi citit.")
+                self.console.emit(f"⚠ Modelul a cerut {request} (rezolvat: {rel}), dar fișierul lipsește.")
                 return None
             text = path.read_text(encoding="utf-8", errors="replace")
         except (OSError, ValueError):
             return None
-        self.agent_log.emit(f"📂 Modelul local a cerut fișierul: {request}", "info")
-        self.console.emit(f"📂 NEED_FILE satisfăcut: {request}")
+        self.agent_log.emit(f"📂 Modelul local a cerut fișierul: {request} → {rel}", "info")
+        self.console.emit(f"📂 NEED_FILE satisfăcut: {request} → {rel}")
         if symbol:
             sliced = _slice_symbol(rel, text, symbol)
             if sliced:
@@ -1051,7 +1090,7 @@ class PipelineWorker(QThread):
         try:
             code = self.qwen.write_skeleton(
                 rel, step["description"], skeleton_requirements, self.project_type,
-                project_files=list_project_files(self.project_dir),
+                project_files=self._index_paths(),
                 context=self._context_for(rel, deps, probe_text=""),
                 project_map=pmap, contract=contract,
                 on_need_file=self._read_requested_file, on_ask_gemini=_ask,
@@ -1084,7 +1123,7 @@ class PipelineWorker(QThread):
             try:
                 code = self.qwen.write_file(
                     rel, step["description"], step["requirements"], self.project_type,
-                    project_files=list_project_files(self.project_dir),
+                    project_files=self._index_paths(),
                     context=self._context_for(rel, deps, probe_text=code),
                     project_map=pmap,
                     on_need_file=self._read_requested_file, on_ask_gemini=_ask,
@@ -1143,7 +1182,7 @@ class PipelineWorker(QThread):
                 try:
                     new_code = self.qwen.implement_xml_section(
                         rel, batch, code, self.project_type,
-                        project_files=list_project_files(self.project_dir),
+                        project_files=self._index_paths(),
                         context=self._context_for(rel, deps, probe_text=code),
                         project_map=pmap, contract=contract,
                         feedback=batch_feedback,
@@ -1201,7 +1240,7 @@ class PipelineWorker(QThread):
                 try:
                     new_code = self.qwen.implement_increment(
                         rel, batch, code, self.project_type,
-                        project_files=list_project_files(self.project_dir),
+                        project_files=self._index_paths(),
                         context=self._context_for(rel, deps, probe_text=code),
                         project_map=pmap, contract=contract,
                         feedback=batch_feedback,
@@ -1402,6 +1441,9 @@ class PipelineWorker(QThread):
         # Fișierele vecine nu se schimbă în timpul producerii acestui fișier: hărțile se calculează o dată.
         pmap = build_project_map(self.project_dir, exclude={rel, *deps})
         peer_sigs = build_project_map(self.project_dir, exclude={rel})
+        # Harta numerotată (PR #6) se fixează tot aici: aceeași numerotare la
+        # schelet, la toate încercările și la cererile NEED_FILE ale acestui fișier.
+        self._refresh_file_index()
 
         # Faza 3: fișierele noi mari se asamblează incremental (schelet + loturi),
         # apoi intră în bucla standard de validare + review ca versiune de pornire (scor 70).
@@ -1443,7 +1485,7 @@ class PipelineWorker(QThread):
                 try:
                     code = self.qwen.write_file(
                         rel, step["description"], step["requirements"], self.project_type,
-                        project_files=list_project_files(self.project_dir),
+                        project_files=self._index_paths(),
                         # Sonda de dependențe folosește și baza invalidă (referințele @color etc.),
                         # chiar dacă generarea pornește de la zero.
                         context=self._context_for(rel, deps, probe_text=current_base or (initial_code or "")),
@@ -1869,6 +1911,7 @@ class PipelineWorker(QThread):
                 current_code = target.read_text(encoding="utf-8", errors="replace")
                 contract = load_step_contract(self.project_dir, rel_err)
                 pmap = build_project_map(self.project_dir, exclude={rel_err})
+                self._refresh_file_index()
                 ctx = self._context_for(rel_err, (contract or {}).get("depends_on", []), current_code)
 
                 self.agent_log.emit(f"🔧 Reparație Gradle → {rel_err} ({len(err_lines)} erori)", "task")
@@ -1877,6 +1920,7 @@ class PipelineWorker(QThread):
                     fixed = self.qwen.fix_gradle_errors(
                         rel_err, err_lines, current_code, android_spec,
                         contract=contract, context=ctx, project_map=pmap,
+                        project_files=self._index_paths(),
                         on_token=self._on_token, cancel=self.cancel,
                         attempt=round_idx,
                     )
