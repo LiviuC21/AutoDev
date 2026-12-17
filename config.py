@@ -115,6 +115,7 @@ class Settings:
     last_type: str = "Python"
     ollama_model: str = QWEN_MODEL
     hybrid_fast_model: bool = False  # True = modelul rapid (7B) poate prelua sarcinile simple; False = modelul ales de utilizator e mereu respectat
+    open_android_studio: bool = False  # True = deschide Android Studio la proiectele Android; False (implicit) = nu-l deschide, ca să nu consume RAM lângă modelul local
     gemini_model: str = GEMINI_MODEL
     ollama_threads: int = QWEN_NUM_THREAD
 
@@ -149,6 +150,7 @@ class Settings:
             last_type=last_type if last_type in PROJECT_TYPES else "Python",
             ollama_model=values.get("OLLAMA_MODEL", QWEN_MODEL) or QWEN_MODEL,
             hybrid_fast_model=values.get("HYBRID_FAST_MODEL", "0").strip().lower() in ("1", "true", "yes"),
+            open_android_studio=values.get("OPEN_ANDROID_STUDIO", "0").strip().lower() in ("1", "true", "yes"),
             gemini_model=gemini_model if gemini_model in GEMINI_MODELS else GEMINI_MODEL,
             ollama_threads=max(0, min(32, threads)),
         )
@@ -167,6 +169,7 @@ class Settings:
             "LAST_PROJECT_TYPE": self.last_type,
             "OLLAMA_MODEL": self.ollama_model,
             "HYBRID_FAST_MODEL": "1" if self.hybrid_fast_model else "0",
+            "OPEN_ANDROID_STUDIO": "1" if self.open_android_studio else "0",
             "GEMINI_MODEL": self.gemini_model,
             "OLLAMA_THREADS": str(self.ollama_threads),
         })
