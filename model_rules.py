@@ -24,7 +24,7 @@ pentru un model, agents.py reîncearcă o dată fără el.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional
 
 from config import (
@@ -140,12 +140,111 @@ class ModelProfile:
         return {"temperature": self.temp_full, "num_ctx": self.num_ctx,
                 "num_predict": self.num_predict}
 
-    def describe(self, model: str) -> str:
+    def describe(self, model: str, custom: bool = False) -> str:
         think_txt = {False: "gândire oprită", True: "gândire pornită",
                      None: "fără parametru de gândire"}[self.think]
+        custom_txt = " (cu setările tale din panou)" if custom else ""
         return (f"🧭 Profil model {model}: {think_txt}, "
                 f"temperatură {self.temp_full}/{self.temp_patch}, "
-                f"patch {self.patch_num_predict} tokeni. {self.note}")
+                f"patch {self.patch_num_predict} tokeni{custom_txt}. {self.note}")
+
+    def with_overrides(self, overrides: Optional[dict]) -> "ModelProfile":
+        """Profil nou cu setările utilizatorului peste profilul de bază.
+
+        Cheile permise: think, temp_full, temp_patch, num_ctx, num_predict,
+        patch_num_ctx, patch_num_predict. Valorile invalide sau lipsă se
+        ignoră, iar cele numerice se încadrează în intervalele sigure
+        (OVERRIDE_RANGES). `think` se poate suprascrie doar la modelele cu
+        gândire internă (think is not None): un model fără gândire rămâne
+        fără parametru think, orice ar cere suprascrierea. Alegerea
+        utilizatorului bate profilul, dar nu poate crea capacități pe
+        care modelul nu le are.
+        """
+        if not overrides:
+            return self
+        changes: dict = {}
+
+        think = overrides.get("think")
+        if self.think is not None and isinstance(think, bool):
+            changes["think"] = think
+
+        for key in ("num_ctx", "num_predict", "patch_num_ctx", "patch_num_predict"):
+            value = overrides.get(key)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                continue
+            low, high = OVERRIDE_RANGES[key]
+            changes[key] = max(low, min(high, int(round(value))))
+
+        for key in ("temp_full", "temp_patch"):
+            value = overrides.get(key)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                continue
+            low, high = OVERRIDE_RANGES[key]
+            changes[key] = round(max(low, min(high, float(value))), 2)
+
+        if not changes:
+            return self
+        merged = replace(self, **changes)
+        # Invariant: contextul de patch nu depășește contextul complet.
+        if merged.patch_num_ctx > merged.num_ctx:
+            merged = replace(merged, patch_num_ctx=merged.num_ctx)
+        return merged
+
+
+#: Intervalele sigure pentru setările din panou (minim, maxim).
+OVERRIDE_RANGES: dict[str, tuple] = {
+    "patch_num_predict": (200, 8000),
+    "num_ctx": (2048, 65536),
+    "patch_num_ctx": (2048, 65536),
+    "num_predict": (512, 16384),
+    "temp_full": (0.0, 1.5),
+    "temp_patch": (0.0, 1.5),
+}
+
+#: Ajutor scurt în română pentru fiecare setare din panou (tooltip + info).
+SETTING_HELP: dict[str, str] = {
+    "think": (
+        "Gândire internă: modelul raționează în tăcere înainte să scrie. "
+        "Pornită = mai atent la cerințe și cazuri-limită, dar mai lent și "
+        "consumă din bugetul de tokeni. Exemplu: gpt-oss cu gândire "
+        "pornită prinde ordinea greșită a verificărilor; oprită scrie mai "
+        "repede, dar mai grăbit."
+    ),
+    "patch_num_predict": (
+        "Patch (tokeni): cât spațiu primește o corecție mică (un "
+        "SEARCH/REPLACE). Mai mare = corecții mai lungi dintr-o dată; mai "
+        "mic = mai rapid, dar risc de răspuns tăiat. Exemplu: 2800 pentru "
+        "gpt-oss cu gândire, 1200 pentru Qwen."
+    ),
+    "num_ctx": (
+        "Context (tokeni): cât text ține modelul în minte deodată — "
+        "promptul, fișierul curent și răspunsul. Mai mare = vede fișiere "
+        "mai lungi, dar consumă mai mult RAM. Exemplu: 16384 pentru "
+        "gpt-oss, 8192 pentru Qwen pe 16 GB RAM."
+    ),
+    "num_predict": (
+        "Scriere completă (tokeni): bugetul pentru un fișier scris "
+        "dintr-o dată (schelet sau rescriere). Mai mare = fișiere mai "
+        "lungi fără tăiere; mai mic = oprește buclele de generare. "
+        "Exemplu: 6144 pentru gpt-oss cu gândire, 4096 pentru Qwen."
+    ),
+    "temp_full": (
+        "Temperatură scriere: cât de creativ vs precis e modelul la "
+        "scrierea completă. Mică (0.1) = precis și repetabil, bună pentru "
+        "cod; mare (0.8) = mai variat, dar mai multe greșeli. Exemplu: "
+        "0.2 pentru gpt-oss, 0.1 pentru Qwen."
+    ),
+    "temp_patch": (
+        "Temperatură patch: precizia la corecțiile mici, unde blocul "
+        "SEARCH trebuie copiat exact din fișier. Ține-o foarte mică. "
+        "Exemplu: 0.05 pentru aproape orice model."
+    ),
+}
+
+
+def supports_thinking(model: str) -> bool:
+    """True dacă modelul are gândire internă controlabilă (think nu e None)."""
+    return profile_for(model).think is not None
 
 
 def _default_profile(family: str = "implicit", note: str = "") -> ModelProfile:

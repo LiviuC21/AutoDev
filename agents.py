@@ -1856,13 +1856,17 @@ class QwenWorker:
 
     def __init__(self, base_url: str = OLLAMA_URL, model: str = QWEN_MODEL, num_thread: int = 0,
                  on_log: Optional[Callable[[str], None]] = None,
-                 hybrid_enabled: bool = False) -> None:
+                 hybrid_enabled: bool = False,
+                 model_overrides: Optional[dict] = None) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.num_thread = num_thread
         self.on_log = on_log
         # Hibridul (7B pentru sarcini simple) e opt-in: implicit modelul ales de utilizator e respectat mereu.
         self.hybrid_enabled = hybrid_enabled
+        # Setările utilizatorului din panoul „Setări model", per nume de
+        # model: bat profilul familiei (alegerea explicită nu se suprascrie).
+        self.model_overrides: dict = dict(model_overrides or {})
         self.last_truncated = False
         self.last_looped = False
         self._installed_cache: Optional[list[str]] = None  # None = încă neinterogat
@@ -1893,14 +1897,20 @@ class QwenWorker:
             )
         return model
 
+    def _effective_profile(self, model: str):
+        """Profilul familiei + setările utilizatorului pentru modelul dat."""
+        all_overrides = getattr(self, "model_overrides", None) or {}
+        return profile_for(model).with_overrides(all_overrides.get(model))
+
     def _mode_kwargs(self, is_patch: bool, model: Optional[str] = None) -> dict:
         """Opțiuni Ollama per mod și per profil de model (model_rules.py).
 
         Patch = context/temperatură mici; scriere = valori complete. Valorile
-        vin din profilul familiei modelului folosit efectiv (inclusiv modelul
-        rapid hibrid), ca orice model să lucreze sub aceleași reguli.
+        vin din profilul efectiv al modelului folosit (familie + setările
+        utilizatorului din panou, inclusiv pentru modelul rapid hibrid), ca
+        orice model să lucreze sub aceleași reguli.
         """
-        return profile_for(model or self.model).mode_kwargs(is_patch)
+        return self._effective_profile(model or self.model).mode_kwargs(is_patch)
 
     def check_available(self) -> Optional[str]:
         """Returnează un mesaj de eroare dacă Ollama/modelul nu sunt disponibile, altfel None."""
@@ -2010,11 +2020,13 @@ class QwenWorker:
         self.last_truncated = False
         self.last_looped = False
         used_model = model or self.model
-        profile = profile_for(used_model)
-        if getattr(self, "_profile_logged_model", None) != used_model:
-            self._profile_logged_model = used_model
+        profile = self._effective_profile(used_model)
+        overrides = (getattr(self, "model_overrides", None) or {}).get(used_model)
+        log_key = (used_model, json.dumps(overrides or {}, sort_keys=True))
+        if getattr(self, "_profile_logged_key", None) != log_key:
+            self._profile_logged_key = log_key
             if self.on_log is not None:
-                self.on_log(profile.describe(used_model))
+                self.on_log(profile.describe(used_model, custom=bool(overrides)))
         temperature = profile.temp_full if temperature is None else temperature
         num_ctx = profile.num_ctx if num_ctx is None else num_ctx
         num_predict = profile.num_predict if num_predict is None else num_predict
