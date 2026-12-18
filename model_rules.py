@@ -62,7 +62,9 @@ RULE_PATCH_FORMAT = (
     "<exact existing lines, starting at line start, preserving indentation>\n"
     "=======\n"
     "<replacement lines>\n"
-    ">>>>>>> REPLACE"
+    ">>>>>>> REPLACE\n"
+    "- Never answer with a unified diff: no @@ hunk headers, no lines "
+    "starting with + or -, no ```diff fences. SEARCH/REPLACE blocks only."
 )
 
 RULE_PATCH_EXACT = (
