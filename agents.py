@@ -18,6 +18,16 @@ from config import (
     QWEN_PATCH_NUM_PREDICT, QWEN_PROMPT_CHAR_BUDGET, QWEN_TEMP_FULL, QWEN_TEMP_PATCH,
     Cancelled, GEMINI_MODELS
 )
+from model_rules import (
+    RULE_ASK_GEMINI,
+    RULE_NO_EXPLANATIONS,
+    RULE_NO_INVENTED_APIS,
+    RULE_PATCH_EXACT,
+    RULE_PATCH_FORMAT,
+    RULE_ROMANIAN_COMMENTS,
+    profile_for,
+    rule_need_file,
+)
 
 MAX_HISTORY_PAIRS = 8  # perechi (utilizator, Gemini) păstrate în conversație
 TRANSIENT_MARKERS = ("429", "500", "503", "unavailable", "resource_exhausted", "overloaded", "deadline")
@@ -1261,30 +1271,24 @@ Use format (B) when the current file content above is empty, invalid, or the fix
 # --------------------------------------------------------------------------- #
 # Qwen — Muncitorul (Ollama, streaming)
 # --------------------------------------------------------------------------- #
-QWEN_SYSTEM = """You are an expert software engineer implementing ONE project file strictly according to its FILE CONTRACT.
+QWEN_SYSTEM = f"""You are an expert software engineer implementing ONE project file strictly according to its FILE CONTRACT.
 Rules (mandatory):
 - Implement the requirements R1, R2, ... in order. Do not skip any R#.
 - Provide EXACTLY the exports/signatures listed in the contract (same names, parameters, and return types).
-- Use ONLY names, classes, functions, and signatures that appear in the contract, the provided context, or the peer signatures. Never invent cross-file APIs.
+{RULE_NO_INVENTED_APIS}
 - Respect every constraint in the contract (imports, forbidden libraries, UI paradigm, package names, line limits).
 - Keep the file self-contained and complete: no placeholders, no TODO, no "...", no truncated code.
 - Do not import modules that are not part of the project or the standard library unless the contract or requirements list them.
-- Write comments and docstrings in Romanian; keep identifiers in English.
+{RULE_ROMANIAN_COMMENTS}
 - If a previous version and review notes are provided, apply EVERY correction and return the whole corrected file.
 - For Python: put executable code under if __name__ == "__main__": in entry files; auxiliary modules must not run loops, GUI, servers, or input() at import time.
 - For Android/Web/C++/Java: follow the contract's package, asset names, DOM ids, headers, and class names exactly.
-- If a required file or symbol is truly missing from the context, request it BY ITS NUMBER from the project file index in the prompt, outputting ONLY lines like:
-NEED_FILE: 3
-- You may also request a single symbol from a numbered file:
-NEED_FILE: 3:SymbolName
-- A real relative path also works (e.g. NEED_FILE: gradle/libs.versions.toml:libs), but the NUMBER is preferred — never invent paths.
-- Use at most 4 such request lines. Do NOT ask for files already provided. Put NEED_FILE lines FIRST, before any code.
-- If the contract itself is ambiguous and no file can resolve it, output ONLY:
-ASK_GEMINI: <one precise question>
+{rule_need_file("code")}
+{RULE_ASK_GEMINI}
 - Output format: return ONLY the complete file code in one fenced code block. No explanations, no markdown prose outside the code block. Never output diffs, SEARCH/REPLACE blocks or partial files.
 """
 
-QWEN_SKELETON_SYSTEM = """You are an expert software engineer creating the SKELETON of a large project file.
+QWEN_SKELETON_SYSTEM = f"""You are an expert software engineer creating the SKELETON of a large project file.
 Rules:
 - Output ONLY the complete skeleton code in one fenced code block.
 - Include ALL imports, package declarations, class declarations, constants, and EVERY export signature from the FILE CONTRACT with exact names/parameters/return types.
@@ -1294,18 +1298,13 @@ Rules:
   - C++: throw std::runtime_error("TODO: implement <name>");
   - JS/TS: throw new Error("TODO: implement <name>");
 - Do NOT implement business logic yet. Do NOT add extra public exports.
-- Use ONLY names/signatures from the contract, context, and peer signatures.
+{RULE_NO_INVENTED_APIS}
 - The skeleton MUST be syntactically valid and compile/parse cleanly.
-- Write comments and docstrings in Romanian; keep identifiers in English.
-- If a required file or symbol is truly missing from the context, request it BY ITS NUMBER from the project file index in the prompt, outputting ONLY lines like:
-NEED_FILE: 3
-- You may also request a single symbol from a numbered file:
-NEED_FILE: 3:SymbolName
-- A real relative path also works (e.g. NEED_FILE: gradle/libs.versions.toml:libs), but the NUMBER is preferred — never invent paths.
-- If the contract itself is ambiguous and no file can resolve it, output ONLY:
-ASK_GEMINI: <one precise question>"""
+{RULE_ROMANIAN_COMMENTS}
+{rule_need_file("code")}
+{RULE_ASK_GEMINI}"""
 
-QWEN_INCREMENT_SYSTEM = """You are an expert software engineer IMPLEMENTING exactly ONE assigned symbol in an existing skeleton file — one small piece at a time, like writing one function, finishing it, then looking at the file again before the next.
+QWEN_INCREMENT_SYSTEM = f"""You are an expert software engineer IMPLEMENTING exactly ONE assigned symbol in an existing skeleton file — one small piece at a time, like writing one function, finishing it, then looking at the file again before the next.
 Rules:
 - Implement ONLY the symbol marked CURRENT SYMBOL. Nothing else.
 - The prompt lists symbols ALREADY WRITTEN (finished and verified) and symbols STILL TO WRITE. Never rewrite, repeat, or modify an already-written symbol. Never implement a still-to-write symbol early.
@@ -1313,11 +1312,12 @@ Rules:
 - Output ONLY SEARCH/REPLACE blocks that replace the placeholder body of the CURRENT SYMBOL. If the symbol is missing entirely, insert it with a patch anchored on a neighboring line.
 - SEARCH blocks must copy the existing placeholder lines exactly, starting at line start, preserving indentation.
 - Do NOT change signatures, imports, or unrelated code. Do NOT output the full file.
-- Use ONLY names/signatures from the FILE CONTRACT, context, and peer signatures.
-- Keep every requirement R1, R2, ... for the current symbol satisfied; write comments in Romanian, identifiers in English.
-- No explanations."""
+{RULE_NO_INVENTED_APIS}
+- Keep every requirement R1, R2, ... for the current symbol satisfied.
+{RULE_ROMANIAN_COMMENTS}
+{RULE_NO_EXPLANATIONS}"""
 
-QWEN_XML_SKELETON_SYSTEM = """You are an expert Android engineer creating the SKELETON of a large XML layout file.
+QWEN_XML_SKELETON_SYSTEM = f"""You are an expert Android engineer creating the SKELETON of a large XML layout file.
 Rules:
 - Output ONLY the complete skeleton XML in one fenced code block.
 - The XML MUST be well-formed: one root element, every tag closed, xmlns:android declared on the root.
@@ -1327,9 +1327,7 @@ Rules:
 - Keep placeholders minimal: layout_width/layout_height and the id only. Do NOT fill in texts, colors, or detailed styling yet.
 - Do NOT reference project resources (@color/, @string/, @dimen/, @style/) unless they appear in the provided context files. Standard Android attributes are fine.
 - Do NOT add IDs that are not required. Do NOT output SEARCH/REPLACE blocks or explanations.
-- If a required file is truly missing from the context, request it BY ITS NUMBER from the project file index in the prompt, outputting ONLY lines like:
-NEED_FILE: 3
-- Put NEED_FILE lines FIRST, before any XML."""
+{rule_need_file("XML")}"""
 
 QWEN_XML_INCREMENT_SYSTEM = """You are an expert Android engineer FILLING the next assigned section(s) of an existing XML layout skeleton.
 Rules:
@@ -1340,16 +1338,11 @@ Rules:
 - Use ONLY IDs, resources, and names from the FILE CONTRACT, the context files, and the peer signatures. Do NOT invent @color/@string/@dimen/@style references that are not in the context; prefer standard Android attributes and literal values when unsure.
 - Do NOT touch other sections, the root element, or unrelated code. No explanations, no full-file rewrite."""
 
-QWEN_GRADLE_FIX_SYSTEM = """You are an expert Android (Kotlin/Gradle/XML) engineer fixing compiler errors in ONE file.
+QWEN_GRADLE_FIX_SYSTEM = f"""You are an expert Android (Kotlin/Gradle/XML) engineer fixing compiler errors in ONE file.
 Rules:
 - Fix ONLY the listed Gradle/Kotlin/XML errors in this file.
-- Output ONLY SEARCH/REPLACE blocks:
-<<<<<<< SEARCH
-<exact existing lines, starting at line start>
-=======
-<replacement lines>
->>>>>>> REPLACE
-- SEARCH blocks must be unique and copied exactly from the current file.
+{RULE_PATCH_FORMAT}
+{RULE_PATCH_EXACT}
 - Respect the Android spec exactly: package_name/namespace/applicationId, UI_MODE (COMPOSE vs XML are mutually exclusive), SDK and pinned versions. Never change the package name.
 - Use ONLY symbols from the FILE CONTRACT, context, peer signatures, and Android spec.
 - No explanations, no full-file rewrite."""
@@ -1417,27 +1410,16 @@ def extract_code(text: str, rel: str = "") -> str:
             code = text
     return sanitize_code_output(code, rel)
 
-QWEN_EDIT_SYSTEM = """You are an expert software engineer EDITING one existing file strictly according to its FILE CONTRACT and the FIX list.
+QWEN_EDIT_SYSTEM = f"""You are an expert software engineer EDITING one existing file strictly according to its FILE CONTRACT and the FIX list.
 Rules (mandatory):
 - Apply ONLY the listed fixes. Do not refactor unrelated code, rename symbols, or change public signatures unless a fix explicitly requires it.
 - Keep every requirement R1, R2, ... satisfied after your edit, and keep all contract exports/signatures exact.
-- Use ONLY names and signatures from the contract, context, and peer signatures. Never invent cross-file APIs.
-- Write comments and docstrings in Romanian; keep identifiers in English.
-- Output ONLY SEARCH/REPLACE blocks in this exact format:
-<<<<<<< SEARCH
-<exact existing lines, starting at line start, preserving indentation>
-=======
-<replacement lines>
->>>>>>> REPLACE
-- SEARCH blocks must be unique, copied exactly from the current file (including indentation), and start at the beginning of a line. Keep each SEARCH block as small as possible while staying unique.
-- If a required file or symbol is truly missing from the context, request it BY ITS NUMBER from the project file index in the prompt, outputting ONLY lines like:
-NEED_FILE: 3
-- You may also request a single symbol from a numbered file:
-NEED_FILE: 3:SymbolName
-- A real relative path also works (e.g. NEED_FILE: gradle/libs.versions.toml:libs), but the NUMBER is preferred — never invent paths.
-- Use at most 4 such request lines. Do NOT ask for files already provided. Put NEED_FILE lines FIRST, before any SEARCH/REPLACE blocks.
-- If the fix is impossible without clarification, output ONLY:
-ASK_GEMINI: <one precise question>
+{RULE_NO_INVENTED_APIS}
+{RULE_ROMANIAN_COMMENTS}
+{RULE_PATCH_FORMAT}
+{RULE_PATCH_EXACT}
+{rule_need_file("SEARCH/REPLACE blocks")}
+{RULE_ASK_GEMINI}
 - No explanations, no full-file rewrite, no markdown prose outside SEARCH/REPLACE blocks.
 """
 
@@ -1845,14 +1827,14 @@ class QwenWorker:
             )
         return model
 
-    @staticmethod
-    def _mode_kwargs(is_patch: bool) -> dict:
-        """Opțiuni Ollama per mod: patch = context/temperatură mici; scriere = valori complete."""
-        if is_patch:
-            return {"temperature": QWEN_TEMP_PATCH, "num_ctx": QWEN_PATCH_NUM_CTX,
-                    "num_predict": QWEN_PATCH_NUM_PREDICT}
-        return {"temperature": QWEN_TEMP_FULL, "num_ctx": QWEN_NUM_CTX,
-                "num_predict": QWEN_NUM_PREDICT}
+    def _mode_kwargs(self, is_patch: bool, model: Optional[str] = None) -> dict:
+        """Opțiuni Ollama per mod și per profil de model (model_rules.py).
+
+        Patch = context/temperatură mici; scriere = valori complete. Valorile
+        vin din profilul familiei modelului folosit efectiv (inclusiv modelul
+        rapid hibrid), ca orice model să lucreze sub aceleași reguli.
+        """
+        return profile_for(model or self.model).mode_kwargs(is_patch)
 
     def check_available(self) -> Optional[str]:
         """Returnează un mesaj de eroare dacă Ollama/modelul nu sunt disponibile, altfel None."""
@@ -1961,15 +1943,21 @@ class QwenWorker:
         _check_cancel(cancel)
         self.last_truncated = False
         self.last_looped = False
-        temperature = QWEN_TEMP_FULL if temperature is None else temperature
-        num_ctx = QWEN_NUM_CTX if num_ctx is None else num_ctx
-        num_predict = QWEN_NUM_PREDICT if num_predict is None else num_predict
+        used_model = model or self.model
+        profile = profile_for(used_model)
+        if getattr(self, "_profile_logged_model", None) != used_model:
+            self._profile_logged_model = used_model
+            if self.on_log is not None:
+                self.on_log(profile.describe(used_model))
+        temperature = profile.temp_full if temperature is None else temperature
+        num_ctx = profile.num_ctx if num_ctx is None else num_ctx
+        num_predict = profile.num_predict if num_predict is None else num_predict
         # Estimare conservatoare (~3 caractere/token pentru cod): dacă promptul + predicția
         # depășesc contextul cerut (patch pe fișier mare), urcăm la contextul complet, ca
         # Ollama să nu taie promptul și să piardă sistemul/contractul.
         est_tokens = (len(system) + len(prompt)) // 3
         if est_tokens + num_predict > num_ctx:
-            num_ctx = QWEN_NUM_CTX
+            num_ctx = profile.num_ctx
         options: dict[str, Any] = {
             "num_ctx": num_ctx,
             "num_predict": num_predict,
@@ -1982,17 +1970,37 @@ class QwenWorker:
         if self.num_thread > 0:
             options["num_thread"] = self.num_thread
         payload = {
-            "model": model or self.model,
+            "model": used_model,
             "system": system,
             "prompt": prompt,
             "stream": True,
             "keep_alive": QWEN_KEEP_ALIVE,
             "options": options,
         }
+        if profile.think is not None:
+            # Modelele cu gândire internă (gpt-oss, qwen3, r1): gândirea
+            # oprită, ca bugetul de tokeni să rămână pentru cod.
+            payload["think"] = profile.think
         url = f"{self.base_url}/api/generate"
+
+        def _post(body: dict):
+            return run_cancellable(
+                lambda: requests.post(url, json=body, stream=True, timeout=(10, 600)), cancel)
+
         try:
-            response = run_cancellable(
-                lambda: requests.post(url, json=payload, stream=True, timeout=(10, 600)), cancel)
+            response = _post(payload)
+            if response.status_code != 200 and "think" in payload:
+                body = response.text[:300]
+                response.close()
+                if "think" in body.lower():
+                    # Modelul/Ollama refuză parametrul think: reîncercăm o
+                    # dată fără el, ca orice model să poată lucra în fabrică.
+                    if self.on_log is not None:
+                        self.on_log(
+                            f"⚠ Ollama a refuzat parametrul think pentru {used_model}; "
+                            "reîncerc fără el.")
+                    payload = {k: v for k, v in payload.items() if k != "think"}
+                    response = _post(payload)
         except Cancelled:
             raise
         except requests.RequestException as exc:
@@ -2160,7 +2168,7 @@ class QwenWorker:
                 has_dependencies=bool(ctx),
             )
             raw = self.generate(system, prompt, on_token, cancel,
-                                model=model, **self._mode_kwargs(is_patch))
+                                model=model, **self._mode_kwargs(is_patch, model=model))
 
             # 1) Verifică dacă Qwen cere fișiere
             requested_files = parse_need_files(raw)
@@ -2369,7 +2377,7 @@ Return ONLY SEARCH/REPLACE blocks replacing the placeholder body of the CURRENT 
             has_dependencies=bool(context),
         )
         raw = self.generate(QWEN_INCREMENT_SYSTEM, prompt, on_token, cancel,
-                            model=model, **self._mode_kwargs(True))
+                            model=model, **self._mode_kwargs(True, model=model))
         if self.last_looped or self.last_truncated:
             raise AgentError("Increment Qwen trunchiat sau intrat în buclă repetitivă.")
         code = apply_patches(current_code, raw, rel=rel)
@@ -2418,7 +2426,7 @@ Return ONLY SEARCH/REPLACE blocks replacing the <!-- SECTION: <id> --> marker + 
             has_dependencies=bool(context),
         )
         raw = self.generate(QWEN_XML_INCREMENT_SYSTEM, prompt, on_token, cancel,
-                            model=model, **self._mode_kwargs(True))
+                            model=model, **self._mode_kwargs(True, model=model))
         if self.last_looped or self.last_truncated:
             raise AgentError("Secțiune XML Qwen trunchiată sau intrată în buclă repetitivă.")
         code = apply_patches(current_code, raw, rel=rel)
@@ -2469,7 +2477,7 @@ Return ONLY SEARCH/REPLACE blocks fixing the listed errors."""
             has_dependencies=bool(context),
         )
         raw = self.generate(QWEN_GRADLE_FIX_SYSTEM, prompt, on_token, cancel,
-                            model=model, **self._mode_kwargs(True))
+                            model=model, **self._mode_kwargs(True, model=model))
         if self.last_looped or self.last_truncated:
             raise AgentError("Corecția Gradle Qwen a fost trunchiată sau a intrat în buclă.")
         code = apply_patches(current_code, raw, rel=rel)
