@@ -1,6 +1,7 @@
 """config.py — constante, setări (.env) și utilitare de cale pentru AutoDev Studio."""
 from __future__ import annotations
 
+import json
 import os
 import re
 from dataclasses import dataclass, field
@@ -119,6 +120,22 @@ class Settings:
     open_android_studio: bool = False  # True = deschide Android Studio la proiectele Android; False (implicit) = nu-l deschide, ca să nu consume RAM lângă modelul local
     gemini_model: str = GEMINI_MODEL
     ollama_threads: int = QWEN_NUM_THREAD
+    # Setările utilizatorului per model local (panoul „Setări model"):
+    # {nume_model: {think/temp_full/...}}. Bat profilul din model_rules;
+    # validarea valorilor se face în ModelProfile.with_overrides.
+    model_overrides: dict = field(default_factory=dict)
+
+    def overrides_for(self, model: str) -> dict:
+        """Suprascrierile salvate pentru un model ({} dacă nu are)."""
+        value = self.model_overrides.get(model)
+        return dict(value) if isinstance(value, dict) else {}
+
+    def set_overrides(self, model: str, overrides: dict) -> None:
+        """Salvează suprascrierile unui model; dict gol = revino la profil."""
+        if overrides:
+            self.model_overrides[model] = dict(overrides)
+        else:
+            self.model_overrides.pop(model, None)
 
     @classmethod
     def load(cls) -> "Settings":
@@ -137,6 +154,14 @@ class Settings:
         last_type = values.get("LAST_PROJECT_TYPE", "Python")
         gemini_model = values.get("GEMINI_MODEL", GEMINI_MODEL)
         try:
+            raw_overrides = json.loads(values.get("MODEL_OVERRIDES_JSON", "") or "{}")
+            model_overrides = (
+                {str(k): v for k, v in raw_overrides.items() if isinstance(v, dict)}
+                if isinstance(raw_overrides, dict) else {}
+            )
+        except (ValueError, TypeError):
+            model_overrides = {}
+        try:
             threads = int(values.get("OLLAMA_THREADS", str(QWEN_NUM_THREAD)))
         except ValueError:
             threads = QWEN_NUM_THREAD
@@ -154,6 +179,7 @@ class Settings:
             open_android_studio=values.get("OPEN_ANDROID_STUDIO", "0").strip().lower() in ("1", "true", "yes"),
             gemini_model=gemini_model if gemini_model in GEMINI_MODELS else GEMINI_MODEL,
             ollama_threads=max(0, min(32, threads)),
+            model_overrides=model_overrides,
         )
 
     def save(self) -> None:
@@ -173,6 +199,8 @@ class Settings:
             "OPEN_ANDROID_STUDIO": "1" if self.open_android_studio else "0",
             "GEMINI_MODEL": self.gemini_model,
             "OLLAMA_THREADS": str(self.ollama_threads),
+            "MODEL_OVERRIDES_JSON": json.dumps(
+                self.model_overrides, ensure_ascii=False, separators=(",", ":")),
         })
 
 # --------------------------------------------------------------------------- #

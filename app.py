@@ -27,9 +27,10 @@ from remote_api import RemoteAPIServer
 from PyQt6.QtCore import QSettings, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QKeySequence, QPalette, QShortcut, QTextCursor
 from PyQt6.QtWidgets import (
-    QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
-    QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit,
-    QPushButton, QRadioButton, QScrollArea, QSpinBox, QSplitter, QTextEdit, QVBoxLayout, QListWidget, QWidget,
+    QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
+    QFileDialog, QFormLayout, QFrame, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
+    QMessageBox, QPlainTextEdit, QPushButton, QRadioButton, QScrollArea, QSpinBox, QSplitter,
+    QTextEdit, QVBoxLayout, QListWidget, QWidget,
 )
 
 from agents import (
@@ -43,6 +44,7 @@ from config import (
     CONTEXT_CHAR_BUDGET, GEMINI_MODELS, IGNORED_DIRS, MAX_ATTEMPTS, PROJECT_TYPES,
     Cancelled, Settings, list_project_files, safe_join,
 )
+from model_rules import SETTING_HELP, profile_for, supports_thinking
 from github_manager import push_project
 
 TEXT_SUFFIXES = {
@@ -966,6 +968,7 @@ class PipelineWorker(QThread):
             num_thread=settings.ollama_threads,
             on_log=self.console.emit,
             hybrid_enabled=settings.hybrid_fast_model,
+            model_overrides=settings.model_overrides,
         )
         self._buffer: list[str] = []
         self._last_flush = 0.0
@@ -2779,6 +2782,69 @@ class MainWindow(QMainWindow):
         bar2.addWidget(self.temp_label)
         root.addLayout(bar2)
 
+        # Panoul „Setări model": profilul familiei e punctul de plecare,
+        # modificările utilizatorului se salvează per model și bat profilul.
+        self.model_panel = QGroupBox("Setări model")
+        panel_row = QHBoxLayout()
+
+        def _labeled(key: str, label_text: str, widget: QWidget) -> None:
+            tip = f"<qt>{SETTING_HELP[key]}</qt>"
+            label = QLabel(label_text)
+            label.setToolTip(tip)
+            widget.setToolTip(tip)
+            panel_row.addWidget(label)
+            panel_row.addWidget(widget)
+            panel_row.addSpacing(10)
+
+        self.think_check = QCheckBox("Gândire internă")
+        _labeled("think", "", self.think_check)
+
+        self.patch_spin = QSpinBox()
+        self.patch_spin.setRange(200, 8000)
+        self.patch_spin.setSingleStep(100)
+        self.patch_spin.setSuffix(" tok")
+        _labeled("patch_num_predict", "Patch:", self.patch_spin)
+
+        self.ctx_spin = QSpinBox()
+        self.ctx_spin.setRange(2048, 65536)
+        self.ctx_spin.setSingleStep(1024)
+        self.ctx_spin.setSuffix(" tok")
+        _labeled("num_ctx", "Context:", self.ctx_spin)
+
+        self.full_spin = QSpinBox()
+        self.full_spin.setRange(512, 16384)
+        self.full_spin.setSingleStep(256)
+        self.full_spin.setSuffix(" tok")
+        _labeled("num_predict", "Scriere completă:", self.full_spin)
+
+        self.temp_full_spin = QDoubleSpinBox()
+        self.temp_full_spin.setRange(0.0, 1.5)
+        self.temp_full_spin.setSingleStep(0.05)
+        self.temp_full_spin.setDecimals(2)
+        _labeled("temp_full", "Temp. scriere:", self.temp_full_spin)
+
+        self.temp_patch_spin = QDoubleSpinBox()
+        self.temp_patch_spin.setRange(0.0, 1.5)
+        self.temp_patch_spin.setSingleStep(0.05)
+        self.temp_patch_spin.setDecimals(2)
+        _labeled("temp_patch", "Temp. patch:", self.temp_patch_spin)
+
+        self.reset_profile_btn = QPushButton("Revino la profil")
+        self.reset_profile_btn.setToolTip(
+            "<qt>Șterge setările tale pentru modelul curent și revine la "
+            "valorile profilului familiei lui.</qt>")
+        panel_row.addWidget(self.reset_profile_btn)
+        panel_row.addStretch(1)
+
+        self.model_info_label = QLabel("")
+        self.model_info_label.setWordWrap(True)
+        self.model_info_label.setStyleSheet("color: #9aa7b8; font-size: 9.5pt;")
+
+        panel_layout = QVBoxLayout(self.model_panel)
+        panel_layout.addLayout(panel_row)
+        panel_layout.addWidget(self.model_info_label)
+        root.addWidget(self.model_panel)
+
         # Panoul 1: Tu <-> Gemini
         self.chat = self._log_widget()
         self.input = QPlainTextEdit()
@@ -2849,6 +2915,19 @@ class MainWindow(QMainWindow):
             QShortcut(QKeySequence(key), self.input).activated.connect(self._send)
         self.refresh_ollama_btn.clicked.connect(self._refresh_ollama_models)
         self.ollama_combo.currentTextChanged.connect(self._persist_choice)
+        self.ollama_combo.currentTextChanged.connect(self._load_model_panel)
+        self.think_check.toggled.connect(lambda _v: self._on_model_setting_changed("think"))
+        self.patch_spin.valueChanged.connect(
+            lambda _v: self._on_model_setting_changed("patch_num_predict"))
+        self.ctx_spin.valueChanged.connect(
+            lambda _v: self._on_model_setting_changed("num_ctx"))
+        self.full_spin.valueChanged.connect(
+            lambda _v: self._on_model_setting_changed("num_predict"))
+        self.temp_full_spin.valueChanged.connect(
+            lambda _v: self._on_model_setting_changed("temp_full"))
+        self.temp_patch_spin.valueChanged.connect(
+            lambda _v: self._on_model_setting_changed("temp_patch"))
+        self.reset_profile_btn.clicked.connect(self._reset_model_panel)
         self.hybrid_check.toggled.connect(self._persist_choice)
         self.studio_check.toggled.connect(self._persist_choice)
         self.gemini_combo.currentTextChanged.connect(self._persist_choice)
@@ -2879,6 +2958,7 @@ class MainWindow(QMainWindow):
 
     def _restore(self) -> None:
         self._refresh_ollama_models()
+        self._load_model_panel()
         self.hybrid_check.blockSignals(True)
         self.hybrid_check.setChecked(self.settings.hybrid_fast_model)
         self.hybrid_check.blockSignals(False)
@@ -3003,6 +3083,83 @@ class MainWindow(QMainWindow):
         except OSError:
             pass
         self._sync_api_status()
+
+    # ----- panoul „Setări model" ---------------------------------------- #
+    def _panel_controls(self) -> list:
+        return [self.think_check, self.patch_spin, self.ctx_spin, self.full_spin,
+                self.temp_full_spin, self.temp_patch_spin]
+
+    def _load_model_panel(self) -> None:
+        """Reîncarcă panoul din profil + setările salvate ale modelului curent."""
+        model = self.ollama_combo.currentText().strip()
+        if not model:
+            self.model_panel.setEnabled(False)
+            return
+        self.model_panel.setEnabled(True)
+        base = profile_for(model)
+        overrides = self.settings.overrides_for(model)
+        eff = base.with_overrides(overrides)
+        for widget in self._panel_controls():
+            widget.blockSignals(True)
+        try:
+            self.think_check.setEnabled(supports_thinking(model))
+            self.think_check.setChecked(bool(eff.think))
+            if supports_thinking(model):
+                self.think_check.setToolTip(f"<qt>{SETTING_HELP['think']}</qt>")
+            else:
+                self.think_check.setToolTip(
+                    f"<qt>{SETTING_HELP['think']} Modelul curent nu are "
+                    "gândire internă, deci bifa e dezactivată.</qt>")
+            self.patch_spin.setValue(eff.patch_num_predict)
+            self.ctx_spin.setValue(eff.num_ctx)
+            self.full_spin.setValue(eff.num_predict)
+            self.temp_full_spin.setValue(eff.temp_full)
+            self.temp_patch_spin.setValue(eff.temp_patch)
+        finally:
+            for widget in self._panel_controls():
+                widget.blockSignals(False)
+        custom = " Ai setări proprii active pentru acest model." if overrides else ""
+        self.model_info_label.setText(
+            f"{eff.note} Valorile din profil sunt punctul de plecare; "
+            f"modificările tale se salvează per model și se aplică de la "
+            f"următorul apel.{custom}")
+
+    def _on_model_setting_changed(self, key: str) -> None:
+        """Salvează imediat setările panoului ca suprascrieri per model."""
+        model = self.ollama_combo.currentText().strip()
+        if not model:
+            return
+        base = profile_for(model)
+        values = {
+            "patch_num_predict": self.patch_spin.value(),
+            "num_ctx": self.ctx_spin.value(),
+            "num_predict": self.full_spin.value(),
+            "temp_full": round(self.temp_full_spin.value(), 2),
+            "temp_patch": round(self.temp_patch_spin.value(), 2),
+        }
+        overrides = {k: v for k, v in values.items() if v != getattr(base, k)}
+        if supports_thinking(model) and self.think_check.isChecked() != bool(base.think):
+            overrides["think"] = self.think_check.isChecked()
+        self.settings.set_overrides(model, overrides)
+        try:
+            self.settings.save()
+        except OSError:
+            pass
+        self.model_info_label.setText(SETTING_HELP[key])
+
+    def _reset_model_panel(self) -> None:
+        """Șterge setările utilizatorului pentru modelul curent (revino la profil)."""
+        model = self.ollama_combo.currentText().strip()
+        if not model:
+            return
+        self.settings.set_overrides(model, {})
+        try:
+            self.settings.save()
+        except OSError:
+            pass
+        self._load_model_panel()
+        self.model_info_label.setText(
+            f"Ai revenit la valorile profilului pentru {model}.")
 
     def _open_settings(self) -> None:
         SettingsDialog(self.settings, self).exec()
