@@ -81,6 +81,8 @@ class RemoteAPIServer(QObject):
         self._console_logs: deque[str] = deque(maxlen=80)
         self._server: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
+        # Ultima eroare de pornire (ex. port ocupat), pentru mesaje cinstite în UI.
+        self.last_error: str = ""
 
     # ----- actualizare stare din UI ---------------------------------------- #
     def update_status(self, **kwargs: Any) -> None:
@@ -111,9 +113,30 @@ class RemoteAPIServer(QObject):
             }
 
     # ----- pornire / oprire server ----------------------------------------- #
+    def is_running(self) -> bool:
+        """Adevărul serverului: obiectul există ȘI firul care servește cereri e viu.
+
+        Un obiect server rămas după moartea firului (ex. la trezirea din
+        repaus, după o resetare de rețea) nu înseamnă server pornit.
+        """
+        return (
+            self._server is not None
+            and self._thread is not None
+            and self._thread.is_alive()
+        )
+
     def start(self) -> bool:
-        if self._server is not None:
+        if self.is_running():
             return True
+        if self._server is not None:
+            # Server vechi cu fir mort: curățăm socketul înainte de rebind,
+            # altfel pornirea ar raporta „pornit" pe un server care nu răspunde.
+            try:
+                self._server.server_close()
+            except OSError:
+                pass
+            self._server = None
+            self._thread = None
         api = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -172,12 +195,14 @@ class RemoteAPIServer(QObject):
 
         try:
             self._server = ThreadingHTTPServer(("0.0.0.0", self.port), Handler)
-        except OSError:
+        except OSError as exc:
             self._server = None
+            self.last_error = f"portul {self.port} nu a putut fi deschis ({exc.strerror or exc})"
             return False
 
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
+        self.last_error = ""
         return True
 
     def stop(self) -> None:
