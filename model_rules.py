@@ -166,12 +166,14 @@ def profile_for(model: str) -> ModelProfile:
 
     if "gpt-oss" in name:
         return ModelProfile(
-            family="gpt-oss", think=False,
+            family="gpt-oss", think=True,
             temp_full=0.2, temp_patch=QWEN_TEMP_PATCH,
-            num_ctx=QWEN_NUM_CTX, num_predict=QWEN_NUM_PREDICT,
-            patch_num_ctx=QWEN_PATCH_NUM_CTX, patch_num_predict=1600,
-            note="Model cu gândire internă: o oprim ca bugetul patch-ului "
-                 "să rămână pentru cod; patch-ul primește mai mult spațiu.",
+            num_ctx=16384, num_predict=6144,
+            patch_num_ctx=8192, patch_num_predict=2800,
+            note="Model cu gândire internă pornită: își verifică singur "
+                 "cerințele înainte să scrie; bugetele sunt mărite ca "
+                 "gândirea să nu mănânce codul (patch 2800, context 16K). "
+                 "Mai lent, dar mai atent — corectitudinea bate viteza.",
         )
     if "qwen3-coder" in name:
         return ModelProfile(
