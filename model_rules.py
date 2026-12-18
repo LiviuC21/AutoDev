@@ -1,0 +1,213 @@
+"""model_rules.py — contractul fabricii cu ORICE model local de cod.
+
+Ideea (Liviu, 2026-12-18): indiferent ce model AI punem în fabrică, el
+trebuie să urmeze aceleași reguli. Fișierul ăsta e sursa unică pentru:
+
+1. **Regulile universale** — fragmentele de text din prompturile de sistem
+   pe care le primește orice model: contractul se respectă exact, nu se
+   inventează API-uri între fișiere, fișierele lipsă se cer prin cifră
+   (NEED_FILE), comentariile se scriu în română, ieșirea e doar cod sau
+   doar patch-uri SEARCH/REPLACE. Prompturile din agents.py se compun din
+   fragmentele de aici, ca o regulă schimbată într-un loc să se schimbe
+   peste tot, pentru toate modelele și toate modurile.
+
+2. **Profilul de rulare per familie de model** — cum vorbește fabrica cu
+   modelul: gândirea internă oprită la modelele cu „thinking" (altfel
+   tokenii de gândire mănâncă bugetul patch-ului și încercările pică
+   trunchiate), temperaturi și bugete de tokeni potrivite familiei.
+   Modelul ales de utilizator din interfață rămâne respectat; profilul
+   doar adaptează parametrii de apel, nu schimbă modelul.
+
+Model necunoscut → profilul implicit (valorile istorice ale fabricii,
+calibrate pe qwen2.5-coder). Dacă Ollama refuză parametrul `think`
+pentru un model, agents.py reîncearcă o dată fără el.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Optional
+
+from config import (
+    QWEN_NUM_CTX,
+    QWEN_NUM_PREDICT,
+    QWEN_PATCH_NUM_CTX,
+    QWEN_PATCH_NUM_PREDICT,
+    QWEN_TEMP_FULL,
+    QWEN_TEMP_PATCH,
+)
+
+# --------------------------------------------------------------------------- #
+# 1. Reguli universale (aceleași pentru orice model și orice mod)
+# --------------------------------------------------------------------------- #
+
+RULE_NO_INVENTED_APIS = (
+    "- Use ONLY names, classes, functions, and signatures that appear in the "
+    "contract, the provided context, or the peer signatures. Never invent "
+    "cross-file APIs."
+)
+
+RULE_ROMANIAN_COMMENTS = (
+    "- Write comments and docstrings in Romanian; keep identifiers in English."
+)
+
+RULE_ASK_GEMINI = (
+    "- If the contract itself is ambiguous and no file can resolve it, "
+    "output ONLY:\n"
+    "ASK_GEMINI: <one precise question>"
+)
+
+RULE_PATCH_FORMAT = (
+    "- Output ONLY SEARCH/REPLACE blocks in this exact format:\n"
+    "<<<<<<< SEARCH\n"
+    "<exact existing lines, starting at line start, preserving indentation>\n"
+    "=======\n"
+    "<replacement lines>\n"
+    ">>>>>>> REPLACE"
+)
+
+RULE_PATCH_EXACT = (
+    "- SEARCH blocks must be unique, copied exactly from the current file "
+    "(including indentation), and start at the beginning of a line. Keep "
+    "each SEARCH block as small as possible while staying unique."
+)
+
+RULE_NO_EXPLANATIONS = "- No explanations, no markdown prose outside the code block."
+
+
+def rule_need_file(before: str) -> str:
+    """Blocul NEED_FILE canonic; `before` = ce urmează după cereri (code/patch/XML)."""
+    return (
+        "- If a required file or symbol is truly missing from the context, "
+        "request it BY ITS NUMBER from the project file index in the prompt, "
+        "outputting ONLY lines like:\n"
+        "NEED_FILE: 3\n"
+        "- You may also request a single symbol from a numbered file:\n"
+        "NEED_FILE: 3:SymbolName\n"
+        "- A real relative path also works (e.g. "
+        "NEED_FILE: gradle/libs.versions.toml:libs), but the NUMBER is "
+        "preferred — never invent paths.\n"
+        "- Use at most 4 such request lines. Do NOT ask for files already "
+        f"provided. Put NEED_FILE lines FIRST, before any {before}."
+    )
+
+
+#: Toate regulile universale, pentru documentare și teste.
+FACTORY_RULES: dict[str, str] = {
+    "no_invented_apis": RULE_NO_INVENTED_APIS,
+    "romanian_comments": RULE_ROMANIAN_COMMENTS,
+    "ask_gemini": RULE_ASK_GEMINI,
+    "patch_format": RULE_PATCH_FORMAT,
+    "patch_exact": RULE_PATCH_EXACT,
+    "no_explanations": RULE_NO_EXPLANATIONS,
+    "need_file": rule_need_file("code"),
+}
+
+
+def universal_rules_text() -> str:
+    """Regulile universale ca text unic (pentru documentare/interfață)."""
+    return "\n".join(FACTORY_RULES.values())
+
+
+# --------------------------------------------------------------------------- #
+# 2. Profilul de rulare per familie de model
+# --------------------------------------------------------------------------- #
+
+@dataclass(frozen=True)
+class ModelProfile:
+    """Cum apelează fabrica un model: gândire, temperaturi, bugete.
+
+    `think=None` înseamnă „nu trimite parametrul" (modele fără gândire
+    internă sau necunoscute); `think=False` oprește gândirea la modelele
+    care o au, ca bugetul de tokeni să rămână pentru cod.
+    """
+
+    family: str
+    think: Optional[bool]
+    temp_full: float
+    temp_patch: float
+    num_ctx: int
+    num_predict: int
+    patch_num_ctx: int
+    patch_num_predict: int
+    note: str  # explicație scurtă în română, pentru jurnal
+
+    def mode_kwargs(self, is_patch: bool) -> dict:
+        if is_patch:
+            return {"temperature": self.temp_patch, "num_ctx": self.patch_num_ctx,
+                    "num_predict": self.patch_num_predict}
+        return {"temperature": self.temp_full, "num_ctx": self.num_ctx,
+                "num_predict": self.num_predict}
+
+    def describe(self, model: str) -> str:
+        think_txt = {False: "gândire oprită", True: "gândire pornită",
+                     None: "fără parametru de gândire"}[self.think]
+        return (f"🧭 Profil model {model}: {think_txt}, "
+                f"temperatură {self.temp_full}/{self.temp_patch}, "
+                f"patch {self.patch_num_predict} tokeni. {self.note}")
+
+
+def _default_profile(family: str = "implicit", note: str = "") -> ModelProfile:
+    return ModelProfile(
+        family=family,
+        think=None,
+        temp_full=QWEN_TEMP_FULL,
+        temp_patch=QWEN_TEMP_PATCH,
+        num_ctx=QWEN_NUM_CTX,
+        num_predict=QWEN_NUM_PREDICT,
+        patch_num_ctx=QWEN_PATCH_NUM_CTX,
+        patch_num_predict=QWEN_PATCH_NUM_PREDICT,
+        note=note or "Valorile istorice ale fabricii, calibrate pe qwen2.5-coder.",
+    )
+
+
+def profile_for(model: str) -> ModelProfile:
+    """Profilul pentru un nume de model Ollama (ex. „gpt-oss:20b")."""
+    name = (model or "").lower()
+
+    if "gpt-oss" in name:
+        return ModelProfile(
+            family="gpt-oss", think=False,
+            temp_full=0.2, temp_patch=QWEN_TEMP_PATCH,
+            num_ctx=QWEN_NUM_CTX, num_predict=QWEN_NUM_PREDICT,
+            patch_num_ctx=QWEN_PATCH_NUM_CTX, patch_num_predict=1600,
+            note="Model cu gândire internă: o oprim ca bugetul patch-ului "
+                 "să rămână pentru cod; patch-ul primește mai mult spațiu.",
+        )
+    if "qwen3-coder" in name:
+        return ModelProfile(
+            family="qwen3-coder", think=False,
+            temp_full=QWEN_TEMP_FULL, temp_patch=QWEN_TEMP_PATCH,
+            num_ctx=QWEN_NUM_CTX, num_predict=QWEN_NUM_PREDICT,
+            patch_num_ctx=QWEN_PATCH_NUM_CTX, patch_num_predict=1400,
+            note="Coder MoE rapid; gândirea oprită, buget de patch ușor mărit.",
+        )
+    if "qwen3" in name:
+        return ModelProfile(
+            family="qwen3", think=False,
+            temp_full=0.2, temp_patch=QWEN_TEMP_PATCH,
+            num_ctx=QWEN_NUM_CTX, num_predict=QWEN_NUM_PREDICT,
+            patch_num_ctx=QWEN_PATCH_NUM_CTX, patch_num_predict=1400,
+            note="Model hibrid cu gândire: o oprim pentru scrierea de cod.",
+        )
+    if "deepseek-r1" in name or "qwq" in name:
+        return ModelProfile(
+            family="reasoning", think=False,
+            temp_full=0.2, temp_patch=0.1,
+            num_ctx=QWEN_NUM_CTX, num_predict=QWEN_NUM_PREDICT,
+            patch_num_ctx=QWEN_PATCH_NUM_CTX, patch_num_predict=2000,
+            note="Model de raționament: gândire oprită și buget de patch "
+                 "mărit, ca răspunsurile lungi să nu se trunchieze.",
+        )
+    if "qwen2.5-coder" in name or "qwen2.5" in name:
+        return _default_profile(
+            family="qwen2.5-coder",
+            note="Profilul calibrat al fabricii (comportament neschimbat).")
+    if "devstral" in name:
+        return _default_profile(
+            family="devstral",
+            note="Coder dens fără gândire internă; valorile fabricii.")
+    if "deepseek-coder" in name:
+        return _default_profile(
+            family="deepseek-coder",
+            note="Coder MoE fără gândire internă; valorile fabricii.")
+    return _default_profile()
