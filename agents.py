@@ -1460,6 +1460,68 @@ def _find_lines_tolerant(orig_lines: list[str], search_lines: list[str]) -> Opti
     return None
 
 
+# gpt-oss scrie uneori doar „@@" fără numere de linii; acceptăm ambele forme.
+_DIFF_HUNK_RE = re.compile(r"^@@(?:[ \t].*)?$", re.M)
+
+def _diff_to_patches(raw: str) -> list[tuple[str, str]]:
+    """Traduce un răspuns în format unified diff în perechi SEARCH/REPLACE.
+
+    Unele modele (gpt-oss) răspund la editări cu diff-uri (`@@`, linii +/-)
+    în loc de blocuri SEARCH/REPLACE. Fiecare hunk devine o pereche:
+    SEARCH = liniile de context + liniile `-`, REPLACE = context + `+`.
+    Perechile trec apoi prin aceeași aplicare tolerantă ca patch-urile
+    native, deci siguranța (potrivire unică, fără ștergeri masive) rămâne.
+    """
+    text = raw.replace("\r\n", "\n")
+    if "```" in text:
+        blocks = _FENCE_RE.findall(text)
+        diff_blocks = [b for b in blocks if _DIFF_HUNK_RE.search(b)]
+        if diff_blocks:
+            # Modelul poate trimite mai multe blocuri ```diff (câte unul per
+            # simbol); le lipim pe toate, nu doar pe cel mai mare.
+            text = "\n".join(diff_blocks)
+    if not _DIFF_HUNK_RE.search(text):
+        return []
+    patches: list[tuple[str, str]] = []
+    search_lines: list[str] = []
+    replace_lines: list[str] = []
+    in_hunk = False
+
+    def flush() -> None:
+        if search_lines or replace_lines:
+            search = "\n".join(search_lines)
+            replace = "\n".join(replace_lines)
+            if search.strip() and search != replace:
+                patches.append((search, replace))
+
+    for line in text.split("\n"):
+        if _DIFF_HUNK_RE.match(line):
+            flush()
+            search_lines, replace_lines = [], []
+            in_hunk = True
+            continue
+        if not in_hunk:
+            continue  # antete ---/+++ și proză înainte de primul hunk
+        if line.startswith("\\"):
+            continue  # „\ No newline at end of file"
+        if line.startswith("+") and not line.startswith("+++"):
+            replace_lines.append(line[1:])
+        elif line.startswith("-") and not line.startswith("---"):
+            search_lines.append(line[1:])
+        elif line.startswith(" "):
+            search_lines.append(line[1:])
+            replace_lines.append(line[1:])
+        elif line == "":
+            search_lines.append("")
+            replace_lines.append("")
+        else:
+            # Linie străină de diff: hunk-ul s-a terminat.
+            flush()
+            search_lines, replace_lines = [], []
+            in_hunk = False
+    flush()
+    return list(dict.fromkeys(patches))
+
 def apply_patches(original: str, raw: str, rel: str = "") -> str:
     norm_raw = raw.replace("\r\n", "\n")
     patches = list(dict.fromkeys(_PATCH_RE.findall(norm_raw)))  # dedup bucla
@@ -1467,7 +1529,11 @@ def apply_patches(original: str, raw: str, rel: str = "") -> str:
         # Markere de patch prezente dar neparsabile: patch malformat, nu cădem tăcut pe extract_code.
         if any(m in norm_raw for m in ("<<<<<<< SEARCH", ">>>>>>> REPLACE", "=======")):
             raise PatchError("markere SEARCH/REPLACE malformate sau incomplete")
-        return extract_code(raw, rel)
+        # Dialect diff (gpt-oss): traducem hunk-urile în SEARCH/REPLACE și
+        # le aplicăm prin aceeași cale tolerantă; fără hunk-uri, cod complet.
+        patches = _diff_to_patches(norm_raw)
+        if not patches:
+            return extract_code(raw, rel)
 
     updated = original.replace("\r\n", "\n")
     for i, (search_block, replace_block) in enumerate(patches, 1):
