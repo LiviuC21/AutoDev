@@ -2866,6 +2866,12 @@ class MainWindow(QMainWindow):
         self.api_status_timer = QTimer(self)
         self.api_status_timer.timeout.connect(self._tick_api_status)
         self.api_status_timer.start(2000)
+        # Sănătatea serverului API: bifa arată intenția utilizatorului, iar
+        # tick-ul verifică adevărul serverului și repornește vizibil dacă a
+        # căzut (ex. după trezirea laptopului din repaus). Fără debifări tăcute.
+        self._api_wanted = False
+        self._api_last_restart_try = 0.0
+        self._api_down = False
         self.attach_button.clicked.connect(self._attach_files)
         self.clear_attach_btn.clicked.connect(self._clear_attachments)
         self.export_button.clicked.connect(self._export_exe)
@@ -3225,6 +3231,7 @@ class MainWindow(QMainWindow):
         """Tick la 2 s: butonul Continuă + statusul serverului rămân proaspete."""
         self._update_resume_button()
         self._maybe_consume_queued_resume()
+        self._sync_api_health()
 
     def _maybe_consume_queued_resume(self) -> None:
         """Pornește reluarea pusă în coadă, o singură dată, când workerul e liber."""
@@ -3330,16 +3337,68 @@ class MainWindow(QMainWindow):
         self._start_pipeline("audit", "Audit complet al tuturor fișierelor din proiect.", project_type)
 
     def _toggle_api(self, enabled: bool) -> None:
+        self._api_wanted = enabled
         if enabled:
             if self.remote_api.start():
+                self._api_down = False
                 self._on_console("📡 Server API pornit pe portul 8765 (accesibil prin Tailscale).")
                 self._sync_api_status()
             else:
-                self.api_check.setChecked(False)
-                self._on_console("✘ Nu am putut porni serverul API pe portul 8765 (port ocupat?).")
+                # Bifa rămâne bifată: arată intenția, iar eroarea se vede în
+                # consolă. Tick-ul reîncearcă automat la fiecare 30 s până
+                # reușește sau până debifezi tu.
+                self._api_down = True
+                self._api_last_restart_try = time.monotonic()
+                reason = getattr(self.remote_api, "last_error", "") or "port ocupat?"
+                self._on_console(
+                    f"✘ Nu am putut porni serverul API pe portul 8765 ({reason}). "
+                    "Reîncerc automat la fiecare 30 s; debifează API ca să oprești reîncercările."
+                )
         else:
+            self._api_down = False
             self.remote_api.stop()
             self._on_console("📡 Server API oprit.")
+        self._refresh_api_tooltip()
+
+    def _refresh_api_tooltip(self) -> None:
+        if not self._api_wanted:
+            self.api_check.setToolTip("Pornește serverul API pentru telecomanda Android (Tailscale)")
+        elif self.remote_api.is_running():
+            self.api_check.setToolTip("Server API pornit pe portul 8765 — telecomanda răspunde")
+        else:
+            self.api_check.setToolTip("Server API căzut — reîncerc automat la fiecare 30 s")
+
+    def _sync_api_health(self) -> None:
+        """Tick 2 s: dacă API e dorit dar serverul a căzut, repornește vizibil.
+
+        Repornirile sunt limitate la una la 30 s, fiecare cu linie în consolă,
+        ca trezirea din repaus sau o cădere de rețea să nu lase telecomanda
+        moartă în tăcere și nici să nu umple consola.
+        """
+        if not self._api_wanted:
+            return
+        if self.remote_api.is_running():
+            if self._api_down:
+                self._api_down = False
+                self._on_console("📡 Server API repornit — telecomanda răspunde din nou.")
+                self._sync_api_status()
+                self._refresh_api_tooltip()
+            return
+        now = time.monotonic()
+        if now - self._api_last_restart_try < 30:
+            return
+        self._api_last_restart_try = now
+        if not self._api_down:
+            self._api_down = True
+            self._on_console("⚠ Serverul API nu mai răspunde — încerc repornirea.")
+        if self.remote_api.start():
+            self._api_down = False
+            self._on_console("📡 Server API repornit — telecomanda răspunde din nou.")
+            self._sync_api_status()
+        else:
+            reason = getattr(self.remote_api, "last_error", "") or "port ocupat?"
+            self._on_console(f"✘ Repornirea API a eșuat ({reason}). Reîncerc peste 30 s.")
+        self._refresh_api_tooltip()
 
     def _sync_api_status(self) -> None:
         project_dir = self.dir_edit.text().strip()
