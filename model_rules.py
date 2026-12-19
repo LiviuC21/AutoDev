@@ -310,7 +310,7 @@ def profile_for(model: str) -> ModelProfile:
             patch_num_ctx=8192, patch_num_predict=2800,
             note="Model cu gândire internă pornită: își verifică singur "
                  "cerințele înainte să scrie; bugetele sunt mărite ca "
-                 "gândirea să nu mănânce codul (patch 2800, context 16K). "
+                 "gândirea să nu mănânce codul. "
                  "Mai lent, dar mai atent — corectitudinea bate viteza.",
         )
     if "qwen3-coder" in name:
