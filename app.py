@@ -316,9 +316,20 @@ def _base_invalid_reason(rel: str, code: Optional[str]) -> Optional[str]:
 
 
 def _is_loop_or_truncation(text: str) -> bool:
-    """Eșec de generare de tip buclă repetitivă / trunchiere (după mesajul de eroare)."""
+    """Eșec de generare de tip buclă repetitivă / trunchiere / răspuns gol (după mesajul de eroare)."""
     lowered = (text or "").lower()
-    return "bucl" in lowered or "trunch" in lowered or "loop" in lowered or "truncat" in lowered
+    return ("bucl" in lowered or "trunch" in lowered or "loop" in lowered
+            or "truncat" in lowered or "răspuns gol" in lowered
+            or "raspuns gol" in lowered or "schelet gol" in lowered
+            or "empty response" in lowered)
+
+
+def _is_truncation_or_empty(text: str) -> bool:
+    """Eșec de buget (trunchiere sau răspuns gol), fără bucla repetitivă."""
+    lowered = (text or "").lower()
+    return ("trunch" in lowered or "truncat" in lowered
+            or "răspuns gol" in lowered or "raspuns gol" in lowered
+            or "schelet gol" in lowered or "empty response" in lowered)
 
 
 def _is_android_layout(rel: str) -> bool:
@@ -491,6 +502,111 @@ def _missing_exports(rel: str, code: str, contract: Optional[dict]) -> list[str]
         return []
     defined = _defined_symbol_names(rel, code)
     return [str(e) for e in exports if _symbol_name_from_export(str(e)) not in defined]
+
+
+# Metode moștenite/convenționale care nu apar în semnăturile fișierului vecin,
+# dar există legitim (Object, scope functions Kotlin, Adapter/Activity Android,
+# convenții de operatori) — verificarea între fișiere nu le semnalează.
+_CROSSFILE_COMMON_METHODS = {
+    "toString", "equals", "hashCode", "copy", "clone", "let", "run", "apply",
+    "also", "with", "invoke", "get", "set", "iterator", "contains", "plus",
+    "minus", "times", "div", "rem", "compareTo", "toInt", "toLong", "toDouble",
+    "toFloat", "toBoolean", "isEmpty", "isNotEmpty", "size", "length",
+    "notifyDataSetChanged", "notifyItemInserted", "notifyItemRemoved",
+    "notifyItemChanged", "notifyItemMoved", "setContentView", "findViewById",
+    "startActivity", "finish", "getString", "getResources", "requireContext",
+    "requireActivity", "getContext", "getActivity", "observe", "postValue",
+    "setValue", "getValue", "addObserver", "removeObserver", "onCreate",
+    "onDestroy", "onResume", "onPause", "onStart", "onStop",
+}
+
+
+def _cross_file_call_problems(project_dir: str, rel: str,
+                              code: str) -> tuple[list[str], list[str]]:
+    """Verificare programatică între fișiere: chemări `Vecin.metodă()` inexistente.
+
+    Cercul contract↔realitate (WizMusic, 2026-12-19): contractul cerea
+    `YtdlManager.downloadSong`, fișierul reparat avea alt nume, modelul
+    asculta contractul, reviewer-ul asculta fișierul — 5 încercări arse.
+    Verificarea asta rupe cercul determinist, fără Gemini: extrage
+    metodele reale din fișierele vecine de pe disc și semnalează chemările
+    către metode absente, numind metodele reale disponibile. Nu semnalează
+    metode definite oriunde în proiect (extensii), metode moștenite comune
+    sau receptori care nu sunt clase/module ale proiectului.
+    Întoarce (probleme, fișierele vecine implicate)."""
+    suffix = Path(rel).suffix.lower()
+    if suffix not in (".kt", ".java", ".py", ".js", ".ts", ".cpp", ".cc", ".cxx"):
+        return [], []
+    peers: dict[str, dict] = {}  # cheie: nume clasă/modul, minuscule
+    # Metode definite oriunde în proiect (inclusiv extensii Kotlin din
+    # fișierul candidat: `fun Vecin.metodă(...)`) nu se semnalează.
+    global_defined: set[str] = set()
+    for sig in _extract_signatures(rel, code):
+        ext = re.search(r"\bfun\s+(?:[\w<>]+\.)(\w+)\s*\(", sig)
+        if ext:
+            global_defined.add(ext.group(1))
+    for peer_rel in list_project_files(project_dir, limit=300):
+        if peer_rel == rel or Path(peer_rel).suffix.lower() not in (
+                ".kt", ".java", ".py", ".js", ".ts", ".cpp", ".cc", ".cxx", ".h", ".hpp"):
+            continue
+        try:
+            path = safe_join(project_dir, peer_rel)
+            if not path.is_file() or path.stat().st_size > MAX_MAP_FILE_BYTES:
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            continue
+        defined = _defined_symbol_names(peer_rel, text)
+        global_defined |= defined
+        methods: dict[str, str] = {}
+        class_names: list[str] = []
+        for sig in _extract_signatures(peer_rel, text):
+            m = re.search(r"(?:class|interface|object|struct|enum)\s+(\w+)", sig)
+            if m:
+                class_names.append(m.group(1))
+            fn = re.search(r"\b([A-Za-z_]\w*)\s*\(", sig)
+            if fn and fn.group(1) not in class_names:
+                methods.setdefault(fn.group(1), sig)
+        if not methods:
+            continue
+        entry = {"rel": peer_rel, "methods": methods}
+        for name in class_names + [Path(peer_rel).stem]:
+            peers.setdefault(name.lower(), {**entry, "display": name})
+
+    # Fără șiruri de caractere și comentarii: chemările din text nu contează.
+    scrubbed = re.sub(r'"""[\s\S]*?"""', '""', code)
+    scrubbed = re.sub(r'"(?:\\.|[^"\\])*"', '""', scrubbed)
+    scrubbed = re.sub(r"'(?:\\.|[^'\\])*'", "''", scrubbed)
+    scrubbed = re.sub(r"//[^\n]*", "", scrubbed)
+    scrubbed = re.sub(r"/\*[\s\S]*?\*/", "", scrubbed)
+
+    problems: list[str] = []
+    peer_rels: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    for receiver, method in re.findall(
+            r"(?<![\w.])([A-Za-z_]\w*)\s*\.\s*([A-Za-z_]\w*)\s*\(", scrubbed):
+        if receiver in ("this", "super", "self", "cls"):
+            continue
+        peer = peers.get(receiver.lower())
+        if peer is None:
+            continue
+        if (method in peer["methods"] or method in global_defined
+                or method in _CROSSFILE_COMMON_METHODS
+                or re.fullmatch(r"component\d+", method)):
+            continue
+        key = (peer["rel"], method)
+        if key in seen:
+            continue
+        seen.add(key)
+        real = ", ".join(list(peer["methods"].values())[:12])
+        problems.append(
+            f"[cross-file] {peer['display']}.{method}() does not exist in "
+            f"{peer['rel']}. Real methods there: {real}. Use a real method "
+            f"that fulfills the intent, or stub the logic without referencing "
+            f"the absent name. Do NOT call {method}.")
+        if peer["rel"] not in peer_rels:
+            peer_rels.append(peer["rel"])
+    return problems[:5], peer_rels
 
 
 def _increment_progress(rel: str, code: str, contract: Optional[dict],
@@ -723,14 +839,41 @@ def build_project_map(project_dir: str, exclude: Optional[set[str]] = None, budg
 
 
 def _module_candidates_for_import(project_dir: Path, module: str) -> list[str]:
-    """Fișierele locale candidate pentru un import `a.b.C` (încearcă tulpinile descrescător)."""
+    """Fișierele locale candidate pentru un import `a.b.C` (încearcă tulpinile descrescător).
+
+    Pe lângă rădăcina proiectului, caută și în rădăcinile de surse
+    Android/Java (`app/src/main/java`, `src/main/kotlin`, ...): un import
+    `com.exemplu.data.YtdlManager` trăiește în
+    `app/src/main/java/com/exemplu/data/YtdlManager.kt`, nu în rădăcină.
+    Fără rădăcinile astea, dependența nu intra în context și modelul
+    ghicea semnăturile fișierului vecin din contract."""
     parts = [p for p in module.split(".") if p]
     candidates: list[str] = []
+    roots = ("", "app/src/main/java/", "app/src/main/kotlin/",
+             "src/main/java/", "src/main/kotlin/", "src/")
     for end in range(len(parts), 0, -1):
         stem = "/".join(parts[:end])
-        for cand in (f"{stem}.py", f"{stem}/__init__.py", f"{stem}.kt", f"{stem}.java"):
-            if (project_dir / cand).is_file() and cand not in candidates:
-                candidates.append(cand)
+        for root_prefix in roots:
+            for cand in (f"{root_prefix}{stem}.py", f"{root_prefix}{stem}/__init__.py",
+                         f"{root_prefix}{stem}.kt", f"{root_prefix}{stem}.java"):
+                if (project_dir / cand).is_file() and cand not in candidates:
+                    candidates.append(cand)
+    if not candidates and parts:
+        # Ultima plasă: fișier al cărui drum se termină cu tulpina pachetului
+        # (ex. module cu rădăcină de surse nestandard).
+        leaf = parts[-1]
+        for path in project_dir.rglob(f"{leaf}.kt"):
+            rel = path.relative_to(project_dir).as_posix()
+            if any(part in IGNORED_DIRS for part in path.parts):
+                continue
+            if rel.endswith("/".join(parts) + ".kt") and rel not in candidates:
+                candidates.append(rel)
+        for path in project_dir.rglob(f"{leaf}.java"):
+            rel = path.relative_to(project_dir).as_posix()
+            if any(part in IGNORED_DIRS for part in path.parts):
+                continue
+            if rel.endswith("/".join(parts) + ".java") and rel not in candidates:
+                candidates.append(rel)
     return candidates
 
 
@@ -1520,6 +1663,9 @@ class PipelineWorker(QThread):
         patch_loop_failures = 0
         contract = load_step_contract(self.project_dir, rel) or step.get("contract")
         deps = step.get("depends_on", [])
+        # Vecini descoperiți de verificarea între fișiere: intră forțat în
+        # context la încercarea următoare, cu semnăturile lor reale.
+        extra_deps: list[str] = []
         # Fișierele vecine nu se schimbă în timpul producerii acestui fișier: hărțile se calculează o dată.
         pmap = build_project_map(self.project_dir, exclude={rel, *deps})
         peer_sigs = build_project_map(self.project_dir, exclude={rel})
@@ -1611,7 +1757,7 @@ class PipelineWorker(QThread):
                         project_files=self._index_paths(),
                         # Sonda de dependențe folosește și baza invalidă (referințele @color etc.),
                         # chiar dacă generarea pornește de la zero.
-                        context=self._context_for(rel, deps, probe_text=current_base or (initial_code or "")),
+                        context=self._context_for(rel, list(deps) + extra_deps, probe_text=current_base or (initial_code or "")),
                         project_map=pmap,
                         on_need_file=self._read_requested_file,
                         on_ask_gemini=lambda q: self._ask_gemini_hint(rel, q, step["requirements"]),
@@ -1646,6 +1792,7 @@ class PipelineWorker(QThread):
                             feedback or "Previous attempt produced identical code.",
                             self.project_type,
                             self.cancel,
+                            peer_signatures=peer_sigs,
                         )
                         # Gemini poate răspunde cu plic JSON (content complet) sau patch clasic.
                         # Doar plicul JSON se transformă în rescriere completă exactă; patch-ul
@@ -1704,13 +1851,13 @@ class PipelineWorker(QThread):
                                 "\nRewrite the COMPLETE file from scratch; "
                                 "do NOT output SEARCH/REPLACE blocks."
                             )
-                    # Fallback incremental: o scriere completă trunchiată (după
-                    # scara anti-trunchiere din generate) nu se mai repetă ca
-                    # scriere completă — următoarea încercare asamblează
-                    # fișierul incremental (schelet + simboluri), unde fiecare
-                    # apel e mic și bugetul se resetează per simbol.
+                    # Fallback incremental: o scriere completă eșuată pe buget
+                    # (trunchiere sau răspuns gol, după scara din generate) nu
+                    # se mai repetă ca scriere completă — următoarea încercare
+                    # asamblează fișierul incremental (schelet + simboluri),
+                    # unde fiecare apel e mic și bugetul se resetează per simbol.
                     if (not attempt_patch_mode and not incremental_tried
-                            and "trunch" in str(exc).lower()
+                            and _is_truncation_or_empty(str(exc))
                             and attempt < MAX_ATTEMPTS
                             and (Path(rel).suffix.lower() in INCREMENTAL_SUFFIXES
                                  or _is_android_layout(rel))):
@@ -1776,6 +1923,44 @@ class PipelineWorker(QThread):
             result = validate_file(self.project_type, self.project_dir, rel,
                                    self.session.entry_file, self.console.emit, self.cancel)
             self.console.emit(f"{'✔' if result.ok else '✘'} {result.summary}")
+
+            # Verificare între fișiere, deterministă, înainte de review:
+            # chemările către metode vecine inexistente se prind din
+            # semnăturile reale de pe disc, cu metodele reale numite în
+            # feedback — fără o rundă Gemini și fără cercul contract↔realitate.
+            cross_problems, cross_peers = _cross_file_call_problems(
+                self.project_dir, rel, code)
+            if cross_problems:
+                for peer_rel in cross_peers:
+                    if peer_rel not in extra_deps:
+                        extra_deps.append(peer_rel)
+                self.console.emit(
+                    f"✘ Verificare între fișiere: {len(cross_problems)} chemare(i) "
+                    "către metode vecine inexistente.")
+                score = _compute_attempt_score(True, result.ok, "REFA", cross_problems)
+                rec = AttemptRecord(
+                    attempt=attempt, code=code, sanity_ok=True,
+                    syntax_ok=result.ok, verdict="REFA", score=score,
+                    unmet_issues=cross_problems,
+                    raw_notes=_build_clean_retry_feedback(cross_problems, ""),
+                )
+                _record_attempt_artifact(
+                    self.project_dir, rel, attempt, code, "crossfile_refa",
+                    rec.raw_notes, score)
+                if best_record is None or score >= best_record.score:
+                    best_record = rec
+                else:
+                    atomic_write_verified(target, best_record.code)
+                    self.console.emit(
+                        f"↩ Versiunea #{attempt} (scor {score}) este mai slabă decât #{best_record.attempt} "
+                        f"(scor {best_record.score}); am restaurat #{best_record.attempt}."
+                    )
+                _update_attempt_journal(self.project_dir, rel, rec, best_record)
+                self.agent_log.emit(
+                    f"Verdict {rel}: REFA (scor {score})\n{rec.raw_notes}", "warn")
+                rejection_reasons.extend(cross_problems)
+                feedback = _build_clean_retry_feedback(cross_problems, "")
+                continue
 
             self._check()
             self.agent_log.emit(f"🔍 Gemini face review la {rel}…", "info")
@@ -1849,6 +2034,17 @@ class PipelineWorker(QThread):
                 self.agent_log.emit(f"⚠ {rel}: nicio versiune validă generată în {MAX_ATTEMPTS} încercări.", "err")
             return False
 
+        # Escaladarea finală se încearcă o dată și când există o versiune
+        # REFA bună (ex. scor 80, o nepotrivire între fișiere): corecția de
+        # referință Gemini primește motivele + semnăturile reale ale
+        # vecinilor și poate rupe cercul pe care încercările locale nu l-au
+        # rupt. Dacă nici ea nu convinge review-ul, cea mai bună versiune
+        # locală rămâne pe disc (nu starea inițială).
+        if not escalated and self._escalate_no_valid_version(
+            step, target, best_record, initial_code, rejection_reasons, contract, peer_sigs
+        ):
+            return True
+
         if best_record and best_record.attempt > 0:
             atomic_write_verified(target, best_record.code)
             self.agent_log.emit(
@@ -1857,12 +2053,6 @@ class PipelineWorker(QThread):
                 "err",
             )
         else:
-            # Nicio versiune validă de la Qwen: o ultimă șansă prin escaladare la Gemini
-            # (corecția de referință e aplicată direct, validată și review-uită ca o încercare normală).
-            if not escalated and self._escalate_no_valid_version(
-                step, target, best_record, initial_code, rejection_reasons, contract, peer_sigs
-            ):
-                return True
             self.agent_log.emit(f"⚠ {rel}: nicio versiune validă generată în {MAX_ATTEMPTS} încercări.", "err")
         return False
 
@@ -1871,12 +2061,13 @@ class PipelineWorker(QThread):
                                    initial_code: Optional[str],
                                    rejection_reasons: list[str],
                                    contract: Optional[dict], peer_sigs: str) -> bool:
-        """Escaladare finală când Qwen nu a produs nicio versiune validă în MAX_ATTEMPTS încercări.
+        """Escaladare finală când încercările locale nu au produs o versiune OK.
 
-        Cere lui Gemini o corecție de referință (contract + ultimele motive de respingere),
-        o aplică (patch peste codul de bază, altfel cod complet), o validează și o trece
-        prin review ca pe o încercare normală. Întoarce True doar dacă verdictul e OK;
-        altfel restaurează starea inițială (nu se salvează gunoi).
+        Cere lui Gemini o corecție de referință (contract + ultimele motive de respingere
+        + semnăturile reale ale vecinilor), o aplică (patch peste codul de bază, altfel
+        cod complet), o validează și o trece prin review ca pe o încercare normală.
+        Întoarce True doar dacă verdictul e OK; altfel restaurează cea mai bună
+        versiune existentă (nu se salvează gunoi).
         """
         rel = step["path"]
         architect = self.session.architect
@@ -1898,13 +2089,13 @@ class PipelineWorker(QThread):
             requirements = f"{requirements}\n\n{contract_text}"
 
         self.agent_log.emit(
-            f"🆘 Escaladare la Gemini pentru {rel} (nicio versiune validă de la Qwen în {MAX_ATTEMPTS} încercări)…",
+            f"🆘 Escaladare la Gemini pentru {rel} (încercările locale nu au produs o versiune OK)…",
             "warn",
         )
         try:
             ref_fix = architect.escalate_fix(
                 rel, step["description"], requirements, base_code, issues,
-                self.project_type, self.cancel,
+                self.project_type, self.cancel, peer_signatures=peer_sigs,
             )
         except Cancelled:
             raise
@@ -1970,9 +2161,12 @@ class PipelineWorker(QThread):
                 f"✔ {rel}: versiune validă obținută prin escaladare la Gemini (scor {score}).", "ok")
             return True
 
-        # Escaladarea nu a convins review-ul: restaurăm starea inițială, fără gunoi pe disc.
+        # Escaladarea nu a convins review-ul: restaurăm cea mai bună versiune
+        # locală (sau starea inițială, dacă nu există niciuna), fără gunoi pe disc.
         _update_attempt_journal(self.project_dir, rel, rec, best_record)
-        if initial_code is not None:
+        if best_record is not None and best_record.code:
+            atomic_write_verified(target, best_record.code)
+        elif initial_code is not None:
             atomic_write_verified(target, initial_code)
         else:
             try:
@@ -1981,7 +2175,7 @@ class PipelineWorker(QThread):
                 pass
         self.agent_log.emit(
             f"⚠ {rel}: nici escaladarea la Gemini nu a produs o versiune validă (scor {score}); "
-            "am restaurat starea inițială.", "err")
+            "am restaurat cea mai bună versiune existentă.", "err")
         return False
 
     def _save_progress(self, steps: list[dict], completed: list[str], done: bool = False,
@@ -2103,7 +2297,7 @@ class PipelineWorker(QThread):
                             rel_err, "Android file failing Gradle compilation",
                             json.dumps(android_spec, ensure_ascii=False),
                             current_code, "\n".join(err_lines), "Android",
-                            self.cancel,
+                            self.cancel, peer_signatures=pmap,
                         )
                         fixed = apply_patches(current_code, ref_fix, rel=rel_err)
                     except (PatchError, AgentError) as esc_exc:
