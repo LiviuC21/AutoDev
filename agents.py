@@ -25,6 +25,7 @@ from model_rules import (
     RULE_PATCH_EXACT,
     RULE_PATCH_FORMAT,
     RULE_ROMANIAN_COMMENTS,
+    lower_effort,
     profile_for,
     rule_need_file,
 )
@@ -2016,9 +2017,22 @@ class QwenWorker:
                  cancel: Optional[threading.Event] = None,
                  temperature: Optional[float] = None, num_ctx: Optional[int] = None,
                  num_predict: Optional[int] = None, model: Optional[str] = None) -> str:
+        """Un apel Ollama, cu scară anti-trunchiere în interior.
+
+        Trunchierea (răspuns tăiat de limita num_predict) e eșec de buget,
+        nu de calitate: gândirea internă și codul împart același buget de
+        ieșire. De aceea, la trunchiere, ACELAȘI apel se reîncearcă fără
+        arderea unei încercări din cele 5: întâi cu efortul de gândire
+        coborât o treaptă (high→medium→low, maxim 2 reîncercări), apoi o
+        ultimă reîncercare cu gândirea oprită și bugetul de ieșire mărit
+        ×1,5 (plafonat la ce încape în context). Modelele fără gândire
+        primesc doar treapta de buget mărit, o dată. Setările salvate ale
+        utilizatorului nu se modifică — scara coboară efortul doar pentru
+        apelul curent. Doar dacă toate treptele trunchiază, apelantul
+        primește textul trunchiat (last_truncated=True) și arde o singură
+        încercare, ca până acum.
+        """
         _check_cancel(cancel)
-        self.last_truncated = False
-        self.last_looped = False
         used_model = model or self.model
         profile = self._effective_profile(used_model)
         overrides = (getattr(self, "model_overrides", None) or {}).get(used_model)
@@ -2036,112 +2050,173 @@ class QwenWorker:
         est_tokens = (len(system) + len(prompt)) // 3
         if est_tokens + num_predict > num_ctx:
             num_ctx = profile.num_ctx
-        options: dict[str, Any] = {
-            "num_ctx": num_ctx,
-            "num_predict": num_predict,
-            "temperature": temperature,
-            "top_p": 0.9,
-            "top_k": 40,
-            "repeat_penalty": 1.05,
-            "repeat_last_n": 256,
-        }
-        if self.num_thread > 0:
-            options["num_thread"] = self.num_thread
-        payload = {
-            "model": used_model,
-            "system": system,
-            "prompt": prompt,
-            "stream": True,
-            "keep_alive": QWEN_KEEP_ALIVE,
-            "options": options,
-        }
-        if profile.think is not None:
-            # Modelele cu gândire internă (gpt-oss, qwen3, r1): gândirea
-            # oprită, ca bugetul de tokeni să rămână pentru cod.
-            payload["think"] = profile.think
         url = f"{self.base_url}/api/generate"
 
-        def _post(body: dict):
-            return run_cancellable(
-                lambda: requests.post(url, json=body, stream=True, timeout=(10, 600)), cancel)
+        def _think_value(effort: Optional[str], think_on: bool):
+            """Valoarea parametrului think pentru un apel (None = nu trimite)."""
+            if profile.think is None:
+                return None
+            if not think_on:
+                return False
+            if profile.family == "gpt-oss" and effort:
+                # gpt-oss acceptă efortul ca string în parametrul think.
+                return effort
+            return True
 
-        try:
-            response = _post(payload)
-            if response.status_code != 200 and "think" in payload:
+        def _generate_once(effort: Optional[str], think_on: bool, predict: int) -> str:
+            _check_cancel(cancel)
+            self.last_truncated = False
+            self.last_looped = False
+            system_text = system
+            if think_on and effort:
+                system_text = f"{system}\nReasoning: {effort}"
+            options: dict[str, Any] = {
+                "num_ctx": num_ctx,
+                "num_predict": predict,
+                "temperature": temperature,
+                "top_p": 0.9,
+                "top_k": 40,
+                "repeat_penalty": 1.05,
+                "repeat_last_n": 256,
+            }
+            if self.num_thread > 0:
+                options["num_thread"] = self.num_thread
+            payload = {
+                "model": used_model,
+                "system": system_text,
+                "prompt": prompt,
+                "stream": True,
+                "keep_alive": QWEN_KEEP_ALIVE,
+                "options": options,
+            }
+            think_value = _think_value(effort, think_on)
+            if think_value is not None:
+                payload["think"] = think_value
+
+            def _post(body: dict):
+                return run_cancellable(
+                    lambda: requests.post(url, json=body, stream=True, timeout=(10, 600)), cancel)
+
+            try:
+                response = _post(payload)
+                if response.status_code != 200 and "think" in payload:
+                    body = response.text[:300]
+                    response.close()
+                    if "think" in body.lower():
+                        # Modelul/Ollama refuză parametrul think: reîncercăm o
+                        # dată fără el, ca orice model să poată lucra în fabrică.
+                        if self.on_log is not None:
+                            self.on_log(
+                                f"⚠ Ollama a refuzat parametrul think pentru {used_model}; "
+                                "reîncerc fără el.")
+                        payload = {k: v for k, v in payload.items() if k != "think"}
+                        response = _post(payload)
+            except Cancelled:
+                raise
+            except requests.RequestException as exc:
+                raise AgentError(f"Nu mă pot conecta la Ollama ({url}): {exc}") from exc
+            if response.status_code != 200:
                 body = response.text[:300]
                 response.close()
-                if "think" in body.lower():
-                    # Modelul/Ollama refuză parametrul think: reîncercăm o
-                    # dată fără el, ca orice model să poată lucra în fabrică.
-                    if self.on_log is not None:
-                        self.on_log(
-                            f"⚠ Ollama a refuzat parametrul think pentru {used_model}; "
-                            "reîncerc fără el.")
-                    payload = {k: v for k, v in payload.items() if k != "think"}
-                    response = _post(payload)
-        except Cancelled:
-            raise
-        except requests.RequestException as exc:
-            raise AgentError(f"Nu mă pot conecta la Ollama ({url}): {exc}") from exc
-        if response.status_code != 200:
-            body = response.text[:300]
-            response.close()
-            raise AgentError(f"Ollama a răspuns cu HTTP {response.status_code}: {body}")
+                raise AgentError(f"Ollama a răspuns cu HTTP {response.status_code}: {body}")
 
-        finished = threading.Event()
+            finished = threading.Event()
 
-        def watchdog() -> None:
-            # Închide conexiunea imediat ce se apasă Stop, ca să nu așteptăm următorul token.
-            while not finished.is_set():
-                if cancel is not None and cancel.wait(0.2):
-                    try:
-                        response.close()
-                    except Exception:  # noqa: BLE001
-                        pass
-                    return
+            def watchdog() -> None:
+                # Închide conexiunea imediat ce se apasă Stop, ca să nu așteptăm următorul token.
+                while not finished.is_set():
+                    if cancel is not None and cancel.wait(0.2):
+                        try:
+                            response.close()
+                        except Exception:  # noqa: BLE001
+                            pass
+                        return
 
-        if cancel is not None:
-            threading.Thread(target=watchdog, daemon=True).start()
+            if cancel is not None:
+                threading.Thread(target=watchdog, daemon=True).start()
 
-        chunks: list[str] = []
-        try:
-            for raw in response.iter_lines():
-                _check_cancel(cancel)
-                if not raw:
-                    continue
-                try:
-                    data = json.loads(raw)
-                except ValueError:
-                    continue
-                if "error" in data:
-                    raise AgentError(f"Ollama: {data['error']}")
-                piece = data.get("response", "")
-                if piece:
-                    chunks.append(piece)
-                    if len(chunks) % 100 == 0:
-                        text = "".join(chunks)
-                        if len(text) > 800 and text.count(text[-250:]) >= 2:  # același fragment de 2 ori
-                            self.last_looped = True
-                            break
-                    if on_token is not None:
-                        on_token(piece)
-                if data.get("done"):
-                    self.last_truncated = data.get("done_reason") == "length"
-                    break
-        except (Cancelled, AgentError):
-            raise
-        except Exception as exc:  # noqa: BLE001
-            if cancel is not None and cancel.is_set():
-                raise Cancelled() from exc
-            raise AgentError(f"Conexiunea cu Ollama s-a întrerupt: {exc}") from exc
-        finally:
-            finished.set()
+            chunks: list[str] = []
             try:
-                response.close()
-            except Exception:  # noqa: BLE001
-                pass
-        _check_cancel(cancel)
-        return "".join(chunks)
+                for raw in response.iter_lines():
+                    _check_cancel(cancel)
+                    if not raw:
+                        continue
+                    try:
+                        data = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if "error" in data:
+                        raise AgentError(f"Ollama: {data['error']}")
+                    piece = data.get("response", "")
+                    if piece:
+                        chunks.append(piece)
+                        if len(chunks) % 100 == 0:
+                            text = "".join(chunks)
+                            if len(text) > 800 and text.count(text[-250:]) >= 2:  # același fragment de 2 ori
+                                self.last_looped = True
+                                break
+                        if on_token is not None:
+                            on_token(piece)
+                    if data.get("done"):
+                        self.last_truncated = data.get("done_reason") == "length"
+                        break
+            except (Cancelled, AgentError):
+                raise
+            except Exception as exc:  # noqa: BLE001
+                if cancel is not None and cancel.is_set():
+                    raise Cancelled() from exc
+                raise AgentError(f"Conexiunea cu Ollama s-a întrerupt: {exc}") from exc
+            finally:
+                finished.set()
+                try:
+                    response.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            _check_cancel(cancel)
+            return "".join(chunks)
+
+        def _log(message: str) -> None:
+            if self.on_log is not None:
+                self.on_log(message)
+
+        def _grown_budget(predict: int) -> int:
+            """Buget mărit ×1,5, plafonat la ce încape în context (prompt + ieșire ≤ num_ctx)."""
+            room = num_ctx - est_tokens
+            if room <= predict:
+                return predict
+            return min(int(predict * 1.5), room)
+
+        think_on = profile.think is True
+        effort = profile.reasoning_effort if think_on else None
+        text = _generate_once(effort, think_on, num_predict)
+
+        if self.last_truncated and not self.last_looped:
+            # Trepte de efort: coborâm gândirea treaptă cu treaptă (maxim 2
+            # reîncercări), ca mai mult buget să rămână pentru cod.
+            retries = 0
+            while think_on and lower_effort(effort) is not None and retries < 2:
+                effort = lower_effort(effort)
+                retries += 1
+                _log(f"⚠ Trunchiere: reîncerc cu efort de gândire {effort} "
+                     "(fără arderea încercării).")
+                text = _generate_once(effort, True, num_predict)
+                if not self.last_truncated or self.last_looped:
+                    break
+            if self.last_truncated and not self.last_looped:
+                # Treapta finală: gândire oprită (dacă era pornită) + buget mărit.
+                bigger = _grown_budget(num_predict)
+                if think_on:
+                    _log(f"⚠ Trunchiere: reîncerc cu gândirea oprită și buget "
+                         f"mărit la {bigger} tokeni (fără arderea încercării).")
+                    text = _generate_once(None, False, bigger)
+                elif bigger > num_predict:
+                    _log(f"⚠ Trunchiere: reîncerc cu buget mărit la {bigger} "
+                         "tokeni (fără arderea încercării).")
+                    text = _generate_once(None, False, bigger)
+                else:
+                    _log("⚠ Trunchiere: bugetul nu poate crește în contextul "
+                         "curent (prompt + ieșire ar depăși fereastra).")
+        return text
 
     def _satisfy_need_files(self, requested_files: list[str], rel: str,
                             project_files: Optional[list[str]], project_type: str,

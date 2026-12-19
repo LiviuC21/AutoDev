@@ -1568,15 +1568,17 @@ class PipelineWorker(QThread):
 
         # Faza 3: fișierele noi mari se asamblează incremental (schelet + loturi),
         # apoi intră în bucla standard de validare + review ca versiune de pornire (scor 70).
-        scaffold_pending = False
+        pending_scaffold_code: Optional[str] = None
+        incremental_tried = False
         if start_attempt <= MAX_ATTEMPTS and _should_use_incremental(step, contract, initial_code, base_invalid=base_invalid):
+            incremental_tried = True
             scaffold_code = self._run_incremental_scaffold(step, contract, pmap)
             if scaffold_code:
                 best_record = AttemptRecord(
                     attempt=0, code=scaffold_code, sanity_ok=True, syntax_ok=True,
                     verdict="SCAFFOLD", score=70,
                 )
-                scaffold_pending = True
+                pending_scaffold_code = scaffold_code
 
         for attempt in range(start_attempt, MAX_ATTEMPTS + 1):
             self._check()
@@ -1594,11 +1596,11 @@ class PipelineWorker(QThread):
             self.code_set.emit(title, "")
 
             code: Optional[str] = None
-            if scaffold_pending and attempt == start_attempt and best_record is not None:
+            if pending_scaffold_code is not None:
                 # Codul asamblat incremental se validează și se review-uiește direct,
                 # fără un apel write_file suplimentar.
-                scaffold_pending = False
-                code = best_record.code
+                code = pending_scaffold_code
+                pending_scaffold_code = None
                 self.agent_log.emit(f"🧩 {rel}: cod asamblat incremental — trec la validare + review.", "task")
 
             attempt_patch_mode = use_patch_mode(current_base) and not force_full
@@ -1702,6 +1704,32 @@ class PipelineWorker(QThread):
                                 "\nRewrite the COMPLETE file from scratch; "
                                 "do NOT output SEARCH/REPLACE blocks."
                             )
+                    # Fallback incremental: o scriere completă trunchiată (după
+                    # scara anti-trunchiere din generate) nu se mai repetă ca
+                    # scriere completă — următoarea încercare asamblează
+                    # fișierul incremental (schelet + simboluri), unde fiecare
+                    # apel e mic și bugetul se resetează per simbol.
+                    if (not attempt_patch_mode and not incremental_tried
+                            and "trunch" in str(exc).lower()
+                            and attempt < MAX_ATTEMPTS
+                            and (Path(rel).suffix.lower() in INCREMENTAL_SUFFIXES
+                                 or _is_android_layout(rel))):
+                        incremental_tried = True
+                        self.console.emit(
+                            "⚠ Scriere completă trunchiată — trec la generare "
+                            "incrementală pentru acest fișier.")
+                        scaffold_code = self._run_incremental_scaffold(step, contract, pmap)
+                        if scaffold_code:
+                            # O versiune mai bună deja existentă rămâne protejată:
+                            # scaffold-ul (scor 70) o înlocuiește doar dacă nu e
+                            # mai slab decât ea; codul scaffold intră oricum la
+                            # validare + review în încercarea următoare.
+                            if best_record is None or best_record.score <= 70:
+                                best_record = AttemptRecord(
+                                    attempt=0, code=scaffold_code, sanity_ok=True,
+                                    syntax_ok=True, verdict="SCAFFOLD", score=70,
+                                )
+                            pending_scaffold_code = scaffold_code
                     continue
 
             self._flush()
@@ -2799,6 +2827,10 @@ class MainWindow(QMainWindow):
         self.think_check = QCheckBox("Gândire internă")
         _labeled("think", "", self.think_check)
 
+        self.effort_combo = QComboBox()
+        self.effort_combo.addItems(["low", "medium", "high"])
+        _labeled("reasoning_effort", "Efort de gândire:", self.effort_combo)
+
         self.patch_spin = QSpinBox()
         self.patch_spin.setRange(200, 8000)
         self.patch_spin.setSingleStep(100)
@@ -2917,6 +2949,8 @@ class MainWindow(QMainWindow):
         self.ollama_combo.currentTextChanged.connect(self._persist_choice)
         self.ollama_combo.currentTextChanged.connect(self._load_model_panel)
         self.think_check.toggled.connect(lambda _v: self._on_model_setting_changed("think"))
+        self.effort_combo.currentTextChanged.connect(
+            lambda _v: self._on_model_setting_changed("reasoning_effort"))
         self.patch_spin.valueChanged.connect(
             lambda _v: self._on_model_setting_changed("patch_num_predict"))
         self.ctx_spin.valueChanged.connect(
@@ -3086,8 +3120,8 @@ class MainWindow(QMainWindow):
 
     # ----- panoul „Setări model" ---------------------------------------- #
     def _panel_controls(self) -> list:
-        return [self.think_check, self.patch_spin, self.ctx_spin, self.full_spin,
-                self.temp_full_spin, self.temp_patch_spin]
+        return [self.think_check, self.effort_combo, self.patch_spin, self.ctx_spin,
+                self.full_spin, self.temp_full_spin, self.temp_patch_spin]
 
     def _load_model_panel(self) -> None:
         """Reîncarcă panoul din profil + setările salvate ale modelului curent."""
@@ -3110,6 +3144,14 @@ class MainWindow(QMainWindow):
                 self.think_check.setToolTip(
                     f"<qt>{SETTING_HELP['think']} Modelul curent nu are "
                     "gândire internă, deci bifa e dezactivată.</qt>")
+            self.effort_combo.setEnabled(supports_thinking(model))
+            self.effort_combo.setCurrentText(eff.reasoning_effort or "medium")
+            if supports_thinking(model):
+                self.effort_combo.setToolTip(f"<qt>{SETTING_HELP['reasoning_effort']}</qt>")
+            else:
+                self.effort_combo.setToolTip(
+                    f"<qt>{SETTING_HELP['reasoning_effort']} Modelul curent nu are "
+                    "gândire internă, deci selectorul e dezactivat.</qt>")
             self.patch_spin.setValue(eff.patch_num_predict)
             self.ctx_spin.setValue(eff.num_ctx)
             self.full_spin.setValue(eff.num_predict)
@@ -3140,6 +3182,9 @@ class MainWindow(QMainWindow):
         overrides = {k: v for k, v in values.items() if v != getattr(base, k)}
         if supports_thinking(model) and self.think_check.isChecked() != bool(base.think):
             overrides["think"] = self.think_check.isChecked()
+        if (supports_thinking(model)
+                and self.effort_combo.currentText() != (base.reasoning_effort or "medium")):
+            overrides["reasoning_effort"] = self.effort_combo.currentText()
         self.settings.set_overrides(model, overrides)
         try:
             self.settings.save()
