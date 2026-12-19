@@ -806,7 +806,11 @@ def parse_review_matrix(
     for check in req_checks:
         if check["status"] != "PASS" and not any(check["id"] in (f["target"] + f["problem"]) for f in fixes):
             fixes.append({"severity": 2, "target": check["id"], "problem": check["detail"],
-                          "action": f"Satisfy {check['id']} exactly as specified in the file contract."})
+                          "action": (f"Satisfy {check['id']} as specified in the file contract, "
+                                     "using ONLY real peer signatures for cross-file calls: if the "
+                                     "contract names a peer method that does not exist in the peer "
+                                     "signatures, call the real method that fulfills the intent "
+                                     "instead of the absent name.")})
     for check in exp_checks:
         if check["status"] != "PASS":
             fixes.append({"severity": 1, "target": check["export"], "problem": check["detail"],
@@ -1086,6 +1090,7 @@ Automated verification result (syntax / import / build / run):
 Strict review rules:
 - Check EVERY required export signature in `exports_check` (PASS or FAIL).
 - Check EVERY requirement R1..Rn in `requirements_check` (PASS or FAIL).
+- Peer signatures above are GROUND TRUTH for cross-file calls. If a requirement or contract names a peer method that is ABSENT from the peer signatures, do NOT demand that absent name: FAIL only when the code actually calls a non-existent peer method, and in `fixes` name the real peer method(s) that fulfill the intent.
 - If the automated verification failed, verdict MUST be `REFA`.
 - Set `"verdict": "OK"` ONLY if ALL exports are PASS, ALL requirements are PASS, and there are no runtime/syntax/integration bugs.
 - Do NOT fail for minor formatting or style preferences.
@@ -1205,7 +1210,8 @@ Rules:
     # ----- escaladare: Qwen blocat pe cod identic -------------------------- #
     def escalate_fix(self, rel: str, description: str, requirements: str, current_code: str,
                      issues: str, project_type: str,
-                     cancel: Optional[threading.Event] = None) -> str:
+                     cancel: Optional[threading.Event] = None,
+                     peer_signatures: str = "") -> str:
         """Generează corecția de referință când Qwen se blochează (cod identic sau nicio versiune validă).
 
         Răspunsul acceptat de parser (parse_escalation_response): fie blocuri
@@ -1218,6 +1224,9 @@ Requirements:
 
 Issues that MUST be fixed:
 {_clip(issues, 2500)}
+
+Peer file signatures (GROUND TRUTH for cross-file calls — use ONLY these names/signatures; if the requirements name a peer method absent here, use the real method fulfilling the intent):
+{_clip(peer_signatures, 3500) or "(none)"}
 
 Current file content:
 ```
@@ -1612,6 +1621,28 @@ def _gradle_sanity_problem(code: str, rel: str) -> Optional[str]:
                 return f"{rel} nu conține blocul android {{ ... }} (obligatoriu în modulul app)."
         elif not re.search(r"\b(?:plugins|buildscript|android)\s*\{", code):
             return f"{rel} nu conține niciun bloc plugins/buildscript/android."
+        # Plugin aplicat de două ori (id + alias din catalog) = build picat la
+        # configurare („Cannot add extension with name 'kotlin'"), înainte de
+        # compilarea codului. Îl prindem local, fără o rundă Gradle + Gemini.
+        applied = "\n".join(ln for ln in code_lines if "apply false" not in ln)
+        kotlin_apps = len(re.findall(
+            r"""org\.jetbrains\.kotlin\.android|kotlin\(\s*["']android["']\s*\)"""
+            r"""|libs\.plugins\.kotlin[.\-]android|libs\.plugins\.android[.\-]kotlin"""
+            r"""|apply\s+plugin:\s*["']kotlin-android["']""", applied))
+        if kotlin_apps > 1:
+            return (f"{rel} aplică pluginul Kotlin Android de {kotlin_apps} ori "
+                    "(id și/sau alias din catalog) — Gradle pică la configurare cu "
+                    "„Cannot add extension with name 'kotlin'\". Păstrează o singură "
+                    "aplicare (de preferat aliasul libs.plugins.kotlin.android) și "
+                    "șterge celelalte linii de aplicare.")
+        android_apps = len(re.findall(
+            r"""com\.android\.application|libs\.plugins\.android[.\-]application"""
+            r"""|apply\s+plugin:\s*["']com\.android\.application["']""", applied))
+        if android_apps > 1:
+            return (f"{rel} aplică pluginul Android Application de {android_apps} ori "
+                    "(id și/sau alias din catalog) — Gradle pică la configurare. "
+                    "Păstrează o singură aplicare (de preferat aliasul "
+                    "libs.plugins.android.application) și șterge celelalte linii.")
     elif name in ("settings.gradle.kts", "settings.gradle"):
         if not re.search(r"\binclude\s*\(", code) and "rootProject" not in code:
             return f"{rel} nu conține include(...) sau rootProject (obligatoriu în settings)."
@@ -1855,6 +1886,12 @@ def _increment_file_view(rel: str, code: str, current_symbol: str, limit: int = 
 class QwenWorker:
     """Scrie cod prin Ollama, cu streaming live și suport pentru Stop."""
 
+    # Valori implicite la nivel de clasă: obiectele construite fără __init__
+    # (teste, unpickle) nu trebuie să pice pe atributele de stare ale ultimului apel.
+    last_truncated = False
+    last_looped = False
+    last_empty = False
+
     def __init__(self, base_url: str = OLLAMA_URL, model: str = QWEN_MODEL, num_thread: int = 0,
                  on_log: Optional[Callable[[str], None]] = None,
                  hybrid_enabled: bool = False,
@@ -1870,6 +1907,7 @@ class QwenWorker:
         self.model_overrides: dict = dict(model_overrides or {})
         self.last_truncated = False
         self.last_looped = False
+        self.last_empty = False
         self._installed_cache: Optional[list[str]] = None  # None = încă neinterogat
 
     # ----- alegerea modelului (mod hibrid 14B/7B) -------------------------- #
@@ -1976,6 +2014,13 @@ class QwenWorker:
             )
         if project_map:
             head += f"\nProject signatures map (other files):\n{_clip(project_map, 2500)}\n"
+        head += (
+            "\nCross-file ground truth: the real signatures in the context files and the "
+            "project signatures map OVERRIDE any peer method name mentioned in the "
+            "requirements or contract. If a named peer method does not exist there, call "
+            "the real method that fulfills the intent — never call the absent name. "
+            "Your OWN exports from the contract remain mandatory, with exact signatures.\n"
+        )
 
         no_need_note = (
             ""
@@ -2019,8 +2064,9 @@ class QwenWorker:
                  num_predict: Optional[int] = None, model: Optional[str] = None) -> str:
         """Un apel Ollama, cu scară anti-trunchiere în interior.
 
-        Trunchierea (răspuns tăiat de limita num_predict) e eșec de buget,
-        nu de calitate: gândirea internă și codul împart același buget de
+        Trunchierea (răspuns tăiat de limita num_predict) și răspunsul gol
+        (gândirea a consumat bugetul fără cod, închis uneori cu „stop")
+        sunt eșecuri de buget, nu de calitate: gândirea internă și codul împart același buget de
         ieșire. De aceea, la trunchiere, ACELAȘI apel se reîncearcă fără
         arderea unei încercări din cele 5: întâi cu efortul de gândire
         coborât o treaptă (high→medium→low, maxim 2 reîncercări), apoi o
@@ -2067,6 +2113,7 @@ class QwenWorker:
             _check_cancel(cancel)
             self.last_truncated = False
             self.last_looped = False
+            self.last_empty = False
             system_text = system
             if think_on and effort:
                 system_text = f"{system}\nReasoning: {effort}"
@@ -2190,32 +2237,43 @@ class QwenWorker:
         effort = profile.reasoning_effort if think_on else None
         text = _generate_once(effort, think_on, num_predict)
 
-        if self.last_truncated and not self.last_looped:
+        def _budget_failed(current: str) -> bool:
+            # Răspunsul gol e tot eșec de buget: gândirea poate consuma tot
+            # bugetul fără să apuce să scrie cod, iar Ollama poate închide
+            # cu done_reason „stop" și text gol — scara trebuie să-l prindă
+            # la fel ca trunchierea, nu să ardă o încercare din 5.
+            return self.last_truncated or not current.strip()
+
+        def _failure_label() -> str:
+            return "Trunchiere" if self.last_truncated else "Răspuns gol"
+
+        if _budget_failed(text) and not self.last_looped:
             # Trepte de efort: coborâm gândirea treaptă cu treaptă (maxim 2
             # reîncercări), ca mai mult buget să rămână pentru cod.
             retries = 0
             while think_on and lower_effort(effort) is not None and retries < 2:
                 effort = lower_effort(effort)
                 retries += 1
-                _log(f"⚠ Trunchiere: reîncerc cu efort de gândire {effort} "
+                _log(f"⚠ {_failure_label()}: reîncerc cu efort de gândire {effort} "
                      "(fără arderea încercării).")
                 text = _generate_once(effort, True, num_predict)
-                if not self.last_truncated or self.last_looped:
+                if not _budget_failed(text) or self.last_looped:
                     break
-            if self.last_truncated and not self.last_looped:
+            if _budget_failed(text) and not self.last_looped:
                 # Treapta finală: gândire oprită (dacă era pornită) + buget mărit.
                 bigger = _grown_budget(num_predict)
                 if think_on:
-                    _log(f"⚠ Trunchiere: reîncerc cu gândirea oprită și buget "
+                    _log(f"⚠ {_failure_label()}: reîncerc cu gândirea oprită și buget "
                          f"mărit la {bigger} tokeni (fără arderea încercării).")
                     text = _generate_once(None, False, bigger)
                 elif bigger > num_predict:
-                    _log(f"⚠ Trunchiere: reîncerc cu buget mărit la {bigger} "
+                    _log(f"⚠ {_failure_label()}: reîncerc cu buget mărit la {bigger} "
                          "tokeni (fără arderea încercării).")
                     text = _generate_once(None, False, bigger)
                 else:
-                    _log("⚠ Trunchiere: bugetul nu poate crește în contextul "
+                    _log(f"⚠ {_failure_label()}: bugetul nu poate crește în contextul "
                          "curent (prompt + ieșire ar depăși fereastra).")
+        self.last_empty = not text.strip()
         return text
 
     def _satisfy_need_files(self, requested_files: list[str], rel: str,
@@ -2378,6 +2436,8 @@ class QwenWorker:
                                              model=self.model, **self._mode_kwargs(False))
                 if self.last_looped or self.last_truncated:
                     raise AgentError("Generarea completă de rezervă a fost trunchiată sau a intrat în buclă.")
+                if self.last_empty:
+                    raise AgentError("Qwen a returnat un răspuns gol la generarea completă de rezervă (după scara anti-trunchiere).")
                 code = extract_code(fallback_raw, rel=rel)
         else:
             code = extract_code(raw, rel=rel)
@@ -2533,6 +2593,8 @@ Return ONLY SEARCH/REPLACE blocks replacing the placeholder body of the CURRENT 
                             model=model, **self._mode_kwargs(True, model=model))
         if self.last_looped or self.last_truncated:
             raise AgentError("Increment Qwen trunchiat sau intrat în buclă repetitivă.")
+        if self.last_empty:
+            raise AgentError("Qwen a returnat un răspuns gol la increment (după scara anti-trunchiere).")
         code = apply_patches(current_code, raw, rel=rel)
         if sanitize_code_output(code, rel) == sanitize_code_output(current_code, rel):
             raise IdenticalCodeError(f"Incrementul nu a modificat nimic în `{rel}`.")
@@ -2582,6 +2644,8 @@ Return ONLY SEARCH/REPLACE blocks replacing the <!-- SECTION: <id> --> marker + 
                             model=model, **self._mode_kwargs(True, model=model))
         if self.last_looped or self.last_truncated:
             raise AgentError("Secțiune XML Qwen trunchiată sau intrată în buclă repetitivă.")
+        if self.last_empty:
+            raise AgentError("Qwen a returnat un răspuns gol la secțiunea XML (după scara anti-trunchiere).")
         code = apply_patches(current_code, raw, rel=rel)
         if sanitize_code_output(code, rel) == sanitize_code_output(current_code, rel):
             raise IdenticalCodeError(f"Secțiunea XML nu a modificat nimic în `{rel}`.")
@@ -2633,6 +2697,8 @@ Return ONLY SEARCH/REPLACE blocks fixing the listed errors."""
                             model=model, **self._mode_kwargs(True, model=model))
         if self.last_looped or self.last_truncated:
             raise AgentError("Corecția Gradle Qwen a fost trunchiată sau a intrat în buclă.")
+        if self.last_empty:
+            raise AgentError("Qwen a returnat un răspuns gol la corecția Gradle (după scara anti-trunchiere).")
         code = apply_patches(current_code, raw, rel=rel)
         if sanitize_code_output(code, rel) == sanitize_code_output(current_code, rel):
             raise IdenticalCodeError(f"Corecția Gradle nu a modificat `{rel}`.")

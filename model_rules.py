@@ -42,8 +42,11 @@ from config import (
 
 RULE_NO_INVENTED_APIS = (
     "- Use ONLY names, classes, functions, and signatures that appear in the "
-    "contract, the provided context, or the peer signatures. Never invent "
-    "cross-file APIs."
+    "provided context or the peer signatures. For cross-file calls those real "
+    "signatures OVERRIDE any peer method name mentioned in the contract or "
+    "requirements: if a named peer method does not exist there, call the real "
+    "method that fulfills the intent. Never invent cross-file APIs. Your own "
+    "exports from the contract remain mandatory, with exact signatures."
 )
 
 RULE_ROMANIAN_COMMENTS = (
