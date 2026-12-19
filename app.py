@@ -3161,10 +3161,13 @@ class MainWindow(QMainWindow):
             for widget in self._panel_controls():
                 widget.blockSignals(False)
         custom = " Ai setări proprii active pentru acest model." if overrides else ""
+        active = (f" Acum activ: patch {eff.patch_num_predict}, "
+                  f"context {eff.num_ctx}, "
+                  f"scriere completă {eff.num_predict} tokeni.")
         self.model_info_label.setText(
             f"{eff.note} Valorile din profil sunt punctul de plecare; "
             f"modificările tale se salvează per model și se aplică de la "
-            f"următorul apel.{custom}")
+            f"următorul apel.{custom}{active}")
 
     def _on_model_setting_changed(self, key: str) -> None:
         """Salvează imediat setările panoului ca suprascrieri per model."""
