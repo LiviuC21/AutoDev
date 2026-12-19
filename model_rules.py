@@ -114,6 +114,22 @@ def universal_rules_text() -> str:
 # 2. Profilul de rulare per familie de model
 # --------------------------------------------------------------------------- #
 
+#: Treptele efortului de gândire (reasoning effort), de la mic la mare.
+#: Efortul mare = raționament mai adânc înainte de cod, dar consumă mai
+#: mult din bugetul de ieșire (risc de trunchiere); efortul mic = gândire
+#: scurtă, mai mult buget rămas pentru cod.
+REASONING_EFFORTS = ("low", "medium", "high")
+
+
+def lower_effort(effort: Optional[str]) -> Optional[str]:
+    """Treapta de efort imediat mai mică („high"→„medium"→„low"), sau None."""
+    if effort in REASONING_EFFORTS:
+        idx = REASONING_EFFORTS.index(effort)
+        if idx > 0:
+            return REASONING_EFFORTS[idx - 1]
+    return None
+
+
 @dataclass(frozen=True)
 class ModelProfile:
     """Cum apelează fabrica un model: gândire, temperaturi, bugete.
@@ -121,6 +137,8 @@ class ModelProfile:
     `think=None` înseamnă „nu trimite parametrul" (modele fără gândire
     internă sau necunoscute); `think=False` oprește gândirea la modelele
     care o au, ca bugetul de tokeni să rămână pentru cod.
+    `reasoning_effort` e treapta de efort a gândirii (low/medium/high)
+    pentru familiile cu gândire internă; None la modelele fără gândire.
     """
 
     family: str
@@ -132,6 +150,7 @@ class ModelProfile:
     patch_num_ctx: int
     patch_num_predict: int
     note: str  # explicație scurtă în română, pentru jurnal
+    reasoning_effort: Optional[str] = None
 
     def mode_kwargs(self, is_patch: bool) -> dict:
         if is_patch:
@@ -141,8 +160,11 @@ class ModelProfile:
                 "num_predict": self.num_predict}
 
     def describe(self, model: str, custom: bool = False) -> str:
-        think_txt = {False: "gândire oprită", True: "gândire pornită",
-                     None: "fără parametru de gândire"}[self.think]
+        if self.think is True and self.reasoning_effort:
+            think_txt = f"gândire pornită (efort {self.reasoning_effort})"
+        else:
+            think_txt = {False: "gândire oprită", True: "gândire pornită",
+                         None: "fără parametru de gândire"}[self.think]
         custom_txt = " (cu setările tale din panou)" if custom else ""
         return (f"🧭 Profil model {model}: {think_txt}, "
                 f"temperatură {self.temp_full}/{self.temp_patch}, "
@@ -151,12 +173,13 @@ class ModelProfile:
     def with_overrides(self, overrides: Optional[dict]) -> "ModelProfile":
         """Profil nou cu setările utilizatorului peste profilul de bază.
 
-        Cheile permise: think, temp_full, temp_patch, num_ctx, num_predict,
-        patch_num_ctx, patch_num_predict. Valorile invalide sau lipsă se
-        ignoră, iar cele numerice se încadrează în intervalele sigure
-        (OVERRIDE_RANGES). `think` se poate suprascrie doar la modelele cu
-        gândire internă (think is not None): un model fără gândire rămâne
-        fără parametru think, orice ar cere suprascrierea. Alegerea
+        Cheile permise: think, reasoning_effort, temp_full, temp_patch,
+        num_ctx, num_predict, patch_num_ctx, patch_num_predict. Valorile
+        invalide sau lipsă se ignoră, iar cele numerice se încadrează în
+        intervalele sigure (OVERRIDE_RANGES). `think` și
+        `reasoning_effort` se pot suprascrie doar la modelele cu gândire
+        internă (think is not None): un model fără gândire rămâne fără
+        parametru think, orice ar cere suprascrierea. Alegerea
         utilizatorului bate profilul, dar nu poate crea capacități pe
         care modelul nu le are.
         """
@@ -167,6 +190,11 @@ class ModelProfile:
         think = overrides.get("think")
         if self.think is not None and isinstance(think, bool):
             changes["think"] = think
+
+        effort = overrides.get("reasoning_effort")
+        if (self.reasoning_effort is not None and isinstance(effort, str)
+                and effort.lower() in REASONING_EFFORTS):
+            changes["reasoning_effort"] = effort.lower()
 
         for key in ("num_ctx", "num_predict", "patch_num_ctx", "patch_num_predict"):
             value = overrides.get(key)
@@ -209,6 +237,15 @@ SETTING_HELP: dict[str, str] = {
         "consumă din bugetul de tokeni. Exemplu: gpt-oss cu gândire "
         "pornită prinde ordinea greșită a verificărilor; oprită scrie mai "
         "repede, dar mai grăbit."
+    ),
+    "reasoning_effort": (
+        "Efort de gândire: cât de adânc raționează modelul înainte să "
+        "scrie. low = gândire scurtă, mai mult buget rămas pentru cod și "
+        "răspuns mai rapid; medium = echilibrul implicit; high = "
+        "verificare adâncă a cerințelor și cazurilor-limită, dar mai lent "
+        "și cu risc de răspuns tăiat la fișierele mari. Exemplu: high "
+        "pentru fișiere Kotlin complicate, low pentru corecții simple sau "
+        "când vezi trunchieri."
     ),
     "patch_num_predict": (
         "Patch (tokeni): cât spațiu primește o corecție mică (un "
@@ -267,7 +304,7 @@ def profile_for(model: str) -> ModelProfile:
 
     if "gpt-oss" in name:
         return ModelProfile(
-            family="gpt-oss", think=True,
+            family="gpt-oss", think=True, reasoning_effort="medium",
             temp_full=0.2, temp_patch=QWEN_TEMP_PATCH,
             num_ctx=16384, num_predict=6144,
             patch_num_ctx=8192, patch_num_predict=2800,
@@ -278,7 +315,7 @@ def profile_for(model: str) -> ModelProfile:
         )
     if "qwen3-coder" in name:
         return ModelProfile(
-            family="qwen3-coder", think=False,
+            family="qwen3-coder", think=False, reasoning_effort="medium",
             temp_full=QWEN_TEMP_FULL, temp_patch=QWEN_TEMP_PATCH,
             num_ctx=QWEN_NUM_CTX, num_predict=QWEN_NUM_PREDICT,
             patch_num_ctx=QWEN_PATCH_NUM_CTX, patch_num_predict=1400,
@@ -286,7 +323,7 @@ def profile_for(model: str) -> ModelProfile:
         )
     if "qwen3" in name:
         return ModelProfile(
-            family="qwen3", think=False,
+            family="qwen3", think=False, reasoning_effort="medium",
             temp_full=0.2, temp_patch=QWEN_TEMP_PATCH,
             num_ctx=QWEN_NUM_CTX, num_predict=QWEN_NUM_PREDICT,
             patch_num_ctx=QWEN_PATCH_NUM_CTX, patch_num_predict=1400,
@@ -294,7 +331,7 @@ def profile_for(model: str) -> ModelProfile:
         )
     if "deepseek-r1" in name or "qwq" in name:
         return ModelProfile(
-            family="reasoning", think=False,
+            family="reasoning", think=False, reasoning_effort="medium",
             temp_full=0.2, temp_patch=0.1,
             num_ctx=QWEN_NUM_CTX, num_predict=QWEN_NUM_PREDICT,
             patch_num_ctx=QWEN_PATCH_NUM_CTX, patch_num_predict=2000,
