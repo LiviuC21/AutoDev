@@ -1584,6 +1584,104 @@ def apply_patches(original: str, raw: str, rel: str = "") -> str:
         raise PatchError("patch-ul șterge peste jumătate din fișier")
     return sanitize_code_output(updated, rel)
 
+def _strip_comments_and_strings(code: str) -> str:
+    """Înlocuiește comentariile și șirurile cu spații (păstrează liniile).
+
+    Verificările locale care caută apeluri (ex. TODO()) nu trebuie să
+    semnaleze mențiuni din comentarii sau din textul șirurilor."""
+    out: list[str] = []
+    i, n = 0, len(code)
+    state = "code"
+    while i < n:
+        ch = code[i]
+        nxt = code[i + 1] if i + 1 < n else ""
+        if state == "code":
+            if ch == "/" and nxt == "/":
+                state = "line_comment"
+                out.append("  ")
+                i += 2
+                continue
+            if ch == "/" and nxt == "*":
+                state = "block_comment"
+                out.append("  ")
+                i += 2
+                continue
+            if ch == '"':
+                if code[i:i + 3] == '"""':
+                    state = "raw_string"
+                    out.append("   ")
+                    i += 3
+                    continue
+                state = "string"
+                out.append(" ")
+                i += 1
+                continue
+            if ch == "'":
+                state = "char"
+                out.append(" ")
+                i += 1
+                continue
+            out.append(ch)
+            i += 1
+            continue
+        if state == "line_comment":
+            if ch == "\n":
+                state = "code"
+                out.append("\n")
+            else:
+                out.append(" ")
+            i += 1
+            continue
+        if state == "block_comment":
+            if ch == "*" and nxt == "/":
+                state = "code"
+                out.append("  ")
+                i += 2
+                continue
+            out.append("\n" if ch == "\n" else " ")
+            i += 1
+            continue
+        if state == "raw_string":
+            if code[i:i + 3] == '"""':
+                state = "code"
+                out.append("   ")
+                i += 3
+                continue
+            out.append("\n" if ch == "\n" else " ")
+            i += 1
+            continue
+        # string / char: escape-ul consumă caracterul următor
+        if ch == "\\":
+            out.append("  ")
+            i += 2
+            continue
+        if (state == "string" and ch == '"') or (state == "char" and ch == "'"):
+            state = "code"
+            out.append(" ")
+            i += 1
+            continue
+        out.append("\n" if ch == "\n" else " ")
+        i += 1
+    return "".join(out)
+
+
+def _todo_call_problem(code: str, rel: str) -> Optional[str]:
+    """Apelul TODO() crapă la rulare (NotImplementedError); comentariul TODO nu.
+
+    Cazul real (WizMusic MainActivity, 2026-12-19): 4 comentarii TODO marcau
+    locuri moarte, dar nu crăpau aplicația. Verificarea pică doar pe apel."""
+    if not rel.endswith((".kt", ".java", ".kts")):
+        return None
+    stripped = _strip_comments_and_strings(code)
+    match = re.search(r"\bTODO\s*\(", stripped)
+    if not match:
+        return None
+    line_no = stripped.count("\n", 0, match.start()) + 1
+    return (f"{rel} conține un apel TODO() la linia {line_no}, care crapă aplicația "
+            "la rulare (NotImplementedError). Implementează logica reală în locul "
+            "apelului; un comentariu // TODO e permis, apelul nu.")
+
+
 def sanity_problem(code: str, rel: str = "") -> Optional[str]:
     """Verifică rapid dacă codul generat are erori evidente de structură."""
     if not code or not code.strip():
@@ -1605,6 +1703,9 @@ def sanity_problem(code: str, rel: str = "") -> Optional[str]:
         gradle_prob = _gradle_sanity_problem(code, rel)
         if gradle_prob:
             return gradle_prob
+    todo_prob = _todo_call_problem(code, rel)
+    if todo_prob:
+        return todo_prob
     return None
 
 def _gradle_sanity_problem(code: str, rel: str) -> Optional[str]:

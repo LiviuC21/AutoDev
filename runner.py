@@ -644,6 +644,50 @@ def _run_binary_probe(cmd: list[str], project_dir: str | Path, label: str, emit:
     return RunResult(False, f"Programul a ieșit cu codul {rc} la rulare.", out)
 
 
+ANDROIDX_DEP_MARKERS = (
+    "androidx.", "appcompat", "material", "recyclerview", "core-ktx",
+    "lifecycle", "constraintlayout", "activity-ktx", "fragment-ktx",
+    "navigation", "room-runtime", "room-ktx", "work-runtime", "viewpager2",
+    "datastore", "paging", "hilt", "compose",
+)
+
+ANDROID_CONFIG_FILES = (
+    "gradle/libs.versions.toml", "app/build.gradle.kts", "app/build.gradle",
+    "build.gradle.kts", "build.gradle",
+)
+
+
+def android_local_config_problems(project_dir: str | Path) -> list[str]:
+    """Plasă locală Android: capcane de configurare prinse înainte de Gradle.
+
+    Cazul real (WizMusic, 2026-12-19): build-ul a picat la checkDebugAarMetadata
+    pentru că gradle.properties nu avea android.useAndroidX=true, deși proiectul
+    folosea appcompat/material — o rundă de build arsă pentru o linie lipsă.
+    Aici o semnalăm local, cu linia exactă de adăugat, ca bucla de reparare
+    să o repare fără să pornească Gradle."""
+    base = Path(project_dir)
+    if not (base / "app" / "build.gradle.kts").is_file() and not (base / "app" / "build.gradle").is_file():
+        return []
+    problems: list[str] = []
+    dep_text = ""
+    for rel in ANDROID_CONFIG_FILES:
+        f = base / rel
+        if f.is_file():
+            dep_text += f.read_text(encoding="utf-8", errors="replace") + "\n"
+    uses_androidx = any(marker in dep_text for marker in ANDROIDX_DEP_MARKERS)
+    if uses_androidx:
+        props_path = base / "gradle.properties"
+        props = props_path.read_text(encoding="utf-8", errors="replace") if props_path.is_file() else ""
+        if not re.search(r"^\s*android\.useAndroidX\s*=\s*true\s*$", props, re.M):
+            problems.append(
+                "gradle.properties nu conține linia android.useAndroidX=true, deși "
+                "proiectul folosește dependențe AndroidX (appcompat/material/etc.) — "
+                "Gradle pică la checkDebugAarMetadata. Adaugă linia "
+                "android.useAndroidX=true în gradle.properties."
+            )
+    return problems
+
+
 def run_final_project_check(project_type: str, project_dir: str | Path, entry_file: str,
                             emit: Emit, cancel: Optional[threading.Event] = None) -> RunResult:
     """Verificarea finală cap-coadă a întregului proiect, per limbaj (Faza 3)."""
@@ -724,6 +768,16 @@ def run_final_project_check(project_type: str, project_dir: str | Path, entry_fi
         return _validate_web_headless(base, emit, cancel)
 
     if "android" in ptype.lower():
+        local_problems = android_local_config_problems(base)
+        if local_problems:
+            detail = "\n".join(f"- {p}" for p in local_problems)
+            emit(f"✘ Verificare locală Android (înainte de Gradle):\n{detail}")
+            return RunResult(
+                False,
+                "Verificare locală Android eșuată (înainte de Gradle): "
+                + "; ".join(local_problems),
+                detail,
+            )
         ok_b, out_b, _ = run_gradle_build(base, log=emit, cancel=cancel)
         return RunResult(ok_b, "Build Android final OK." if ok_b else "Build Android final eșuat.", out_b)
 
