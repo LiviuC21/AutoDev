@@ -1801,6 +1801,49 @@ def parse_need_files(raw: str) -> list[str]:
         return []
     return _parse_need_requests(lines)
 
+def recover_need_file_text(error_text: str) -> Optional[str]:
+    """Recuperează cererea NEED_FILE dintr-o eroare Ollama de parsare tool call.
+
+    Cazul real (WizMusic, 2026-12-20, de două ori): modelul cu gândire
+    (gpt-oss) emite cererea `NEED_FILE: 11` ca tool call, Ollama o respinge
+    la parsarea JSON („error parsing tool call: raw='NEED_FILE: 11\\n', err=
+    invalid character 'N'..."), iar fabrica o trata ca generare eșuată,
+    arzând o încercare de calitate — deși cererea era legitimă.
+
+    Extragem textul brut din câmpul `raw='...'` al erorii, îl dezescapăm și
+    îl întoarcem ca text de răspuns DOAR dacă `parse_need_files` recunoaște
+    în el o cerere explicită. Textul recuperat curge apoi prin mașinăria
+    NEED_FILE obișnuită (servire, deduplicare, regula „deja furnizat"),
+    exact ca un răspuns normal. Fără cerere recognoscibilă întoarcem None
+    și apelantul păstrează comportamentul actual (generare eșuată)."""
+    if not error_text or "parsing tool call" not in error_text.lower():
+        return None
+    # Pe calea HTTP, eroarea vine într-un corp JSON ({"error": "..."}), unde
+    # backslash-urile sunt dublate: decodăm JSON-ul întâi, ca dezescaparea
+    # de mai jos să vadă textul real al erorii.
+    try:
+        decoded = json.loads(error_text)
+    except ValueError:
+        decoded = None
+    if isinstance(decoded, dict) and isinstance(decoded.get("error"), str):
+        error_text = decoded["error"]
+    match = re.search(r"raw='((?:\\.|[^'\\])*)'", error_text, re.S)
+    if match is None:
+        match = re.search(r'raw="((?:\\.|[^"\\])*)"', error_text, re.S)
+    if match is None:
+        return None
+    # Dezescapare în stil Go: întâi protejăm backslash-ul dublu, apoi
+    # secvențele simple, ca un „\\n" literal să nu devină linie nouă.
+    text = (match.group(1)
+            .replace("\\\\", "\0")
+            .replace("\\n", "\n").replace("\\r", "\r").replace("\\t", "\t")
+            .replace("\\'", "'").replace('\\"', '"')
+            .replace("\0", "\\"))
+    if not parse_need_files(text):
+        return None
+    return text
+
+
 def _escalation_json_content(raw: str) -> Optional[str]:
     """Conținutul complet de fișier dintr-un plic JSON de escaladare (câmpul `content`), dacă există."""
     data = _extract_json_object(raw)
@@ -2265,7 +2308,15 @@ class QwenWorker:
                 raise AgentError(f"Nu mă pot conecta la Ollama ({url}): {exc}") from exc
             if response.status_code != 200:
                 body = response.text[:300]
+                recovered = recover_need_file_text(response.text[:2000])
                 response.close()
+                if recovered is not None:
+                    if self.on_log is not None:
+                        self.on_log(
+                            "↩ Cerere NEED_FILE recuperată din eroarea de parsare "
+                            f"Ollama (tool call): {', '.join(parse_need_files(recovered))} "
+                            "— o servesc fără arderea încercării.")
+                    return recovered
                 raise AgentError(f"Ollama a răspuns cu HTTP {response.status_code}: {body}")
 
             finished = threading.Event()
@@ -2294,6 +2345,22 @@ class QwenWorker:
                     except ValueError:
                         continue
                     if "error" in data:
+                        recovered = recover_need_file_text(str(data["error"]))
+                        if recovered is not None:
+                            # Modelul a emis NEED_FILE ca tool call, iar Ollama
+                            # l-a respins la parsare: cererea e legitimă, o
+                            # servim prin mașinăria obișnuită, fără să ardem
+                            # încercarea (cazul WizMusic, 2026-12-20).
+                            if self.on_log is not None:
+                                self.on_log(
+                                    "↩ Cerere NEED_FILE recuperată din eroarea de "
+                                    "parsare Ollama (tool call): "
+                                    f"{', '.join(parse_need_files(recovered))} "
+                                    "— o servesc fără arderea încercării.")
+                            chunks.append(recovered)
+                            if on_token is not None:
+                                on_token(recovered)
+                            break
                         raise AgentError(f"Ollama: {data['error']}")
                     piece = data.get("response", "")
                     if piece:
