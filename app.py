@@ -2435,6 +2435,56 @@ class PipelineWorker(QThread):
         except OSError as exc:
             self.console.emit(f"⚠ Nu am putut salva checkpoint-ul: {exc}")
 
+    def _close_checkpoint(self, steps: list[dict], failed: list[str],
+                          blocked: list[str], ok: bool) -> None:
+        """Închide checkpoint-ul la finalul unei rulări de audit/feedback.
+
+        Regula lui Liviu (cazul WizMusic, 2026-12-20): după „Verifică
+        proiectul" încheiat cu verificarea finală OK, proiectul e gata —
+        checkpoint-ul se închide (progres complet, Continuă fără pași
+        rămași) și urcarea pe GitHub urmează ca la generare. Fără această
+        închidere, checkpoint-ul rămânea la starea generării (5/6), iar
+        Continuă ar fi reluat lucrul pe o aplicație deja gata. La eșec,
+        checkpoint-ul rămâne deschis (done=False), cu pașii reparați
+        marcați terminați, ca reluarea să continue de unde trebuie.
+        Scopul și fișierul de intrare din checkpoint-ul vechi se păstrează:
+        auditul nu are voie să rescrie scopul proiectului."""
+        state = load_state(self.project_dir) or {}
+        seen: set[str] = set()
+        unique_steps: list[dict] = []
+        for step in steps:
+            path = str(step.get("path") or "")
+            if path and path not in seen:
+                seen.add(path)
+                unique_steps.append(step)
+        completed = [s["path"] for s in unique_steps
+                     if s["path"] not in failed and s["path"] not in blocked]
+        try:
+            save_state(self.project_dir, {
+                "goal": state.get("goal") or self.text,
+                "project_type": self.project_type,
+                "entry_file": state.get("entry_file") or self.session.entry_file,
+                "steps": unique_steps,
+                "completed": completed,
+                "failed": list(failed),
+                "blocked": list(blocked),
+                "in_progress": {},
+                "done": bool(ok),
+            })
+        except OSError as exc:
+            self.console.emit(f"⚠ Nu am putut salva checkpoint-ul: {exc}")
+            return
+        if ok:
+            self.agent_log.emit(
+                f"✔ Verificare finală OK — închid checkpoint-ul "
+                f"({len(completed)}/{len(unique_steps)} pași); Continuă nu mai are pași rămași.",
+                "ok")
+        else:
+            self.agent_log.emit(
+                f"⚠ Verificare finală fără succes — checkpoint-ul rămâne deschis "
+                f"pentru Continuă ({len(completed)}/{len(unique_steps)} pași).",
+                "warn")
+
     def _completed_marker_problem(self, rel: str) -> Optional[str]:
         """Problema de marcaje a unui fișier marcat terminat în checkpoint.
 
@@ -3063,8 +3113,11 @@ class PipelineWorker(QThread):
         plan_steps = list((state or {}).get("steps") or [])
         known_paths = {s.get("path") for s in plan_steps}
         steps_all = plan_steps + [t for t in tasks if t["path"] not in known_paths]
-        final, _steps, failed, blocked = self._run_final_check_and_report(steps_all, failed, blocked)
+        final, steps_done, failed, blocked = self._run_final_check_and_report(steps_all, failed, blocked)
         ok = not failed and not blocked and final.ok
+        # Aceeași închidere ca la audit: feedbackul reușit nu lasă
+        # checkpoint-ul vechi deschis peste o aplicație verificată OK.
+        self._close_checkpoint(steps_done, failed, blocked, ok)
         summary = f"Modificări aplicate: {len(tasks) - len(failed) - len(blocked)}/{len(tasks)} fișiere acceptate."
         if failed:
             summary += " Neacceptate: " + ", ".join(failed) + "."
@@ -3107,10 +3160,15 @@ class PipelineWorker(QThread):
             self.agent_log.emit(f"✔ Audit finalizat: {audit['summary']}", "ok")
             state = load_state(self.project_dir)
             steps = list((state or {}).get("steps") or [{"path": f} for f in files])
-            final, _s, failed, blocked = self._run_final_check_and_report(steps, [], [])
+            final, steps_done, failed, blocked = self._run_final_check_and_report(steps, [], [])
+            ok = final.ok and not failed and not blocked
+            # Audit curat + verificare finală OK = proiect gata: checkpoint-ul
+            # se închide și urcarea urmează ca la generare (regula lui Liviu).
+            self._close_checkpoint(steps_done, failed, blocked, ok)
             summary = "Auditul nu a găsit probleme de integrare sau fișiere greșite."
             summary += f" Verificare finală: {'✔' if final.ok else '✘'} {final.summary}"
-            return final.ok and not failed and not blocked, summary
+            summary += self._maybe_push("AutoDev Studio: verificare prin audit încheiată")
+            return ok, summary
 
         self.agent_log.emit(
             "🛠 Auditul a identificat " + str(len(tasks)) + " fișier(e) de corectat/completat:\n"
@@ -3124,8 +3182,9 @@ class PipelineWorker(QThread):
         plan_steps = list((state or {}).get("steps") or [])
         known_paths = {s.get("path") for s in plan_steps}
         steps_all = plan_steps + [t for t in tasks if t["path"] not in known_paths]
-        final, _steps, failed, blocked = self._run_final_check_and_report(steps_all, failed, blocked)
+        final, steps_done, failed, blocked = self._run_final_check_and_report(steps_all, failed, blocked)
         ok = not failed and not blocked and final.ok
+        self._close_checkpoint(steps_done, failed, blocked, ok)
         summary = f"Audit & Reparații: {len(tasks) - len(failed) - len(blocked)}/{len(tasks)} fișiere corectate cu succes."
         if failed:
             summary += " Eșuate: " + ", ".join(failed) + "."
