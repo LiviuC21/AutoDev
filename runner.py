@@ -1006,38 +1006,174 @@ def open_android_studio(project_dir: Path, log=None) -> None:
             log("⚠ Comanda 'android-studio' nu a fost găsită în PATH.")
 
 
-_KOTLIN_ERROR_RE = re.compile(r"^e:\s*(?:file://)?(.+?):(\d+):(\d+):\s*(.+)$", re.M)
+_KOTLIN_ERROR_RE = re.compile(r"^e:\s*(?:file://)?(.+?):(\d+):(\d+):?\s+(.+)$", re.M)
+_KOTLIN_ERROR_OLD_RE = re.compile(r"^e:\s*(?:file://)?(.+?):\s*\((\d+),\s*(\d+)\):\s*(.+)$", re.M)
 _GENERIC_ERROR_RE = re.compile(r"^(.+?\.(?:kt|kts|java|xml)):(\d+)(?::(\d+))?:\s*(?:error:\s*)?(.+)$", re.M)
+_PATH_TOKEN_RE = re.compile(r"([\w./\\-]+\.(?:kt|kts|java|xml))$")
+_ATTR_TOKEN_RE = re.compile(r"attr/(\w+)")
+_RESOURCE_TOKEN_RE = re.compile(r"resource (\w+)/([\w.]+)")
+_FAILED_TASK_RE = re.compile(r"Execution failed for task ':(?:app:)?(\w+)'")
+
+
+def _source_values_files(base: Path) -> list[Path]:
+    values_dir = base / "app" / "src" / "main" / "res" / "values"
+    if not values_dir.is_dir():
+        return []
+    files = sorted(values_dir.glob("*.xml"))
+    # Temele întâi: erorile de stil/atribut trăiesc de obicei acolo.
+    files.sort(key=lambda p: (0 if p.name in ("themes.xml", "styles.xml") else 1, p.name))
+    return files
+
+
+def _find_resource_owner(base: Path, token: str) -> Optional[str]:
+    """Caută fișierul-sursă care definește sau referă resursa numită în eroare."""
+    candidates: list[Path] = []
+    manifest = base / "app" / "src" / "main" / "AndroidManifest.xml"
+    if manifest.is_file():
+        candidates.append(manifest)
+    candidates.extend(_source_values_files(base))
+    res_dir = base / "app" / "src" / "main" / "res"
+    if res_dir.is_dir():
+        candidates.extend(p for p in sorted(res_dir.rglob("*.xml")) if p not in candidates)
+    for path in candidates:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if token in text:
+            return path.relative_to(base).as_posix()
+    return None
+
+
+def _remap_generated_error(base: Path, rel: str, message: str) -> Optional[str]:
+    """Erorile pe fișiere generate (build/intermediates) se duc la sursa reală.
+
+    values.xml fuzionat e regenerat la fiecare build: repararea lui se
+    evaporă. Sursa e fișierul din res/values care folosește atributul sau
+    resursa numită în mesaj.
+    """
+    if "/build/" not in f"/{rel}" and not rel.startswith("build/"):
+        return rel
+    attr = _ATTR_TOKEN_RE.search(message)
+    if attr:
+        owner = _find_resource_owner(base, attr.group(1))
+        if owner:
+            return owner
+    resource = _RESOURCE_TOKEN_RE.search(message)
+    if resource:
+        owner = _find_resource_owner(base, resource.group(2))
+        if owner:
+            return owner
+    values = _source_values_files(base)
+    if values:
+        return values[0].relative_to(base).as_posix()
+    return None
 
 
 def parse_gradle_errors(project_dir: str | Path, build_output: str) -> dict[str, list[str]]:
-    """Extrage erorile de compilare din output-ul Gradle, grupate pe fișier (căi relative POSIX)."""
+    """Extrage erorile de compilare din output-ul Gradle, grupate pe fișier (căi relative POSIX).
+
+    Acoperă formatele reale: Kotlin nou (fără „:" după coloană) și vechi
+    (paranteze), javac, AAPT2 (inclusiv erorile pe values.xml generat,
+    duse la sursa din res/values), resurse negăsite și manifest merger.
+    Fișierele generate din build/ nu primesc niciodată reparații.
+    """
     base = Path(project_dir).resolve()
     errors: dict[str, list[str]] = {}
 
+    def _clean_path(path_text: str) -> str:
+        text = path_text.strip()
+        if " " in text:
+            token = _PATH_TOKEN_RE.search(text)
+            if token:
+                return token.group(1)
+        return text
+
     def _rel(path_text: str) -> str:
-        candidate = Path(path_text.strip())
+        candidate = Path(_clean_path(path_text))
         try:
             return candidate.resolve().relative_to(base).as_posix()
         except (ValueError, OSError):
-            text = path_text.strip().replace("\\", "/")
+            text = _clean_path(path_text).replace("\\", "/")
             base_text = base.as_posix()
             return text[len(base_text) + 1:] if text.startswith(base_text + "/") else text
 
-    def _add(path_text: str, line: str, col: Optional[str], message: str) -> None:
-        rel = _rel(path_text)
-        entry = f"linia {line}" + (f", coloana {col}" if col else "") + f": {message.strip()}"
+    def _add(path_text: str, line: Optional[str], col: Optional[str], message: str) -> None:
+        rel = _remap_generated_error(base, _rel(path_text), message)
+        if rel is None:
+            return
+        entry = (f"linia {line}" + (f", coloana {col}" if col else "") + ": " if line else "") + message.strip()
         bucket = errors.setdefault(rel, [])
         if entry not in bucket:
             bucket.append(entry)
 
     for match in _KOTLIN_ERROR_RE.finditer(build_output):
         _add(match.group(1), match.group(2), match.group(3), match.group(4))
+    for match in _KOTLIN_ERROR_OLD_RE.finditer(build_output):
+        _add(match.group(1), match.group(2), match.group(3), match.group(4))
     for match in _GENERIC_ERROR_RE.finditer(build_output):
         if match.group(1).startswith("e:") or "file://" in match.group(1):
             continue  # deja prins de pattern-ul Kotlin
         _add(match.group(1), match.group(2), match.group(3), match.group(4))
+
+    # Resurse negăsite fără fișier: „error: resource style/Theme.X not found"
+    for match in _RESOURCE_TOKEN_RE.finditer(build_output):
+        owner = _find_resource_owner(base, match.group(2))
+        if owner:
+            _add(owner, None, None,
+                 f"resource {match.group(1)}/{match.group(2)} not found")
+
+    # Manifest merger: eroarea nu are format fișier:linie; ținta e manifestul.
+    if "Manifest merger failed" in build_output:
+        manifest_rel = "app/src/main/AndroidManifest.xml"
+        if (base / manifest_rel).is_file():
+            for line in build_output.splitlines():
+                if "Manifest merger failed" in line or "is also present at" in line:
+                    _add(manifest_rel, None, None, line.strip())
     return errors
+
+
+def gradle_error_excerpt(build_output: str, max_chars: int = 2400) -> str:
+    """Extrasul cu erorile reale din output, nu coada oarbă a jurnalului.
+
+    Coada ultimelor caractere poate tăia chiar liniile „error:"; extrasul
+    strânge liniile de eroare și contextul lor imediat.
+    """
+    lines = build_output.splitlines()
+    picked: list[str] = []
+    markers = ("error:", "FAILED", "What went wrong", "Execution failed",
+               "Could not", "Manifest merger", "failed linking")
+    for idx, line in enumerate(lines):
+        if line.startswith("e: ") or any(m in line for m in markers):
+            for j in (idx - 1, idx, idx + 1):
+                if 0 <= j < len(lines) and lines[j] not in picked:
+                    picked.append(lines[j])
+    excerpt = "\n".join(picked).strip()
+    if not excerpt:
+        return build_output[-1200:]
+    return excerpt[-max_chars:]
+
+
+def gradle_fallback_file(project_dir: str | Path, build_output: str) -> str:
+    """Fișierul de reparat când parserul nu atribuie nicio eroare.
+
+    Alegerea urmează task-ul Gradle eșuat: resursele duc la tema sursă,
+    manifestul la AndroidManifest.xml, dependențele/configurația la
+    app/build.gradle.kts (fallback-ul istoric, acum doar unde se potrivește).
+    """
+    base = Path(project_dir)
+    gradle_file = ("app/build.gradle.kts" if (base / "app/build.gradle.kts").is_file()
+                   else "app/build.gradle")
+    task_match = _FAILED_TASK_RE.search(build_output)
+    task = task_match.group(1) if task_match else ""
+    if any(k in task for k in ("Resources", "Resource")):
+        values = _source_values_files(base)
+        if values:
+            return values[0].relative_to(base).as_posix()
+    if "Manifest" in task or "Manifest merger failed" in build_output:
+        if (base / "app/src/main/AndroidManifest.xml").is_file():
+            return "app/src/main/AndroidManifest.xml"
+    return gradle_file
 
 
 def run_gradle_build(project_dir: Path, log=None,

@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from runner import (
     RunResult, android_local_config_problems, check_syntax_only,
     deploy_and_capture_android, export_windows_exe,
+    gradle_error_excerpt, gradle_fallback_file,
     load_android_spec, open_android_studio, prepare_android_project,
     project_type_mismatch_message, resolve_android_package, run_final_project_check,
     run_gradle_build,
@@ -2529,11 +2530,13 @@ class PipelineWorker(QThread):
                 "warn",
             )
             if not gradle_errors:
-                # Eroare globală (ex. dependență Gradle lipsă) -> reparăm fișierul Gradle al modulului app.
-                fallback_gradle = ("app/build.gradle.kts" if (proj_path / "app/build.gradle.kts").is_file()
-                                   else "app/build.gradle")
-                if (proj_path / fallback_gradle).is_file():
-                    gradle_errors = {fallback_gradle: [build_out[-1200:]]}
+                # Nicio eroare atribuită: fișierul de reparat urmează task-ul
+                # eșuat (resurse -> tema sursă, manifest -> AndroidManifest,
+                # dependențe -> app/build.gradle.kts), cu extrasul de eroare
+                # real, nu coada jurnalului.
+                fallback_file = gradle_fallback_file(proj_path, build_out)
+                if (proj_path / fallback_file).is_file():
+                    gradle_errors = {fallback_file: [gradle_error_excerpt(build_out)]}
                 else:
                     break
             for rel_err, err_lines in gradle_errors.items():
