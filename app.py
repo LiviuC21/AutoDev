@@ -15,7 +15,8 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from runner import (
-    RunResult, check_syntax_only, deploy_and_capture_android, export_windows_exe,
+    RunResult, android_local_config_problems, check_syntax_only,
+    deploy_and_capture_android, export_windows_exe,
     load_android_spec, open_android_studio, prepare_android_project,
     resolve_android_package, run_final_project_check, run_gradle_build,
     save_android_spec, validate_file,
@@ -283,6 +284,10 @@ def _build_clean_retry_feedback(unmet_issues: list[str], fallback_log: str) -> s
 # --------------------------------------------------------------------------- #
 INCREMENTAL_SUFFIXES = {".py", ".kt", ".java", ".cpp", ".cc", ".cxx", ".js", ".ts"}
 MAX_GRADLE_REPAIR_ROUNDS = 3
+# Rundele buclei verificare finală -> audit -> reverificare. Eșecurile de
+# build vin în straturi (configurare, apoi cod), deci o singură rundă urmată
+# de upload e o finalizare falsă (cazul WizMusic, 2026-12-19).
+MAX_FINAL_REPAIR_ROUNDS = 3
 _STUB_MARKERS = (
     "NotImplementedError", "TODO(", "TODO:", 'throw new Error("TODO', 'std::runtime_error("TODO',
 )
@@ -642,6 +647,27 @@ def _read_journal(project_dir: str, rel: str) -> dict:
     return {}
 
 
+def plan_missing_files(project_dir: str, steps: list[dict]) -> list[str]:
+    """Fișierele din plan care nu există pe disc, în ordinea planului.
+
+    Completitudinea planului se judecă independent de etapa de build: un build
+    picat la configurare maschează referințele nerezolvate pe care fișierele
+    lipsă le vor cauza după repararea configurării (cazul WizMusic: 4 fișiere
+    din plan lipsă, trecute cu vederea de audit)."""
+    missing: list[str] = []
+    for step in steps or []:
+        rel = str(step.get("path") or "").strip()
+        if not rel:
+            continue
+        try:
+            target = safe_join(project_dir, rel)
+        except ValueError:
+            continue
+        if not target.is_file() and rel not in missing:
+            missing.append(rel)
+    return missing
+
+
 def build_final_report(
     project_dir: str,
     project_type: str,
@@ -691,9 +717,29 @@ def build_final_report(
         for rel in blocked or []:
             lines.append(f"- ⏭ `{rel}` — omis deoarece o dependență directă a eșuat")
 
+    missing = plan_missing_files(project_dir, steps)
+    if missing:
+        lines.append("")
+        lines.append("**Fișiere din plan lipsă pe disc:**")
+        for rel in missing:
+            lines.append(f"- ✘ `{rel}` — în plan, dar nu există pe disc")
+
     if final_check is not None:
         lines.append("")
         lines.append(f"**Verificare finală cap-coadă:** {'✔' if final_check.ok else '✘'} {final_check.summary}")
+        if not final_check.ok:
+            lines.append("")
+            lines.append("**Aplicația NU e gata.** Bucla de reparare s-a încheiat fără verificare finală reușită.")
+            tail = (final_check.output or "").strip()
+            if tail:
+                lines.append(f"- Eroare rămasă: {tail[-600:]}")
+            lines.append(
+                "- Pasul următor: corectează cauza de mai sus (sau apasă «Verifică proiectul» "
+                "pentru o nouă rundă de audit + reparație), apoi rulează din nou verificarea finală. "
+                "Semnul de succes rămâne linia de build reușit, nu upload-ul pe GitHub.")
+        lines.append("")
+        lines.append("**Build vs upload:** raportul acesta judecă doar verificarea (build). "
+                     "Upload-ul pe GitHub se raportează separat și nu înseamnă build reușit.")
 
     lines.extend([
         "",
@@ -2235,6 +2281,71 @@ class PipelineWorker(QThread):
         return failed, blocked
 
     # ----- Android: build + reparație automată pe erorile Gradle (Faza 3) -- #
+    def _repair_one_gradle_file(self, rel_err: str, err_lines: list[str],
+                                android_spec: dict, round_idx: int) -> bool:
+        """O reparație Gradle pe un fișier: model local, escaladare Gemini la blocaj.
+
+        Returnează True dacă fișierul a fost rescris cu o corecție acceptată."""
+        architect = self.session.architect
+        assert architect is not None
+        self._check()
+        try:
+            target = safe_join(self.project_dir, rel_err)
+        except ValueError:
+            return False
+        if not target.is_file():
+            return False
+        current_code = target.read_text(encoding="utf-8", errors="replace")
+        contract = load_step_contract(self.project_dir, rel_err)
+        pmap = build_project_map(self.project_dir, exclude={rel_err})
+        self._refresh_file_index()
+        ctx = self._context_for(rel_err, (contract or {}).get("depends_on", []), current_code)
+
+        self.agent_log.emit(f"🔧 Reparație Gradle → {rel_err} ({len(err_lines)} erori)", "task")
+        fixed: Optional[str] = None
+        try:
+            fixed = self.qwen.fix_gradle_errors(
+                rel_err, err_lines, current_code, android_spec,
+                contract=contract, context=ctx, project_map=pmap,
+                project_files=self._index_paths(),
+                on_token=self._on_token, cancel=self.cancel,
+                attempt=round_idx,
+            )
+            self._flush()
+        except (PatchError, AgentError) as exc:
+            self._flush()
+            self.agent_log.emit(f"🆘 Escaladare Gradle la Gemini pentru {rel_err}: {exc}", "warn")
+            try:
+                ref_fix = architect.escalate_fix(
+                    rel_err, "Android file failing Gradle compilation",
+                    json.dumps(android_spec, ensure_ascii=False),
+                    current_code, "\n".join(err_lines), "Android",
+                    self.cancel, peer_signatures=pmap,
+                )
+                fixed = apply_patches(current_code, ref_fix, rel=rel_err)
+            except (PatchError, AgentError) as esc_exc:
+                self.console.emit(f"⚠ Escaladarea Gradle pentru {rel_err} a eșuat: {esc_exc}")
+                fixed = None
+        if fixed is None:
+            return False
+        prob = sanity_problem(fixed, rel_err)
+        if prob:
+            self.console.emit(f"⚠ Corecția Gradle pentru {rel_err} respinsă la sanity check: {prob}")
+            return False
+        atomic_write_verified(target, fixed)
+        _record_attempt_artifact(
+            self.project_dir, rel_err, 100 + round_idx, fixed, "gradle_fix",
+            "\n".join(err_lines), 90)
+        _update_attempt_journal(
+            self.project_dir, rel_err,
+            AttemptRecord(attempt=100 + round_idx, code=fixed, sanity_ok=True, syntax_ok=True,
+                          verdict="GRADLE_FIX", score=90,
+                          unmet_issues=list(err_lines)),
+            AttemptRecord(attempt=100 + round_idx, code=fixed, sanity_ok=True, syntax_ok=True,
+                          verdict="GRADLE_FIX", score=90),
+        )
+        return True
+
     def _run_android_build_and_repair(self) -> tuple[bool, str]:
         """Rulează assembleDebug și repară automat fișierele cu erori (max 3 runde de reparație)."""
         proj_path = Path(self.project_dir)
@@ -2242,6 +2353,25 @@ class PipelineWorker(QThread):
         assert architect is not None
         android_spec = load_android_spec(self.project_dir)
         last_out = ""
+
+        # Runda locală (înainte de Gradle): capcanele de configurare cunoscute
+        # (ex. android.useAndroidX=true lipsă) se repară fără o rundă de build arsă.
+        local_problems = android_local_config_problems(proj_path)
+        if local_problems:
+            self.agent_log.emit(
+                "⚠ Verificare locală Android (înainte de Gradle):\n"
+                + "\n".join(f"• {p}" for p in local_problems),
+                "warn",
+            )
+            if not (proj_path / "gradle.properties").is_file():
+                atomic_write_verified(proj_path / "gradle.properties", "")
+            self._repair_one_gradle_file("gradle.properties", local_problems, android_spec, 0)
+            remaining = android_local_config_problems(proj_path)
+            if remaining:
+                self.console.emit(
+                    "⚠ Problemele locale Android rămân după reparație; "
+                    "build-ul va arăta eroarea reală.")
+
         for round_idx in range(1, MAX_GRADLE_REPAIR_ROUNDS + 1):
             self._check()
             ok_build, build_out, gradle_errors = run_gradle_build(
@@ -2265,66 +2395,15 @@ class PipelineWorker(QThread):
                 else:
                     break
             for rel_err, err_lines in gradle_errors.items():
-                self._check()
-                try:
-                    target = safe_join(self.project_dir, rel_err)
-                except ValueError:
-                    continue
-                if not target.is_file():
-                    continue
-                current_code = target.read_text(encoding="utf-8", errors="replace")
-                contract = load_step_contract(self.project_dir, rel_err)
-                pmap = build_project_map(self.project_dir, exclude={rel_err})
-                self._refresh_file_index()
-                ctx = self._context_for(rel_err, (contract or {}).get("depends_on", []), current_code)
-
-                self.agent_log.emit(f"🔧 Reparație Gradle → {rel_err} ({len(err_lines)} erori)", "task")
-                fixed: Optional[str] = None
-                try:
-                    fixed = self.qwen.fix_gradle_errors(
-                        rel_err, err_lines, current_code, android_spec,
-                        contract=contract, context=ctx, project_map=pmap,
-                        project_files=self._index_paths(),
-                        on_token=self._on_token, cancel=self.cancel,
-                        attempt=round_idx,
-                    )
-                    self._flush()
-                except (PatchError, AgentError) as exc:
-                    self._flush()
-                    self.agent_log.emit(f"🆘 Escaladare Gradle la Gemini pentru {rel_err}: {exc}", "warn")
-                    try:
-                        ref_fix = architect.escalate_fix(
-                            rel_err, "Android file failing Gradle compilation",
-                            json.dumps(android_spec, ensure_ascii=False),
-                            current_code, "\n".join(err_lines), "Android",
-                            self.cancel, peer_signatures=pmap,
-                        )
-                        fixed = apply_patches(current_code, ref_fix, rel=rel_err)
-                    except (PatchError, AgentError) as esc_exc:
-                        self.console.emit(f"⚠ Escaladarea Gradle pentru {rel_err} a eșuat: {esc_exc}")
-                        fixed = None
-                if fixed is None:
-                    continue
-                prob = sanity_problem(fixed, rel_err)
-                if prob:
-                    self.console.emit(f"⚠ Corecția Gradle pentru {rel_err} respinsă la sanity check: {prob}")
-                    continue
-                atomic_write_verified(target, fixed)
-                _record_attempt_artifact(
-                    self.project_dir, rel_err, 100 + round_idx, fixed, "gradle_fix",
-                    "\n".join(err_lines), 90)
-                _update_attempt_journal(
-                    self.project_dir, rel_err,
-                    AttemptRecord(attempt=100 + round_idx, code=fixed, sanity_ok=True, syntax_ok=True,
-                                  verdict="GRADLE_FIX", score=90,
-                                  unmet_issues=list(err_lines)),
-                    AttemptRecord(attempt=100 + round_idx, code=fixed, sanity_ok=True, syntax_ok=True,
-                                  verdict="GRADLE_FIX", score=90),
-                )
+                self._repair_one_gradle_file(rel_err, err_lines, android_spec, round_idx)
         # Verificare finală după ultima rundă de reparații
         ok_final, final_out, _ = run_gradle_build(proj_path, log=self.console.emit, cancel=self.cancel)
         if ok_final:
             self.console.emit("✔ Gradle build reușit!")
+        else:
+            self.agent_log.emit(
+                f"✘ Bucla de reparare Gradle s-a încheiat după {MAX_GRADLE_REPAIR_ROUNDS} runde "
+                "fără build reușit — aplicația NU e gata.", "warn")
         return ok_final, final_out or last_out
 
     def _android_build_repair_and_deploy(self) -> bool:
@@ -2366,41 +2445,110 @@ class PipelineWorker(QThread):
             return inject_android_constraints(steps, spec)
         return steps
 
+    def _missing_plan_steps(self, known_paths: Optional[set] = None) -> list[dict]:
+        """Pașii din planul salvat (checkpoint) ale căror fișiere lipsesc de pe disc.
+
+        Auditul repară fișierele existente; fără completarea asta, fișierele din
+        plan niciodată generate rămân lipsă și build-ul pică pe referințe
+        nerezolvate (cazul WizMusic: oprit la 12/18, 4 fișiere lipsă)."""
+        state = load_state(self.project_dir)
+        plan_steps = (state or {}).get("steps") or []
+        missing = plan_missing_files(self.project_dir, plan_steps)
+        if not missing:
+            return []
+        known = known_paths or set()
+        return [s for s in plan_steps if s.get("path") in missing and s.get("path") not in known]
+
+    def _complete_missing_plan_files(
+        self, steps: list[dict], failed: list[str], blocked: list[str],
+    ) -> tuple[list[dict], list[str], list[str]]:
+        """Generează fișierele din plan lipsă de pe disc, prin fluxul normal.
+
+        Completitudinea se judecă independent de build: raportăm și generăm
+        fișierele lipsă chiar dacă build-ul ar pica mai devreme la configurare."""
+        missing = plan_missing_files(self.project_dir, steps)
+        if not missing:
+            return steps, failed, blocked
+        self.agent_log.emit(
+            "⚠ Fișiere din plan lipsă pe disc — le generez acum:\n"
+            + "\n".join(f"• {rel}" for rel in missing),
+            "warn",
+        )
+        missing_steps = [s for s in steps if s.get("path") in missing]
+        save_plan_contracts(self.project_dir, missing_steps)
+        f2, b2 = self._run_steps(missing_steps)
+        failed = failed + [f for f in f2 if f not in failed]
+        blocked = blocked + [b for b in b2 if b not in blocked]
+        still_missing = plan_missing_files(self.project_dir, steps)
+        if still_missing:
+            self.agent_log.emit(
+                "✘ Fișiere din plan încă lipsă după generare: "
+                + ", ".join(still_missing), "warn")
+        else:
+            self.agent_log.emit("✔ Planul e complet pe disc: toate fișierele din plan există.", "ok")
+        return steps, failed, blocked
+
     def _run_final_check_and_report(
         self, steps: list[dict], failed: list[str], blocked: list[str],
     ) -> tuple[RunResult, list[dict], list[str], list[str]]:
-        """Verificarea cap-coadă; la eșec, o singură rundă de reparație prin audit, apoi raportul.
+        """Completitudinea planului, apoi verificarea cap-coadă cu buclă de reparație.
 
-        Returnează (rezultat_final, steps_actualizate, failed, blocked)."""
+        Bucla rulează până la verificare reușită sau epuizarea rundelor
+        (MAX_FINAL_REPAIR_ROUNDS): eșecurile vin în straturi, deci o singură
+        rundă urmată de upload e o finalizare falsă. Returnează
+        (rezultat_final, steps_actualizate, failed, blocked)."""
+        steps, failed, blocked = self._complete_missing_plan_files(steps, failed, blocked)
+
         final = run_final_project_check(
             self.project_type, self.project_dir, self.session.entry_file,
             self.console.emit, self.cancel)
         self.console.emit(f"{'✔' if final.ok else '✘'} Verificare finală: {final.summary}")
 
-        if not final.ok:
+        round_idx = 0
+        while not final.ok and round_idx < MAX_FINAL_REPAIR_ROUNDS:
             architect = self.session.architect
-            if architect is not None:
-                self._check()
-                self.agent_log.emit("🛠 Verificarea finală a picat — o rundă de reparație prin audit…", "warn")
-                files = list_project_files(self.project_dir)
-                audit = architect.audit(
-                    (self.text or "") + f"\n\nVerificarea finală cap-coadă a eșuat:\n{final.as_log(2000)}",
-                    self.project_type, files, self._read_files(files, 80000), self.cancel,
-                    contracts=self._load_contracts_map(),
-                )
-                self.chat_message.emit("Gemini (Audit)", audit["summary"])
-                tasks = self._inject_android_constraints_if_needed(audit["tasks"])
-                if tasks:
-                    save_plan_contracts(self.project_dir, tasks)
-                    f2, b2 = self._run_steps(tasks)
-                    failed = failed + [f for f in f2 if f not in failed]
-                    blocked = blocked + [b for b in b2 if b not in blocked]
-                    known = {s["path"] for s in steps}
-                    steps = steps + [t for t in tasks if t["path"] not in known]
-                    final = run_final_project_check(
-                        self.project_type, self.project_dir, self.session.entry_file,
-                        self.console.emit, self.cancel)
-                    self.console.emit(f"{'✔' if final.ok else '✘'} Reverificare finală: {final.summary}")
+            if architect is None:
+                break
+            round_idx += 1
+            self._check()
+            self.agent_log.emit(
+                f"🛠 Verificarea finală a picat — runda de reparație {round_idx}/{MAX_FINAL_REPAIR_ROUNDS} prin audit…",
+                "warn")
+            files = list_project_files(self.project_dir)
+            audit = architect.audit(
+                (self.text or "") + f"\n\nVerificarea finală cap-coadă a eșuat:\n{final.as_log(2000)}",
+                self.project_type, files, self._read_files(files, 80000), self.cancel,
+                contracts=self._load_contracts_map(),
+            )
+            self.chat_message.emit("Gemini (Audit)", audit["summary"])
+            tasks = self._inject_android_constraints_if_needed(audit["tasks"])
+            known = {s["path"] for s in steps}
+            tasks = tasks + [t for t in self._missing_plan_steps(known) if t["path"] not in {x["path"] for x in tasks}]
+            if not tasks:
+                self.agent_log.emit(
+                    "⚠ Auditul nu a produs task-uri concrete de reparație; opresc bucla.", "warn")
+                break
+            save_plan_contracts(self.project_dir, tasks)
+            f2, b2 = self._run_steps(tasks)
+            failed = failed + [f for f in f2 if f not in failed]
+            blocked = blocked + [b for b in b2 if b not in blocked]
+            steps = steps + [t for t in tasks if t["path"] not in known]
+            steps, failed, blocked = self._complete_missing_plan_files(steps, failed, blocked)
+            final = run_final_project_check(
+                self.project_type, self.project_dir, self.session.entry_file,
+                self.console.emit, self.cancel)
+            self.console.emit(
+                f"{'✔' if final.ok else '✘'} Reverificare finală (runda {round_idx}/{MAX_FINAL_REPAIR_ROUNDS}): {final.summary}")
+
+        if not final.ok:
+            self.agent_log.emit(
+                f"✘ Bucla de reparație s-a încheiat după {round_idx} rundă/runde fără verificare "
+                "finală reușită — aplicația NU e gata. "
+                f"Eroare rămasă: {final.summary} "
+                "Pasul următor: corectează cauza din raportul final sau apasă «Verifică proiectul» "
+                "pentru o nouă rundă de audit + reparație.",
+                "warn",
+            )
 
         report = build_final_report(self.project_dir, self.project_type, steps, failed, blocked, final)
         self.chat_message.emit("AutoDev (Raport)", report)
@@ -2427,6 +2575,15 @@ class PipelineWorker(QThread):
                                 contracts=self._load_contracts_map())
         self.chat_message.emit("Gemini (Audit)", audit["summary"])
         tasks = self._inject_android_constraints_if_needed(audit["tasks"])
+        # Auditul repară fișierele existente; fișierele din plan niciodată
+        # generate se adaugă aici, ca planul să se completeze singur.
+        task_paths = {t["path"] for t in tasks}
+        missing_steps = [t for t in self._missing_plan_steps() if t["path"] not in task_paths]
+        if missing_steps:
+            self.agent_log.emit(
+                "⚠ Fișiere din plan lipsă pe disc (le adaug la reparații):\n"
+                + "\n".join(f"• {t['path']}" for t in missing_steps), "warn")
+            tasks = tasks + missing_steps
         save_plan_contracts(self.project_dir, tasks)
         if not tasks:
             if audit.get("ok"):
@@ -2570,7 +2727,11 @@ class PipelineWorker(QThread):
         failed, blocked = self._run_steps(tasks)
         if "android" in self.project_type.lower() and not failed and not blocked:
             self._android_build_repair_and_deploy()
-        final, _steps, failed, blocked = self._run_final_check_and_report(tasks, failed, blocked)
+        state = load_state(self.project_dir)
+        plan_steps = list((state or {}).get("steps") or [])
+        known_paths = {s.get("path") for s in plan_steps}
+        steps_all = plan_steps + [t for t in tasks if t["path"] not in known_paths]
+        final, _steps, failed, blocked = self._run_final_check_and_report(steps_all, failed, blocked)
         ok = not failed and not blocked and final.ok
         summary = f"Modificări aplicate: {len(tasks) - len(failed) - len(blocked)}/{len(tasks)} fișiere acceptate."
         if failed:
@@ -2599,10 +2760,21 @@ class PipelineWorker(QThread):
         )
         self.chat_message.emit("Gemini (Audit)", audit["summary"])
         tasks = self._inject_android_constraints_if_needed(audit.get("tasks", []))
+        # Completitudinea planului, independent de verdictul auditului: fișierele
+        # din plan lipsă de pe disc devin task-uri de generare, nu sunt trecute
+        # cu vederea (cazul WizMusic: auditul a reparat 2 fișiere, 4 lipseau).
+        task_paths = {t["path"] for t in tasks}
+        missing_steps = [t for t in self._missing_plan_steps() if t["path"] not in task_paths]
+        if missing_steps:
+            self.agent_log.emit(
+                "⚠ Fișiere din plan lipsă pe disc (le generez în audit):\n"
+                + "\n".join(f"• {t['path']}" for t in missing_steps), "warn")
+            tasks = tasks + missing_steps
         save_plan_contracts(self.project_dir, tasks)
         if not tasks:
             self.agent_log.emit(f"✔ Audit finalizat: {audit['summary']}", "ok")
-            steps = [{"path": f} for f in files]
+            state = load_state(self.project_dir)
+            steps = list((state or {}).get("steps") or [{"path": f} for f in files])
             final, _s, failed, blocked = self._run_final_check_and_report(steps, [], [])
             summary = "Auditul nu a găsit probleme de integrare sau fișiere greșite."
             summary += f" Verificare finală: {'✔' if final.ok else '✘'} {final.summary}"
@@ -2616,7 +2788,11 @@ class PipelineWorker(QThread):
         failed, blocked = self._run_steps(tasks)
         if "android" in self.project_type.lower() and not failed and not blocked:
             self._android_build_repair_and_deploy()
-        final, _steps, failed, blocked = self._run_final_check_and_report(tasks, failed, blocked)
+        state = load_state(self.project_dir)
+        plan_steps = list((state or {}).get("steps") or [])
+        known_paths = {s.get("path") for s in plan_steps}
+        steps_all = plan_steps + [t for t in tasks if t["path"] not in known_paths]
+        final, _steps, failed, blocked = self._run_final_check_and_report(steps_all, failed, blocked)
         ok = not failed and not blocked and final.ok
         summary = f"Audit & Reparații: {len(tasks) - len(failed) - len(blocked)}/{len(tasks)} fișiere corectate cu succes."
         if failed:
