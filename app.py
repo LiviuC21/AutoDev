@@ -5,6 +5,7 @@ import ast
 import html
 import json
 import os
+import queue
 import sys
 import zipfile
 import threading
@@ -16,7 +17,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from runner import (
     RunResult, android_local_config_problems, check_syntax_only,
-    deploy_and_capture_android, export_windows_exe,
+    deploy_and_capture_android, detect_project_type, export_windows_exe,
     gradle_error_excerpt, gradle_fallback_file,
     load_android_spec, open_android_studio, prepare_android_project,
     project_type_mismatch_message, resolve_android_package, run_final_project_check,
@@ -1194,6 +1195,75 @@ class PipelineWorker(QThread):
         )
         self._buffer: list[str] = []
         self._last_flush = 0.0
+        # PR #27 — starea live pentru telecomandă: o singură sursă de adevăr,
+        # citită de interfață la fiecare sincronizare API. Telefonul distinge
+        # generarea de audit și verificarea finală de Gradle, cu etapă, pas,
+        # fișier și încercare — nu doar „5/6 pași".
+        self._live_lock = threading.Lock()
+        self._live: dict = {
+            "phase": "pornire",
+            "mode": mode,
+            "step_index": 0,
+            "step_total": 0,
+            "stage": None,
+            "stage_name": "",
+            "current_file": "",
+            "attempt": 0,
+            "last_verdict": "",
+            "build_ok": None,
+            "build_summary": "",
+            "repair_round": 0,
+        }
+        # Coada de feedback de pe telefon (PR #27): interfața o atașează după
+        # construcție; workerul o golește la începutul fiecărei încercări și
+        # feedbackul intră în promptul încercării curente — nu mai e ignorat
+        # în tăcere în timpul rulării.
+        self.feedback_queue: Optional[queue.Queue] = None
+
+    def _set_live(self, **kwargs) -> None:
+        # Defensiv: workerii construiți în teste cu __new__ nu au starea live.
+        try:
+            with self._live_lock:
+                self._live.update(kwargs)
+        except (AttributeError, TypeError):
+            self._live_lock = threading.Lock()
+            self._live = dict(kwargs)
+
+    def live_snapshot(self) -> dict:
+        try:
+            with self._live_lock:
+                return dict(self._live)
+        except (AttributeError, TypeError):
+            return {}
+
+    def _drain_remote_feedback(self) -> str:
+        """Feedbackul de pe telefon primit în timpul rulării, ca bloc de prompt.
+
+        Se golește la începutul fiecărei încercări de producere și la fiecare
+        reparație Gradle: mesajul ajunge în promptul curent, jurnalizat
+        vizibil — niciodată ignorat în tăcere (defectul dovedit pe
+        2026-12-17). Returnează blocul de adăugat la feedback, sau ""."""
+        feedback_queue = getattr(self, "feedback_queue", None)
+        if not isinstance(feedback_queue, queue.Queue):
+            return ""
+        messages: list[str] = []
+        while True:
+            try:
+                messages.append(str(feedback_queue.get_nowait()))
+            except queue.Empty:
+                break
+        if not messages:
+            return ""
+        block = (
+            "\n\n--- Feedback de la utilizator (telefon, primit în timpul rulării) ---\n"
+            + "\n".join(f"- {m}" for m in messages)
+            + "\nȚine cont de acest feedback în codul scris acum."
+        )
+        self.agent_log.emit(
+            "📩 Feedback de pe telefon aplicat în promptul curent:\n"
+            + "\n".join(f"- {m}" for m in messages), "info")
+        self.console.emit("📩 Feedback de pe telefon aplicat în promptul curent.")
+        return block
 
     def _model_label(self) -> str:
         """Numele modelului local efectiv, pentru textele de jurnal (PR #20)."""
@@ -1237,8 +1307,14 @@ class PipelineWorker(QThread):
 
     def run(self) -> None:
         try:
+            self._set_live(phase={
+                "build": "generare", "resume": "generare",
+                "audit": "audit", "feedback": "feedback",
+            }.get(self.mode, self.mode))
             mismatch = self._project_type_mismatch()
             if mismatch:
+                self._set_live(phase="oprit (tip nepotrivit)",
+                               last_verdict=mismatch.splitlines()[0] if mismatch else "")
                 self.agent_log.emit(mismatch, "err")
                 self.console.emit(mismatch)
                 self.finished_run.emit(False, mismatch)
@@ -1271,6 +1347,7 @@ class PipelineWorker(QThread):
             self.console.emit("✘ Eroare neașteptată:\n" + traceback.format_exc())
             self.finished_run.emit(False, f"Eroare neașteptată: {exc}")
         finally:
+            self._set_live(phase="încheiat")
             self.qwen.unload()
             self.console.emit("🧹 Modelul local a fost eliberat din RAM.")
             
@@ -1868,8 +1945,14 @@ class PipelineWorker(QThread):
                 )
                 pending_scaffold_code = scaffold_code
 
+        # Feedbackul de pe telefon (PR #27) se acumulează per fișier: odată
+        # primit, rămâne în promptul încercărilor acestui fișier, chiar dacă
+        # feedbackul de review se rescrie între încercări.
+        remote_feedback_block = ""
         for attempt in range(start_attempt, MAX_ATTEMPTS + 1):
             self._check()
+            self._set_live(current_file=rel, attempt=attempt)
+            remote_feedback_block += self._drain_remote_feedback()
             current_base = best_record.code if best_record else None
 
             if attempt == 1:
@@ -1903,7 +1986,8 @@ class PipelineWorker(QThread):
                         project_map=pmap,
                         on_need_file=self._read_requested_file,
                         on_ask_gemini=lambda q: self._ask_gemini_hint(rel, q, step["requirements"]),
-                        previous_code=current_base, feedback=feedback,
+                        previous_code=current_base,
+                        feedback=(feedback or "") + remote_feedback_block if remote_feedback_block else feedback,
                         on_token=self._on_token, cancel=self.cancel,
                         contract=contract, attempt=attempt, force_full=force_full,
                     )
@@ -2101,6 +2185,7 @@ class PipelineWorker(QThread):
                         f"(scor {best_record.score}); am restaurat #{best_record.attempt}."
                     )
                 _update_attempt_journal(self.project_dir, rel, rec, best_record)
+                self._set_live(last_verdict=f"{rel}: REFA (scor {score})")
                 self.agent_log.emit(
                     f"Verdict {rel}: REFA (scor {score})\n{rec.raw_notes}", "warn")
                 rejection_reasons.extend(cross_problems)
@@ -2147,6 +2232,7 @@ class PipelineWorker(QThread):
                 )
 
             _update_attempt_journal(self.project_dir, rel, rec, best_record)
+            self._set_live(last_verdict=f"{rel}: {verdict} (scor {score})")
 
             self.agent_log.emit(
                 f"Verdict {rel}: {verdict} (scor {score})" + (f"\n{notes}" if notes else ""),
@@ -2385,6 +2471,11 @@ class PipelineWorker(QThread):
         for index, step in enumerate(steps, 1):
             self._check()
             rel = step["path"]
+            self._set_live(
+                step_index=index, step_total=len(steps), current_file=rel,
+                stage=stages.get(rel),
+                stage_name=ANDROID_STAGE_NAMES[stages[rel]] if rel in stages else "",
+                attempt=0)
             stage_suffix = (
                 f" · etapa {stages[rel]} ({ANDROID_STAGE_NAMES[stages[rel]]})"
                 if rel in stages else "")
@@ -2444,6 +2535,11 @@ class PipelineWorker(QThread):
         ctx = self._context_for(rel_err, (contract or {}).get("depends_on", []), current_code)
 
         self.agent_log.emit(f"🔧 Reparație Gradle → {rel_err} ({len(err_lines)} erori)", "task")
+        # Feedbackul de pe telefon primit între timp intră și în reparația
+        # Gradle curentă (PR #27), ca linie numită explicit pentru model.
+        remote_fb = self._drain_remote_feedback()
+        if remote_fb:
+            err_lines = list(err_lines) + [remote_fb.strip()]
         fixed: Optional[str] = None
         try:
             fixed = self.qwen.fix_gradle_errors(
@@ -2491,6 +2587,7 @@ class PipelineWorker(QThread):
 
     def _run_android_build_and_repair(self) -> tuple[bool, str]:
         """Rulează assembleDebug și repară automat fișierele cu erori (max 3 runde de reparație)."""
+        self._set_live(phase="Gradle")
         proj_path = Path(self.project_dir)
         architect = self.session.architect
         assert architect is not None
@@ -2708,9 +2805,12 @@ class PipelineWorker(QThread):
         steps, failed, blocked = self._complete_missing_plan_files(steps, failed, blocked)
         failed, blocked = self._reverify_glue_files(steps, failed, blocked)
 
+        self._set_live(phase="verificare finală")
         final = run_final_project_check(
             self.project_type, self.project_dir, self.session.entry_file,
             self.console.emit, self.cancel)
+        self._set_live(build_ok=final.ok, build_summary=final.summary,
+                       last_verdict=f"Verificare finală: {final.summary}")
         self.console.emit(f"{'✔' if final.ok else '✘'} Verificare finală: {final.summary}")
 
         round_idx = 0
@@ -2720,6 +2820,7 @@ class PipelineWorker(QThread):
                 break
             round_idx += 1
             self._check()
+            self._set_live(phase="reparație prin audit", repair_round=round_idx)
             self.agent_log.emit(
                 f"🛠 Verificarea finală a picat — runda de reparație {round_idx}/{MAX_FINAL_REPAIR_ROUNDS} prin audit…",
                 "warn")
@@ -2744,9 +2845,12 @@ class PipelineWorker(QThread):
             steps = steps + [t for t in tasks if t["path"] not in known]
             steps, failed, blocked = self._complete_missing_plan_files(steps, failed, blocked)
             failed, blocked = self._reverify_glue_files(steps, failed, blocked)
+            self._set_live(phase="verificare finală")
             final = run_final_project_check(
                 self.project_type, self.project_dir, self.session.entry_file,
                 self.console.emit, self.cancel)
+            self._set_live(build_ok=final.ok, build_summary=final.summary,
+                           last_verdict=f"Reverificare finală (runda {round_idx}/{MAX_FINAL_REPAIR_ROUNDS}): {final.summary}")
             self.console.emit(
                 f"{'✔' if final.ok else '✘'} Reverificare finală (runda {round_idx}/{MAX_FINAL_REPAIR_ROUNDS}): {final.summary}")
 
@@ -2777,6 +2881,7 @@ class PipelineWorker(QThread):
         """Auditul global pe contracte; aplică automat corecțiile. Returnează (failed, blocked, tasks)."""
         architect = self.session.architect
         assert architect is not None
+        self._set_live(phase="audit")
         self._check()
         files = list_project_files(self.project_dir)
         self.agent_log.emit("🔎 Gemini face auditul final pe tot proiectul (contra fișelor-contract)…", "info")
@@ -3292,6 +3397,25 @@ class MainWindow(QMainWindow):
         self.remote_api.stop_requested.connect(self._stop)
         self.remote_api.resume_requested.connect(self._resume)
         self.remote_api.feedback_requested.connect(self._on_remote_feedback)
+        # PR #27 — telecomanda completă: control + oglindire.
+        self.remote_api.select_requested.connect(self._on_remote_select)
+        self.remote_api.set_type_requested.connect(self._on_remote_set_type)
+        self.remote_api.start_requested.connect(self._on_remote_start)
+        self.remote_api.audit_requested.connect(self._audit_project)
+        self.remote_api.clarify_answered.connect(self._on_remote_clarify)
+        self.remote_api.projects_provider = self._remote_projects
+        self.remote_api.report_provider = self._remote_report
+        self.remote_api.apk_provider = self._remote_apk_path
+        # Coada de feedback de pe telefon: workerul o golește la fiecare
+        # încercare; cât rularea e activă, mesajele nu se mai pierd în tăcere.
+        self._remote_feedback_queue: queue.Queue = queue.Queue()
+        # Chestionarul de clarificare pornit de pe telefon: întrebările se
+        # expun prin API în loc de dialogul modal de pe laptop.
+        self._remote_clarify = False
+        self._clarify_data: Optional[dict] = None
+        # Ultimul verdict de rulare, pentru raportul structurat de pe telefon.
+        self._last_run_ok: Optional[bool] = None
+        self._last_run_summary = ""
         self._build_ui()
         self._restore()
         # PR #20: serverul API pornește automat la fiecare lansare, fără
@@ -3646,7 +3770,7 @@ class MainWindow(QMainWindow):
     def _on_agent_log(self, text: str, kind: str) -> None:
         self._append(self.agent_view, text, COLORS.get(kind, COLORS["info"]))
         self.agent_view.append("")
-        self.remote_api.push_agent_log(text)
+        self.remote_api.push_agent_log(text, kind)
 
     def _on_console(self, text: str) -> None:
         for line in text.splitlines() or [""]:
@@ -3670,11 +3794,22 @@ class MainWindow(QMainWindow):
         self.code_view.setPlainText(text)
         self.code_view.moveCursor(QTextCursor.MoveOperation.End)
         self.remote_api.update_status(current_file=title)
+        # Oglinda pentru telefon (PR #27): titlul „<fișier> — încercarea A/5"
+        # se desface în fișier + încercare, ca telefonul să le arate structurat.
+        file_part, _, attempt_part = title.partition(" — încercarea ")
+        attempt_no = 0
+        if attempt_part:
+            try:
+                attempt_no = int(attempt_part.split("/")[0].strip())
+            except ValueError:
+                attempt_no = 0
+        self.remote_api.set_code(file_part.strip(), attempt_no, title, text)
 
     def _on_code_chunk(self, chunk: str) -> None:
         self.code_view.moveCursor(QTextCursor.MoveOperation.End)
         self.code_view.insertPlainText(chunk)
         self.code_view.ensureCursorVisible()
+        self.remote_api.append_code(chunk)
 
     # ----- acțiuni --------------------------------------------------------- #
     def _choose_dir(self) -> None:
@@ -3849,6 +3984,13 @@ class MainWindow(QMainWindow):
 
     def _stop(self) -> None:
         self.cancel.set()
+        if self._clarify_data is not None:
+            # Chestionarul remote în așteptare se anulează curat la Stop.
+            self._clarify_data = None
+            self._remote_clarify = False
+            self._pending_build = None
+            self.remote_api.set_clarify(None)
+            self._on_console("📋 Chestionarul de pe telefon a fost anulat prin Stop.")
         self.stop_button.setEnabled(False)
         self._on_console("⛔ Stop cerut… aștept oprirea proceselor.")
 
@@ -4023,6 +4165,16 @@ class MainWindow(QMainWindow):
 
     def _on_clarify_ready(self, data: dict) -> None:
         self._set_running(False)
+        if self._remote_clarify:
+            # Pornire de pe telefon: întrebările se expun prin API în loc de
+            # dialogul modal; rularea pornește la răspunsurile de pe telefon
+            # (POST /api/clarify) sau la skip, cu presupuneri jurnalizate.
+            self._clarify_data = data
+            self.remote_api.set_clarify(data)
+            self._on_console(
+                "📋 Chestionarul e pe telefon: răspunde prin telecomandă sau sari peste el (skip).")
+            self._sync_api_status()
+            return
         pending = self._pending_build
         self._pending_build = None
         if not pending:
@@ -4040,6 +4192,9 @@ class MainWindow(QMainWindow):
 
     def _on_clarify_failed(self, msg: str) -> None:
         self._set_running(False)
+        self._remote_clarify = False
+        self._clarify_data = None
+        self.remote_api.set_clarify(None)
         pending = self._pending_build
         self._pending_build = None
         self._on_agent_log(f"✘ Chestionar: {msg}", "err")
@@ -4058,12 +4213,15 @@ class MainWindow(QMainWindow):
         worker.code_chunk.connect(self._on_code_chunk)
         worker.console.connect(self._on_console)
         worker.finished_run.connect(self._on_finished)
+        worker.feedback_queue = getattr(self, "_remote_feedback_queue", None)
         self.worker = worker
         self._set_running(True)
         self._on_agent_log(f"━━ {'Proiect nou' if mode == 'build' else 'Feedback'} ━━", "plan")
         worker.start()
 
     def _on_finished(self, ok: bool, summary: str) -> None:
+        self._last_run_ok = ok
+        self._last_run_summary = summary
         self._set_running(False)
         self._chat_add("Sistem", ("✅ " if ok else "⚠ ") + summary)
         self._update_resume_button()
@@ -4156,6 +4314,7 @@ class MainWindow(QMainWindow):
         worker.code_chunk.connect(self._on_code_chunk)
         worker.console.connect(self._on_console)
         worker.finished_run.connect(self._on_finished)
+        worker.feedback_queue = getattr(self, "_remote_feedback_queue", None)
         self.worker = worker
         self._resume_when_idle = False
         self._set_running(True)
@@ -4271,6 +4430,13 @@ class MainWindow(QMainWindow):
         done_cnt = len(state.get("completed", [])) if state else 0
         total_cnt = len(state.get("steps", [])) if state else 0
         running = (self.worker is not None and self.worker.isRunning())
+        # PR #27 — status bogat: tipul detectat din structură + starea live a
+        # workerului (etapă/pas/fișier/încercare/verdict/build), ca telefonul
+        # să distingă auditul de generare și să vadă unde e rularea.
+        detected = detect_project_type(project_dir) if project_dir else None
+        live: dict = {}
+        if self.worker is not None and hasattr(self.worker, "live_snapshot"):
+            live = self.worker.live_snapshot()
         self.remote_api.update_status(
             running=running,
             project_dir=project_dir,
@@ -4280,10 +4446,194 @@ class MainWindow(QMainWindow):
             can_resume=self.resume_button.isEnabled(),
             progress_done=done_cnt,
             progress_total=total_cnt,
+            detected_type=detected[0] if detected else "",
+            mode=live.get("mode", ""),
+            phase=live.get("phase", "oprit" if not running else ""),
+            step_index=live.get("step_index", 0),
+            step_total=live.get("step_total", 0),
+            stage=live.get("stage"),
+            stage_name=live.get("stage_name", ""),
+            attempt=live.get("attempt", 0),
+            last_verdict=live.get("last_verdict", ""),
+            build_ok=live.get("build_ok"),
+            build_summary=live.get("build_summary", ""),
+            repair_round=live.get("repair_round", 0),
+            pending_feedback=(self._remote_feedback_queue.qsize()
+                              if getattr(self, "_remote_feedback_queue", None) is not None else 0),
         )
+        if live.get("current_file"):
+            self.remote_api.update_status(current_file=live["current_file"])
+
+    # ----- telecomandă (PR #27): control de pe telefon ---------------------- #
+    def _remote_projects(self) -> list[dict]:
+        """Proiectele din folderul de proiecte, cu tipul detectat fiecare."""
+        current = self.dir_edit.text().strip()
+        root = Path(current).parent if current else Path.home() / "Proiecte"
+        if not root.is_dir():
+            root = Path.home()
+        projects: list[dict] = []
+        try:
+            entries = sorted(p for p in root.iterdir() if p.is_dir())
+        except OSError:
+            return projects
+        for entry in entries[:50]:
+            detected = detect_project_type(entry)
+            state = load_state(str(entry))
+            if detected is None and not state and not (entry / ".git").exists():
+                continue
+            projects.append({
+                "name": entry.name,
+                "path": str(entry),
+                "detected_type": detected[0] if detected else "",
+                "has_checkpoint": bool(state and state.get("steps")),
+                "done": bool(state and state.get("done")),
+                "selected": str(entry) == current,
+            })
+        return projects
+
+    def _remote_report(self) -> dict:
+        """Raportul final + verdictul structurat, pentru telefon."""
+        project_dir = self.dir_edit.text().strip()
+        report_path = Path(project_dir) / ".autodev" / "last_report.md" if project_dir else None
+        report_text = ""
+        if report_path is not None and report_path.is_file():
+            try:
+                report_text = report_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                report_text = ""
+        state = load_state(project_dir) if project_dir else None
+        failed_files = list(state.get("failed", [])) if state else []
+        blocked_files = list(state.get("blocked", [])) if state else []
+        build_ok = getattr(self, "_last_run_ok", None)
+        if build_ok is None and report_text:
+            if "Verificare finală cap-coadă:** ✔" in report_text:
+                build_ok = True
+            elif "Verificare finală cap-coadă:** ✘" in report_text:
+                build_ok = False
+        return {
+            "project_dir": project_dir,
+            "project_type": self.type_combo.currentText(),
+            "build_ok": build_ok,
+            "summary": getattr(self, "_last_run_summary", ""),
+            "failed_files": failed_files,
+            "blocked_files": blocked_files,
+            "report_exists": bool(report_text),
+            "report_markdown": report_text[:20000],
+        }
+
+    def _remote_apk_path(self) -> Optional[Path]:
+        """APK-ul debug al proiectului curent, dacă build-ul l-a produs."""
+        project_dir = self.dir_edit.text().strip()
+        if not project_dir:
+            return None
+        outputs = Path(project_dir) / "app" / "build" / "outputs" / "apk"
+        preferred = outputs / "debug" / "app-debug.apk"
+        if preferred.is_file():
+            return preferred
+        if outputs.is_dir():
+            apks = sorted(outputs.rglob("*.apk"), key=lambda p: p.stat().st_mtime, reverse=True)
+            if apks:
+                return apks[0]
+        return None
+
+    def _on_remote_select(self, project_dir: str) -> None:
+        if self.worker is not None and self.worker.isRunning():
+            self._on_console("📱 Selectare de pe telefon respinsă: o rulare e activă.")
+            return
+        self.dir_edit.setText(project_dir)
+        self._persist_choice()
+        self._update_resume_button()
+        self._on_console(f"📱 Proiect ales de pe telefon: {project_dir}")
+
+    def _on_remote_set_type(self, project_type: str) -> None:
+        if self.worker is not None and self.worker.isRunning():
+            self._on_console("📱 Schimbare de tip de pe telefon respinsă: o rulare e activă.")
+            return
+        # Alegerea de pe telefon e selecția lui Liviu: intră în selector și
+        # se persistă ca orice alegere din interfață; garda de tip o respectă.
+        self.type_combo.setCurrentText(project_type)
+        self._on_console(f"📱 Tip setat de pe telefon: «{project_type}».")
+        self._sync_api_status()
+
+    def _on_remote_start(self, prompt: str, project_dir: str, project_type: str) -> None:
+        if (self.worker is not None and self.worker.isRunning()) or (
+            self.clarify_worker is not None and self.clarify_worker.isRunning()
+        ) or self._clarify_data is not None:
+            self._on_console("📱 Pornire de pe telefon respinsă: o rulare sau un chestionar e deja activ.")
+            return
+        if not self.settings.gemini_api_key:
+            self._on_console("📱 Pornire de pe telefon respinsă: lipsește cheia Gemini API (adaug-o din Setări, pe laptop).")
+            return
+        if project_dir:
+            self.dir_edit.setText(project_dir)
+        if project_type:
+            self.type_combo.setCurrentText(project_type)
+        self._persist_choice()
+        target_dir = self.dir_edit.text().strip()
+        if not target_dir or not Path(target_dir).is_dir():
+            self._on_console("📱 Pornire de pe telefon respinsă: folder de proiect invalid.")
+            return
+        chosen_type = self.type_combo.currentText()
+        if not self._ensure_session(target_dir, chosen_type):
+            self._on_console("📱 Pornire de pe telefon respinsă: sesiunea Gemini nu a putut fi creată.")
+            return
+        mode = "feedback" if self.session.built else "build"
+        self._chat_add("Tu (telefon)", prompt)
+        if mode == "build" and self.clarify_check.isChecked():
+            # Chestionarul nu blochează pornirea remote: întrebările se expun
+            # prin API, iar răspunsurile vin tot de pe telefon (sau skip).
+            assert self.session.architect is not None
+            self._pending_build = (prompt, prompt, prompt, chosen_type)
+            self._remote_clarify = True
+            self._on_agent_log("📋 Gemini pregătește chestionarul de clarificare (răspunsurile vin de pe telefon)…", "info")
+            self.cancel = threading.Event()
+            cw = ClarifyWorker(self.session.architect, prompt, chosen_type, self.cancel)
+            cw.ready.connect(self._on_clarify_ready)
+            cw.failed.connect(self._on_clarify_failed)
+            self.clarify_worker = cw
+            self._set_running(True)
+            cw.start()
+            return
+        self._start_pipeline(mode, prompt, chosen_type)
+
+    def _on_remote_clarify(self, payload: dict) -> None:
+        pending = self._pending_build
+        data = self._clarify_data
+        if not pending or not data:
+            self._on_console("📱 Răspunsuri de chestionar primite fără chestionar activ — le ignor.")
+            return
+        _raw_text, full_prompt, _display_msg, project_type = pending
+        self._pending_build = None
+        self._clarify_data = None
+        self._remote_clarify = False
+        self.remote_api.set_clarify(None)
+        if payload.get("skip"):
+            self._on_console("📋 Chestionar sărit de pe telefon: planul merge pe presupunerile jurnalizate de Gemini.")
+            self._start_pipeline("build", full_prompt, project_type)
+            return
+        answers = payload.get("answers") or {}
+        lines: list[str] = []
+        for idx, q in enumerate(data.get("questions", []), 1):
+            raw = answers.get(str(q.get("id", ""))) or answers.get(str(idx))
+            if raw is None:
+                continue
+            chosen = [str(v).strip() for v in (raw if isinstance(raw, list) else [raw]) if str(v).strip()]
+            if chosen:
+                lines.append(f"{idx}. {q.get('question', '')}\n   Răspuns: {'; '.join(chosen)}")
+        block = ("\n\n--- Răspunsuri la chestionarul de clarificare ---\n" + "\n".join(lines)) if lines else ""
+        if block:
+            self._chat_add("Tu (Chestionar, telefon)", block.replace("\n\n--- Răspunsuri la chestionarul de clarificare ---\n", ""))
+        self._start_pipeline("build", full_prompt + block, project_type)
 
     def _on_remote_feedback(self, message: str) -> None:
         if self.worker is not None and self.worker.isRunning():
+            # PR #27: feedbackul din timpul rulării nu mai e ignorat în
+            # tăcere — intră în coadă, se jurnalizează vizibil și ajunge în
+            # promptul următoarei încercări (sau al reparației Gradle curente).
+            self._remote_feedback_queue.put(message)
+            self._on_console(
+                f"📩 Feedback primit de pe telefon — intră la următoarea încercare: {message[:160]}")
+            self._sync_api_status()
             return
         current = self.input.toPlainText().strip()
         if current:
