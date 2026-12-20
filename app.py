@@ -806,10 +806,48 @@ def _public_capabilities(rel: str, text: str) -> list[dict]:
         })
 
     if suffix == ".py":
+        # Decoratori de framework: funcția e chemată de framework
+        # (rute Flask/FastAPI, comenzi click, fixture-uri pytest,
+        # callback-uri de eveniment), nu de codul proiectului.
+        framework_dec = re.compile(
+            r"^\s*@[\w.]*\b(?:route|get|post|put|delete|patch|command|"
+            r"callback|event|listener|task|fixture|property|"
+            r"on_event|websocket|api_route)\b")
         for idx, line in enumerate(lines, 1):
             m = re.match(r"^\s*(?:async\s+)?def\s+(\w+)\s*\(", line)
-            if m and not (m.group(1).startswith("__") and m.group(1).endswith("__")):
-                add(m.group(1), idx)
+            if not m or (m.group(1).startswith("__") and m.group(1).endswith("__")):
+                continue
+            prev = [lines[j] for j in range(idx - 2, max(-1, idx - 5), -1)
+                    if lines[j].strip().startswith("@")]
+            if any(framework_dec.match(p) for p in prev):
+                continue
+            add(m.group(1), idx)
+        return caps
+    if suffix in (".cpp", ".cc", ".cxx", ".h", ".hpp"):
+        # Metode în secțiunea public: a unei clase + funcții libere cu
+        # corp. Scutiri: main (nume scutit), virtual/override (chemate
+        # prin vtable de framework/bază), constructori (nume == clasă).
+        in_public = False
+        depth = 0
+        for idx, line in enumerate(lines, 1):
+            if re.match(r"^\s*public\s*:", line):
+                in_public = True
+            elif re.match(r"^\s*(?:private|protected)\s*:", line):
+                in_public = False
+            depth += line.count("{") - line.count("}")
+            if depth <= 0:
+                in_public = False
+            m = re.match(
+                r"^\s*(?:virtual\s+|static\s+|inline\s+|constexpr\s+)*"
+                r"[\w:<>\*&]+\s+(?:\w+::)?(\w+)\s*\([^;]*\)\s*"
+                r"(?:const\s*)?(?:noexcept\s*)?(?:override\s*)?[{;]", line)
+            if not m:
+                continue
+            if "virtual" in line or "override" in line:
+                continue
+            if depth > 0 and not in_public:
+                continue  # metodă în afara secțiunii public
+            add(m.group(1), idx)
         return caps
     if suffix == ".kt":
         decl = re.compile(
@@ -848,6 +886,19 @@ def _public_capabilities(rel: str, text: str) -> list[dict]:
             if m:
                 add(m.group(1), idx)
                 continue
+            # Funcții de nivel superior (exportate sau nu): capacități ale
+            # fișierului furnizor. Referințele prin addEventListener/
+            # onclick inline contează ca legare (corpusul include HTML).
+            m = re.match(r"^(?:async\s+)?function\s+(\w+)\s*\(", line)
+            if m:
+                add(m.group(1), idx)
+                continue
+            m = re.match(
+                r"^(?:export\s+)?(?:const|let|var)\s+(\w+)\s*=\s*"
+                r"(?:async\s*)?\([^)]*\)\s*=>", line)
+            if m:
+                add(m.group(1), idx)
+                continue
             m = re.match(
                 r"^\s*(?P<mods>(?:public\s+|private\s+|protected\s+|static\s+|"
                 r"async\s+|get\s+|set\s+)*)(?P<name>[A-Za-z_]\w*)\s*"
@@ -880,6 +931,17 @@ def _unbound_capability_findings(project_dir: str, project_type: str = "") -> li
         return []
     scrubbed = {rel: _scrub_strings_comments(text) for rel, text in sources.items()}
     corpus = "\n".join(scrubbed.values())
+    # Referințele din HTML (onclick inline, <script> cu apeluri) leagă
+    # capacitățile JS: corpusul de referințe include și paginile.
+    for rel in list_project_files(project_dir, limit=300):
+        if Path(rel).suffix.lower() not in (".html", ".htm"):
+            continue
+        try:
+            path = safe_join(project_dir, rel)
+            if path.is_file() and path.stat().st_size <= MAX_MAP_FILE_BYTES:
+                corpus += "\n" + path.read_text(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            continue
     caps_by_file = {rel: _public_capabilities(rel, sources[rel])
                     for rel in providers}
     findings: list[dict] = []
@@ -1055,6 +1117,57 @@ def _wiring_requirement(finding: dict) -> str:
     return f"{action} Capability: `{sig}`. Do not delete the capability."
 
 
+def _web_overlap_findings(project_dir: str) -> list[dict]:
+    """Secțiuni Web suprapuse: elemente comutate din JS, vizibile toate.
+
+    Echivalentul Web al suprapunerii FrameLayout (PR #29): secțiunile
+    comutate prin style.display din JS trebuie să pornească cu exact
+    una vizibilă în HTML — celelalte cu hidden/display:none. Semnalăm
+    doar id-urile dovedit comutate (getElementById/querySelector +
+    style.display în același fișier JS)."""
+    sources = _read_project_sources(project_dir)
+    toggled: set[str] = set()
+    for rel, text in sources.items():
+        if Path(rel).suffix.lower() not in (".js", ".ts"):
+            continue
+        if "style.display" not in text:
+            continue
+        for m in re.finditer(
+                r"getElementById\s*\(\s*['\"]([\w-]+)['\"]|"
+                r"querySelector\s*\(\s*['\"]#([\w-]+)['\"]", text):
+            toggled.add(m.group(1) or m.group(2))
+    if len(toggled) < 2:
+        return []
+    findings: list[dict] = []
+    for rel in list_project_files(project_dir, limit=300):
+        if Path(rel).suffix.lower() not in (".html", ".htm"):
+            continue
+        try:
+            path = safe_join(project_dir, rel)
+            if not path.is_file() or path.stat().st_size > MAX_MAP_FILE_BYTES:
+                continue
+            html = path.read_text(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            continue
+        visible: list[str] = []
+        for m in re.finditer(
+                r"<(\w+)\b([^>]*\bid\s*=\s*['\"]([\w-]+)['\"][^>]*)>",
+                html, re.I):
+            attrs = m.group(2)
+            eid = m.group(3)
+            if eid not in toggled:
+                continue
+            hidden = bool(re.search(r"\bhidden\b", attrs, re.I)) or bool(
+                re.search(r"display\s*:\s*none", attrs, re.I)) or bool(
+                re.search(r"class\s*=\s*['\"][^'\"]*\b(?:hidden|d-none)\b",
+                          attrs, re.I))
+            if not hidden:
+                visible.append(eid)
+        if len(visible) > 1:
+            findings.append({"rel": rel, "visible": visible})
+    return findings
+
+
 def _functional_net_tasks(project_dir: str, project_type: str,
                           entry_file: str) -> tuple[list[dict], list[str]]:
     """Task-urile plaselor funcționale + liniile de jurnal (română).
@@ -1076,6 +1189,21 @@ def _functional_net_tasks(project_dir: str, project_type: str,
             activities = [r for r in sources
                           if Path(r).name.endswith(("Activity.kt", "Activity.java"))]
             glue = activities[0] if activities else ""
+        if not glue:
+            # Punctul de intrare, pe orice limbaj: main/app/index.
+            entry_names = ("main.py", "app.py", "main.js", "index.js",
+                           "app.js", "main.ts", "index.ts", "Main.java",
+                           "main.cpp", "main.cc", "main.cxx")
+            for cand in entry_names:
+                hit = [r for r in sources if Path(r).name == cand]
+                if hit:
+                    glue = hit[0]
+                    break
+        if not glue:
+            non_providers = [r for r in sorted(sources)
+                             if r not in _capability_provider_files(
+                                 list(sources), project_type)]
+            glue = non_providers[0] if non_providers else ""
         if glue:
             reqs = [_wiring_requirement(f) for f in unbound]
             reqs.append("Keep every existing behavior and contract export; "
@@ -1139,6 +1267,23 @@ def _functional_net_tasks(project_dir: str, project_type: str,
             project_dir, rel,
             "Normalize progress exactly once (unit documented, UI clamps 0-100)",
             reqs, [finding["producer_rel"]]))
+
+    # 4) Secțiuni Web suprapuse → task pe pagina HTML.
+    for finding in _web_overlap_findings(project_dir):
+        rel = finding["rel"]
+        names = ", ".join(finding["visible"])
+        tasks.append(_net_task_contract(
+            project_dir, rel,
+            "Fix overlapping web sections: exactly one visible at start",
+            [f"Sections {names} are toggled from JS but all start "
+             "visible in the HTML, so they overlap at launch. Keep "
+             "exactly one visible; hide the others initially (hidden "
+             "attribute or display:none) and let the JS set the initial "
+             "visibility at startup."],
+            []))
+        journal.append(
+            f"⚠ Secțiuni Web suprapuse (plasa locală): {rel} — "
+            f"{names} pornesc toate vizibile, deși JS-ul le comută.")
     return tasks, journal
 
 
@@ -3289,17 +3434,23 @@ class PipelineWorker(QThread):
                                     files: list[str]) -> list[dict]:
         """Task-uri de reparație din plasa anti-crash, îmbinate cu auditul.
 
-        Scanează fișierele existente (.kt prin runtime_safety_problems,
-        .xml prin layout_overlap_problems). Un fișier semnalat devine task
-        de reparație prin fluxul normal (pasul din plan dacă există, cu
-        problemele adăugate la cerințe); dacă auditul Gemini are deja un
-        task pe fișier, problemele se adaugă la cerințele lui."""
+        Scanează fișierele existente pe toate limbajele (runtime_
+        safety_problems dispecerizează pe sufix: Kotlin, Python, Java,
+        C++, JS/TS, HTML; .xml prin layout_overlap_problems). Un fișier
+        semnalat devine task de reparație prin fluxul normal (pasul din
+        plan dacă există, cu problemele adăugate la cerințe); dacă
+        auditul Gemini are deja un task pe fișier, problemele se adaugă
+        la cerințele lui."""
         state = load_state(self.project_dir)
         plan_by_path = {s.get("path"): s for s in (state or {}).get("steps") or []}
         by_path = {t["path"]: t for t in tasks}
         added: list[str] = []
         for rel in files:
-            if not rel.endswith((".kt", ".xml")):
+            if not rel.endswith((".kt", ".xml", ".py", ".java", ".cpp",
+                                 ".cc", ".cxx", ".h", ".hpp", ".js",
+                                 ".ts", ".html", ".htm")):
+                continue
+            if _is_test_file(rel):
                 continue
             try:
                 code = safe_join(self.project_dir, rel).read_text(
@@ -3317,18 +3468,23 @@ class PipelineWorker(QThread):
                 "exports exact):\n"
                 + "\n".join(f"- {p}" for p in problems)
                 + "\n- Wrap failing calls (network, external processes, "
-                "IO, library execute) in try/catch returning Result/error "
-                "state; UI coroutines catch errors and SHOW them; "
+                "IO, library execute) in the language's error handling "
+                "returning Result/error state (try/catch, try/except, "
+                "checked return codes and stream state, fetch .catch); "
+                "async work catches errors and SHOWS them; "
                 "user-triggered async actions show loading plus a visible "
                 "success/empty/error outcome; external engines are "
                 "initialized AND updated on first start before dependent "
                 "actions activate (preparation state visible, actions "
                 "gated until ready); search has a visible magnifier "
-                "button next to the field plus the IME search action as "
-                "the main trigger; mutually exclusive sections in one "
-                "FrameLayout start with exactly one visible (the others "
-                "android:visibility=\"gone\" in XML, initial visibility "
-                "set at startup)."
+                "button next to the field (plus the IME search action on "
+                "Android or a form submit on Web) as the main trigger; "
+                "mutually exclusive sections start with exactly one "
+                "visible (FrameLayout: the others "
+                "android:visibility=\"gone\" in XML; Web: JS-toggled "
+                "sections hidden in HTML/CSS except the first), initial "
+                "visibility set at startup; file-producing operations "
+                "verify the real file exists before reporting success."
             )
             if rel in by_path:
                 by_path[rel]["requirements"] = (

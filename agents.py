@@ -1215,7 +1215,7 @@ Strict review rules:
 - Peer signatures above are GROUND TRUTH for cross-file calls. If a requirement or contract names a peer method that is ABSENT from the peer signatures, do NOT demand that absent name: FAIL only when the code actually calls a non-existent peer method, and in `fixes` name the real peer method(s) that fulfill the intent.
 - If the automated verification failed, verdict MUST be `REFA`.
 - Set `"verdict": "OK"` ONLY if ALL exports are PASS, ALL requirements are PASS, and there are no runtime/syntax/integration bugs.
-- Runtime safety is part of the verdict, REFA on any of these: an uncaught exception path (a suspend function calling network/process/IO/library execute APIs without try/catch or runCatching returning Result/error state; a UI coroutine launch reaching a cross-file suspend call without try/catch or CoroutineExceptionHandler); a user-triggered async action with no visible loading state and no visible success/empty/error outcome; dependent actions active before an external engine/library is initialized AND updated on first start (UI must show preparation state and gate actions until ready); search without an explicit visible trigger as the main path (a magnifier search button next to the field plus the IME search action — debounce alone is not enough); mutually exclusive sections in one overlapping container (FrameLayout) starting with more than one visible in the XML (all but one must carry android:visibility="gone", initial visibility set at startup).
+- Runtime safety is part of the verdict, REFA on any of these (same principles in every language): an uncaught failure path (Kotlin/Java: suspend/method calling network/process/IO/library execute APIs without try/catch or runCatching returning Result/error state, a UI coroutine launch reaching a cross-file suspend call without try/catch or CoroutineExceptionHandler, a thread/executor task whose exception is never checked; Python: subprocess/requests/urllib or file writes outside try/except, Thread/asyncio targets without exception handling, success reported after a write without verifying the file; C++: system/popen/fopen/stream results used unchecked; Web JS: fetch/XHR without .catch/try-catch/onerror); a user-triggered async action with no visible loading state and no visible success/empty/error outcome; dependent actions active before an external engine/library is initialized AND updated on first start (UI must show preparation state and gate actions until ready); search without an explicit visible trigger as the main path (a magnifier search button next to the field, plus the IME search action on Android or a form submit on Web — debounce alone is not enough); mutually exclusive sections in one overlapping container starting with more than one visible (Android FrameLayout: all but one carry android:visibility="gone"; Web: JS-toggled sections start hidden in HTML/CSS except the first; initial visibility set at startup).
 - Do NOT fail for minor formatting or style preferences.
 - FAIL if a public capability (method/function) of a peer manager/service/model is left uncalled by this file while this file owns the corresponding user action: starting playback must set the playlist and current index first, delete must remove the stored record together with the file, a filter/search UI must call the filter capability. The fix wires the capability; deleting it is NOT a fix.
 - FAIL if success is reported for a produced file without verifying the file exists on disk, or if a download assumes an output extension without requesting the format explicitly.
@@ -1294,7 +1294,7 @@ Verifică strict:
    rute, id-uri XML/HTML, nume de pachete)?
 3. Lipsește vreo funcționalitate importantă cerută de utilizator?
 4. Există fișiere incomplete, placeholdere (`TODO`, `pass`, NotImplementedError) sau bug-uri evidente de integrare?
-5. Siguranță la rulare: există excepții neprins în coroutine (funcții suspend care cheamă API-uri de rețea/procese/IO/execute fără try/catch cu Result, blocuri launch spre apeluri suspend din alte fișiere fără prindere)? Acțiunile asincrone arată încărcare și rezultat vizibil (succes/gol/eroare)? Motoarele/bibliotecile externe sunt inițializate și actualizate la prima pornire înainte ca acțiunile dependente să fie active, cu starea de pregătire vizibilă? Căutarea are declanșator explicit vizibil ca drum principal — buton de lupă lângă câmp plus acțiune IME de căutare — nu doar debounce la tastare? Secțiunile reciproc exclusive dintr-un container suprapus (FrameLayout) pornesc cu exact una vizibilă în XML, celelalte cu visibility=gone și vizibilitatea inițială setată la pornire (nu două secțiuni vizibile suprapuse la lansare)? Fiecare astfel de problemă devine task de reparație, ca o neconformitate de contract.
+5. Siguranță la rulare (aceleași principii pe toate limbajele): există căi de eșec neprins — Kotlin/Java: funcții suspend/metode care cheamă API-uri de rețea/procese/IO/execute fără try/catch cu Result, blocuri launch spre apeluri suspend din alte fișiere fără prindere, thread-uri/task-uri cu excepția neverificată; Python: subprocess/requests/urllib/scrieri în afara try/except, Thread/asyncio fără prindere, succes raportat după scriere fără verificarea fișierului; C++: rezultate system/popen/fopen/fluxuri neverificate; Web: fetch/XHR fără .catch/try/onerror? Acțiunile asincrone arată încărcare și rezultat vizibil (succes/gol/eroare)? Motoarele/bibliotecile externe sunt inițializate și actualizate la prima pornire înainte ca acțiunile dependente să fie active, cu starea de pregătire vizibilă? Căutarea are declanșator explicit vizibil ca drum principal — buton de lupă lângă câmp (plus acțiune IME pe Android sau submit pe Web) — nu doar debounce la tastare? Secțiunile reciproc exclusive dintr-un container suprapus pornesc cu exact una vizibilă (FrameLayout: celelalte cu visibility=gone; Web: secțiunile comutate din JS pornesc ascunse în HTML/CSS în afară de prima), cu vizibilitatea inițială setată la pornire? Fiecare astfel de problemă devine task de reparație, ca o neconformitate de contract.
 
 Reguli:
 - Pune `"ok": true` și `"tasks": []` DOAR dacă toate contractele trec (toate PASS) și integrarea e corectă.
@@ -1361,7 +1361,7 @@ Current file content:
 {_clip_middle(current_code, 18000)}
 ```
 
-Runtime safety (mandatory in the fix): calls that can fail (network, external processes, IO, library execute) are wrapped in try/catch returning Result/error state; UI coroutines catch errors and show them; user-triggered async actions show loading and a visible outcome; external engines are initialized and updated on first start before dependent actions activate; search has a visible magnifier button next to the field plus the IME search action as the main trigger.
+Runtime safety (mandatory in the fix, every language): calls that can fail (network, external processes, IO, library execute) are wrapped in the language's error handling returning Result/error state (try/catch, try/except, checked return codes/stream state, fetch .catch); async work catches errors and shows them; user-triggered async actions show loading and a visible outcome; external engines are initialized and updated on first start before dependent actions activate; search has a visible magnifier button next to the field (plus the IME search action on Android or a form submit on Web) as the main trigger; mutually exclusive sections start with exactly one visible.
 
 Task: Fix the listed issues. Reply in ENGLISH using EXACTLY ONE of these two formats:
 (A) SEARCH/REPLACE block(s) that fix the listed issues without rewriting unrelated parts:
@@ -1919,7 +1919,7 @@ def _kt_result_handled(body: str) -> bool:
                 "exceptionOrNull", "!= null", "== null"))
 
 
-def runtime_safety_problems(code: str, rel: str = "") -> list[str]:
+def _kt_runtime_safety_problems(code: str, rel: str = "") -> list[str]:
     """Plasă anti-crash + feedback vizibil pentru cod Kotlin (cazul WizMusic).
 
     Cazul real (2026-12-20, test pe telefon): YtdlManager.searchSongs chema
@@ -1941,7 +1941,7 @@ def runtime_safety_problems(code: str, rel: str = "") -> list[str]:
         pornește căutarea, nici acțiune IME de căutare.
     Apelurile pur locale (fără receptor din importurile proiectului și
     fără API riscant) nu se semnalează."""
-    if not code or not rel.endswith(".kt"):
+    if not code:
         return []
     name = rel or "Fișierul"
     stripped = _strip_comments_and_strings(code)
@@ -2036,6 +2036,373 @@ def runtime_safety_problems(code: str, rel: str = "") -> list[str]:
                     "pornește — plus acțiunea IME de căutare pe "
                     "tastatură; debounce-ul rămâne doar supliment.")
     return problems
+
+
+# --------------------------------------------------------------------------- #
+# Plasele anti-crash + feedback vizibil, generalizate pe limbaje (PR #31).
+# Aceleași trei principii ca la Kotlin/Android (PR #29): (1) operațiile
+# eșuate nu închid aplicația — erorile se prind; (2) utilizatorul vede ce
+# se întâmplă — încărcare/rezultat/eroare, declanșatoare explicite;
+# (3) succesul se raportează cinstit (fișierul real verificat). Tiparele
+# sunt conservatoare: semnalăm doar forme clare, cu problema numită în
+# română; ce nu putem dovedi textual rămâne treaba checklist-ului de
+# review (mai ales la C++, unde analiza textuală e cea mai slabă).
+# --------------------------------------------------------------------------- #
+
+def _py_try_ranges(lines: list[str]) -> list[tuple[int, int]]:
+    """Intervalele [start, end) ale blocurilor try dintr-un corp Python."""
+    ranges: list[tuple[int, int]] = []
+    for i, line in enumerate(lines):
+        m = re.match(r"^(\s*)try\s*:", line)
+        if not m:
+            continue
+        base = len(m.group(1))
+        end = len(lines)
+        for j in range(i + 1, len(lines)):
+            if lines[j].strip() and (len(lines[j]) - len(lines[j].lstrip(" "))) <= base:
+                end = j
+                break
+        ranges.append((i, end))
+    return ranges
+
+
+def _py_in_ranges(ranges: list[tuple[int, int]], idx: int) -> bool:
+    return any(start <= idx < end for start, end in ranges)
+
+
+_PY_RISKY_RES = (
+    (re.compile(r"\bsubprocess\.(?:run|check_output|check_call|Popen|call)\s*\("),
+     "subprocess"),
+    (re.compile(r"\brequests\.(?:get|post|put|delete|head|request)\s*\("),
+     "requests"),
+    (re.compile(r"\burlopen\s*\("), "urlopen"),
+    (re.compile(r"\burlretrieve\s*\("), "urlretrieve"),
+)
+
+
+def _py_runtime_safety_problems(code: str, rel: str) -> list[str]:
+    """Plasă anti-crash pentru Python: apeluri riscante în afara try-ului,
+    thread-uri/task-uri fără prindere, scrieri raportate fără verificare."""
+    name = rel or "Fișierul"
+    stripped = _strip_comments_and_strings(code)
+    problems: list[str] = []
+    bodies = _function_bodies(stripped, rel)
+    orig_bodies = {n: b for n, b, _s in _function_bodies(code, rel)}
+    func_bodies = {n: b for n, b, _s in bodies}
+
+    for fname, body, start_line in bodies:
+        lines = body.split("\n")
+        tries = _py_try_ranges(lines)
+        orig_lines = orig_bodies.get(fname, body).split("\n")
+        # (a) apeluri riscante în afara blocului try
+        for idx, line in enumerate(lines):
+            for pattern, label in _PY_RISKY_RES:
+                if pattern.search(line) and not _py_in_ranges(tries, idx):
+                    problems.append(
+                        f"{name}: funcția {fname} (linia {start_line + idx}) "
+                        f"cheamă {label} în afara unui bloc try/except — o "
+                        "eroare (proces lipsă, rețea căzută) ar scăpa "
+                        "neprinsă și ar închide aplicația. Învelește apelul "
+                        "în try/except și întoarce o stare de eroare "
+                        "explicită, arătată utilizatorului.")
+                    break
+        # (a2) open() pentru scriere fără with și fără try
+        for idx, line in enumerate(orig_lines):
+            if idx >= len(lines):
+                break
+            if re.search(r"\bopen\s*\([^)]*['\"][wa]b?['\"]", line):
+                in_with = bool(re.match(r"^\s*with\b", line)) or any(
+                    re.match(r"^\s*with\b", lines[k])
+                    for k in range(max(0, idx - 3), idx + 1))
+                if not in_with and not _py_in_ranges(tries, idx):
+                    problems.append(
+                        f"{name}: funcția {fname} (linia {start_line + idx}) "
+                        "deschide un fișier pentru scriere cu open() fără "
+                        "`with` și fără try/except — o eroare de scriere "
+                        "scapă neprinsă și fișierul poate rămâne deschis. "
+                        "Folosește `with open(...)` în try/except.")
+        # (c) scriere raportată ca succes fără verificarea fișierului
+        has_write = bool(re.search(
+            r"\.write_text\s*\(|\.write_bytes\s*\(|json\.dump\s*\(|"
+            r"\bopen\s*\([^)]*['\"][wa]b?['\"]", orig_bodies.get(fname, body)))
+        returns_value = bool(re.search(
+            r"^\s*return\s+(?!None\b|False\b)\S", body, re.M))
+        has_verify = bool(re.search(
+            r"\.exists\s*\(|\.is_file\s*\(|os\.path\.(?:exists|isfile|getsize)|"
+            r"\.stat\s*\(", body))
+        if has_write and returns_value and not has_verify:
+            problems.append(
+                f"{name}: funcția {fname} scrie un fișier și raportează "
+                "succes fără să verifice că fișierul rezultat există pe "
+                "disc (exists/is_file/getsize după scriere). Succesul se "
+                "raportează pe fișierul real verificat, nu pe presupunere.")
+
+    # (b) thread-uri / task-uri asyncio fără prinderea excepțiilor
+    has_done_cb = "add_done_callback" in stripped
+    for m in re.finditer(r"\bThread\s*\(\s*target\s*=\s*(\w+)", stripped):
+        target = m.group(1)
+        tbody = func_bodies.get(target, "")
+        if tbody and not re.search(r"^\s*try\s*:", tbody, re.M):
+            line_no = stripped.count("\n", 0, m.start()) + 1
+            problems.append(
+                f"{name}: thread-ul de la linia {line_no} rulează "
+                f"{target} fără try/except în țintă — o excepție în thread "
+                "moare în tăcere sau închide aplicația. Prinde eroarea în "
+                "funcția țintă și raporteaz-o vizibil (stare/mesaj).")
+    if not has_done_cb:
+        for m in re.finditer(r"\bcreate_task\s*\(\s*(\w+)\s*\(", stripped):
+            target = m.group(1)
+            tbody = func_bodies.get(target, "")
+            if tbody and not re.search(r"^\s*try\s*:", tbody, re.M):
+                line_no = stripped.count("\n", 0, m.start()) + 1
+                problems.append(
+                    f"{name}: task-ul asyncio de la linia {line_no} "
+                    f"({target}) nu prinde excepțiile și nu are "
+                    "add_done_callback — eroarea task-ului se pierde. "
+                    "Prinde eroarea în coroutină sau înregistrează un "
+                    "callback care o raportează vizibil.")
+    return problems
+
+
+_JAVA_RISKY_RES = (
+    (re.compile(r"\bProcessBuilder\b"), "ProcessBuilder"),
+    (re.compile(r"\.exec\s*\("), "exec"),
+    (re.compile(r"\bopenConnection\s*\("), "openConnection"),
+    (re.compile(r"\bFiles\.(?:write|writeString|readAllBytes|readString|copy)\s*\("),
+     "Files"),
+    (re.compile(r"\bnew\s+Socket\s*\("), "Socket"),
+)
+
+
+def _brace_try_ranges(body: str) -> list[tuple[int, int]]:
+    """Intervalele [start, end) ale blocurilor try { } dintr-un corp cu acolade."""
+    ranges: list[tuple[int, int]] = []
+    for m in re.finditer(r"\btry\s*(?:\([^)]*\))?\s*\{", body):
+        block = _kt_brace_block(body, m.end() - 1)
+        ranges.append((m.end(), m.end() + len(block)))
+    return ranges
+
+
+def _java_runtime_safety_problems(code: str, rel: str) -> list[str]:
+    """Plasă anti-crash pentru Java: apeluri riscante în afara try-ului,
+    thread-uri fără prindere, Future neverificat, fișier presupus."""
+    name = rel or "Fișierul"
+    stripped = _strip_comments_and_strings(code)
+    problems: list[str] = []
+    has_handler = "UncaughtExceptionHandler" in stripped
+    for fname, body, start_line in _function_bodies(stripped, rel):
+        tries = _brace_try_ranges(body)
+        for pattern, label in _JAVA_RISKY_RES:
+            m = pattern.search(body)
+            if m and not any(s <= m.start() < e for s, e in tries):
+                line_no = start_line + body.count("\n", 0, m.start())
+                problems.append(
+                    f"{name}: metoda {fname} (linia {line_no}) cheamă "
+                    f"{label} în afara unui bloc try/catch — o excepție "
+                    "(proces, rețea, IO) ar scăpa neprinsă. Învelește "
+                    "apelul în try/catch și întoarce o stare de eroare "
+                    "explicită, arătată utilizatorului.")
+        # Future neverificat: submit fără get în aceeași metodă
+        if re.search(r"\.submit\s*\(", body) and not re.search(r"\.get\s*\(", body):
+            problems.append(
+                f"{name}: metoda {fname} trimite un task cu submit() dar "
+                "nu verifică niciodată Future-ul cu get() — excepția "
+                "task-ului se pierde în tăcere. Verifică rezultatul și "
+                "raportează eroarea vizibil.")
+        # Fișier presupus după operație externă, fără exists()
+        if (re.search(r"\breturn\s+new\s+File\s*\(", body)
+                and not re.search(r"\.exists\s*\(", body)
+                and any(p.search(body) for p, _l in _JAVA_RISKY_RES)):
+            problems.append(
+                f"{name}: metoda {fname} întoarce un File presupus după "
+                "o operație externă, fără verificare .exists() — "
+                "succesul trebuie raportat pe fișierul real găsit pe "
+                "disc, cu extensia lui reală.")
+    # Thread-uri fără prindere în corpul Runnable/lambda
+    if not has_handler:
+        for m in re.finditer(r"\bnew\s+Thread\s*\(", stripped):
+            window = stripped[m.start():m.start() + 1200]
+            brace = window.find("{")
+            if brace == -1:
+                continue
+            block = _kt_brace_block(window, brace)
+            if not re.search(r"\btry\b", block):
+                line_no = stripped.count("\n", 0, m.start()) + 1
+                problems.append(
+                    f"{name}: thread-ul de la linia {line_no} rulează "
+                    "fără try/catch în corp — o excepție moare în tăcere. "
+                    "Prinde eroarea în Runnable și raporteaz-o vizibil "
+                    "(stare/mesaj) sau setează un UncaughtExceptionHandler.")
+    return problems
+
+
+def _cpp_runtime_safety_problems(code: str, rel: str) -> list[str]:
+    """Plasă anti-crash pentru C++ (conservatoare, textuală): rezultate
+    neverificate la system/popen, fopen fără verificare nullptr, fluxuri
+    de fișier folosite fără verificarea stării. Limita cinstită: C++ nu
+    se poate analiza complet textual — prindem doar tiparele clare."""
+    name = rel or "Fișierul"
+    stripped = _strip_comments_and_strings(code)
+    problems: list[str] = []
+    lines = stripped.split("\n")
+    for idx, line in enumerate(lines, 1):
+        # system/popen: rezultat aruncat sau atribuit dar neverificat
+        m = re.search(r"\b(system|popen)\s*\(", line)
+        if m:
+            assign = re.search(r"(\w+)\s*=\s*(?:std::)?" + m.group(1) + r"\s*\(", line)
+            if not assign:
+                problems.append(
+                    f"{name}: apelul {m.group(1)} de la linia {idx} își "
+                    "aruncă rezultatul — eșecul procesului extern trece "
+                    "neobservat. Verifică codul de întoarcere și "
+                    "raportează eroarea vizibil.")
+            else:
+                var = assign.group(1)
+                checked = any(
+                    re.search(rf"\bif\s*\(\s*!?\s*{re.escape(var)}\b", ln)
+                    or re.search(rf"\b{re.escape(var)}\s*(?:!=|==|<|>)", ln)
+                    for ln in lines[idx:idx + 12])
+                if not checked:
+                    problems.append(
+                        f"{name}: rezultatul {m.group(1)} de la linia "
+                        f"{idx} e atribuit lui {var} dar nu e verificat "
+                        "în următoarele linii — eșecul trece neobservat. "
+                        "Verifică codul și raportează eroarea vizibil.")
+        # fopen fără verificare nullptr
+        m = re.search(r"(\w+)\s*=\s*(?:std::)?fopen\s*\(", line)
+        if m:
+            var = m.group(1)
+            checked = any(
+                re.search(rf"\bif\s*\(\s*!?\s*{re.escape(var)}\b", ln)
+                or re.search(rf"\b{re.escape(var)}\s*(?:!=|==)\s*(?:nullptr|NULL)", ln)
+                for ln in lines[idx:idx + 12])
+            if not checked:
+                problems.append(
+                    f"{name}: fopen de la linia {idx} nu e verificat "
+                    "împotriva nullptr — folosirea unui FILE* nul crapă "
+                    "aplicația. Verifică deschiderea și raportează "
+                    "eroarea vizibil.")
+    # Fluxuri ifstream/ofstream folosite fără verificarea stării
+    for m in re.finditer(r"\b(?:std::)?(ifstream|ofstream|fstream)\s+(\w+)", stripped):
+        var = m.group(2)
+        decl_line = stripped.count("\n", 0, m.start()) + 1
+        used = bool(re.search(
+            rf"\b{re.escape(var)}\s*(?:>>|<<|\.read\s*\(|\.write\s*\()", stripped))
+        checked = bool(re.search(
+            rf"\b{re.escape(var)}\s*\.\s*(?:is_open|good|fail)\s*\(", stripped)
+            or re.search(rf"\bif\s*\(\s*!?\s*{re.escape(var)}\b", stripped))
+        if used and not checked:
+            problems.append(
+                f"{name}: fluxul {var} (linia {decl_line}) e folosit "
+                "fără verificarea stării (is_open()/good()/fail() sau "
+                "if (!flux)) — un fișier nedeschis scrie/citește în gol "
+                "și succesul e raportat pe presupunere. Verifică starea "
+                "după deschidere și după scriere.")
+    return problems
+
+
+_JS_STATUS_TOKENS = (
+    "textContent", "innerText", "innerHTML", "classList", "disabled",
+    "style.display", "alert(", "setStatus", "showError", "showMessage",
+    "loading", "spinner", "progress",
+)
+
+
+def _js_runtime_safety_problems(code: str, rel: str) -> list[str]:
+    """Plasă anti-crash + feedback vizibil pentru JS/TS: fetch/XHR fără
+    prindere, acțiuni fără stare vizibilă, căutare fără declanșator."""
+    name = rel or "Fișierul"
+    stripped = _strip_comments_and_strings(code)
+    problems: list[str] = []
+    tries = _brace_try_ranges(stripped)
+    has_fetch = False
+    for m in re.finditer(r"\bfetch\s*\(", stripped):
+        has_fetch = True
+        if any(s <= m.start() < e for s, e in tries):
+            continue
+        window = stripped[m.start():m.start() + 900]
+        if ".catch(" in window:
+            continue
+        line_no = stripped.count("\n", 0, m.start()) + 1
+        problems.append(
+            f"{name}: fetch de la linia {line_no} nu are .catch și nu e "
+            "în try/catch — o eroare de rețea devine promisiune respinsă "
+            "neprinsă și utilizatorul nu vede nimic. Prinde eroarea și "
+            "arată-o vizibil (mesaj de eroare în pagină).")
+    if "XMLHttpRequest" in stripped and "onerror" not in stripped:
+        problems.append(
+            f"{name}: XMLHttpRequest fără onerror — eroarea de rețea "
+            "trece neobservată. Adaugă onerror cu mesaj vizibil pentru "
+            "utilizator.")
+    if has_fetch or "XMLHttpRequest" in stripped:
+        if not any(tok in code for tok in _JS_STATUS_TOKENS):
+            problems.append(
+                f"{name}: acțiunile asincrone (fetch/XHR) nu au nicio "
+                "stare vizibilă în pagină (încărcare/rezultat/eroare) — "
+                "pentru utilizator pagina pare moartă. Arată un indicator "
+                "de încărcare cât durează cererea și rezultatul sau "
+                "eroarea la final.")
+    # Căutare doar la tastare, fără declanșator explicit
+    input_handler = re.search(
+        r"addEventListener\s*\(\s*['\"]input['\"]|oninput\s*=", code)
+    if input_handler:
+        window = stripped[input_handler.start():input_handler.start() + 900]
+        does_search = bool(re.search(r"\bfetch\s*\(|search|caut", window, re.I))
+        has_trigger = bool(re.search(
+            r"addEventListener\s*\(\s*['\"](?:click|submit)['\"]|"
+            r"onclick\s*=|onsubmit\s*=", code))
+        if does_search and not has_trigger:
+            problems.append(
+                f"{name}: căutarea pornește doar la tastare (eveniment "
+                "input), fără declanșator explicit vizibil. Adaugă un "
+                "buton de căutare (lupă) lângă câmp sau submit pe "
+                "formular — utilizatorul scrie, apasă butonul, căutarea "
+                "pornește; tastarea rămâne doar supliment.")
+    return problems
+
+
+def _html_runtime_safety_problems(code: str, rel: str) -> list[str]:
+    """Plasă pentru HTML: formular de căutare fără declanșator explicit."""
+    name = rel or "Fișierul"
+    problems: list[str] = []
+    for m in re.finditer(r"<form\b[^>]*>(.*?)</form>", code or "", re.S | re.I):
+        inner = m.group(1)
+        has_input = bool(re.search(r"<input\b", inner, re.I))
+        has_submit = bool(re.search(
+            r"type\s*=\s*['\"]submit['\"]|<button\b", inner, re.I))
+        if has_input and not has_submit:
+            line_no = (code or "").count("\n", 0, m.start()) + 1
+            problems.append(
+                f"{name}: formularul de la linia {line_no} are câmp de "
+                "introducere dar niciun buton de trimitere/căutare — "
+                "utilizatorul nu are cum declanșa acțiunea vizibil. "
+                "Adaugă un buton de căutare (lupă/submit) lângă câmp.")
+    return problems
+
+
+def runtime_safety_problems(code: str, rel: str = "") -> list[str]:
+    """Plasa anti-crash + feedback vizibil, pe limbajul fișierului.
+
+    Aceleași trei principii pe toate limbajele fabricii (PR #29 Kotlin/
+    Android, PR #31 generalizare): operațiile eșuate nu închid
+    aplicația, utilizatorul vede încărcarea/rezultatul/eroarea, căutarea
+    are declanșator explicit. Tiparele locale sunt conservatoare."""
+    if not code:
+        return []
+    suffix = Path(rel).suffix.lower()
+    if suffix == ".kt":
+        return _kt_runtime_safety_problems(code, rel)
+    if suffix == ".py":
+        return _py_runtime_safety_problems(code, rel)
+    if suffix == ".java":
+        return _java_runtime_safety_problems(code, rel)
+    if suffix in (".cpp", ".cc", ".cxx", ".h", ".hpp"):
+        return _cpp_runtime_safety_problems(code, rel)
+    if suffix in (".js", ".ts"):
+        return _js_runtime_safety_problems(code, rel)
+    if suffix in (".html", ".htm"):
+        return _html_runtime_safety_problems(code, rel)
+    return []
 
 
 #: Id-uri de secțiuni reciproc exclusive (comutate din cod, ex. tab-uri).
@@ -2256,6 +2623,10 @@ _FUNC_DECL_RES = (
         r"[\w<>\[\],.?]+\s+(\w+)\s*\("),
     # JS/TS: function nume(...) / export function
     re.compile(r"^\s*(?:export\s+)?(?:async\s+)?function\s+(\w+)\s*\("),
+    # C++: Tip nume(...) { / Tip Clasa::nume(...) {
+    re.compile(
+        r"^\s*(?:[\w:<>\*&]+\s+)+(?:\w+::)?(\w+)\s*\([^;]*\)\s*"
+        r"(?:const\s*)?(?:noexcept\s*)?\{"),
 )
 
 
@@ -2285,7 +2656,8 @@ def _function_bodies(code: str, rel: str) -> list[tuple[str, str, int]]:
             bodies.append((m.group(2), "\n".join(lines[idx:end]), idx + 1))
             idx = end
         return bodies
-    if suffix not in (".kt", ".java", ".js", ".ts", ".kts"):
+    if suffix not in (".kt", ".java", ".js", ".ts", ".kts",
+                      ".cpp", ".cc", ".cxx", ".h", ".hpp"):
         return bodies
     depth = 0
     idx = 0
@@ -2342,7 +2714,9 @@ _EXISTS_RES = (
     re.compile(r"\.exists\s*\("),
     re.compile(r"\.isFile\b"),
     re.compile(r"Files\.exists"),
-    re.compile(r"os\.path\.(?:exists|isfile)"),
+    re.compile(r"os\.path\.(?:exists|isfile|getsize)"),
+    re.compile(r"filesystem::exists"),
+    re.compile(r"\.is_open\s*\("),
 )
 _DOWNLOAD_OP_RES = (
     re.compile(r"\bexecute\s*\("),
@@ -2353,6 +2727,9 @@ _DOWNLOAD_OP_RES = (
     re.compile(r"\brequests\.(?:get|post|request)\s*\("),
     re.compile(r"\burlretrieve\b"),
     re.compile(r"\bdownload\w*\s*\(", re.I),
+    re.compile(r"\bsystem\s*\("),
+    re.compile(r"\bpopen\s*\("),
+    re.compile(r"\bfetch\s*\("),
 )
 _SELF_WRITE_RES = (
     re.compile(r"\.writeBytes\s*\("),
@@ -2390,7 +2767,11 @@ def _assumed_file_ext(body: str, rel: str) -> Optional[str]:
             r"os\.path\.join\s*\([^)]*?[\"'][^\"']*\.(\w{2,5})[\"']",
         )
     else:
-        patterns = (r"File\s*\([^)]*?[\"'][^\"']*\.(\w{2,5})[\"']",)
+        patterns = (
+            r"File\s*\([^)]*?[\"'][^\"']*\.(\w{2,5})[\"']",
+            r"fopen\s*\([^)]*?[\"'][^\"']*\.(\w{2,5})[\"']",
+            r"(?:ofstream|ifstream|fstream)\s+\w+\s*\(\s*[\"'][^\"']*\.(\w{2,5})[\"']",
+        )
     for pattern in patterns:
         m = re.search(pattern, body)
         if m:
@@ -2414,7 +2795,8 @@ def dishonest_download_problem(code: str, rel: str = "") -> Optional[str]:
     iar extensia presupusă e media. Fișierele scrise de funcția însăși
     (writeBytes etc.) nu se semnalează: scrierea reușită e dovada."""
     suffix = Path(rel).suffix.lower()
-    if suffix not in (".kt", ".java", ".py", ".js", ".ts"):
+    if suffix not in (".kt", ".java", ".py", ".js", ".ts",
+                      ".cpp", ".cc", ".cxx", ".h", ".hpp"):
         return None
     for name, body, start_line in _function_bodies(code, rel):
         ext = _assumed_file_ext(body, rel)
