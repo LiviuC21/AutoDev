@@ -4134,8 +4134,16 @@ class MainWindow(QMainWindow):
         if not state or not state.get("steps"):
             self._update_resume_button()
             return
-        project_type = state.get("project_type") or self.type_combo.currentText()
-        self.type_combo.setCurrentText(project_type)
+        # Selectorului îi aparține tipul: checkpoint-ul nu suprascrie
+        # selecția curentă (altfel Continuă ar întoarce selectorul pe
+        # tipul vechi, iar garda de tip ar opri reluarea). Diferența e
+        # numită în jurnal, ca la restaurarea sesiunii.
+        project_type = self.type_combo.currentText()
+        checkpoint_type = str(state.get("project_type") or "").strip()
+        if checkpoint_type and checkpoint_type.lower() != project_type.lower():
+            self._on_console(
+                f"↻ Checkpoint-ul spunea «{checkpoint_type}»; folosesc tipul selectat acum: "
+                f"«{project_type}».")
         if not self._ensure_session(project_dir, project_type):
             return
 
