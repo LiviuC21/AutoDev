@@ -42,7 +42,8 @@ from agents import (
     apply_patches, build_file_index, extract_code, format_contract_compact,
     collapsed_candidate_problem, inject_android_constraints, list_ollama_models,
     escalation_json_content, normalize_android_spec, parse_escalation_response,
-    diff_marker_problem, resolve_need_request, sanity_problem,
+    diff_marker_problem, layout_overlap_problems, resolve_need_request,
+    runtime_safety_problems, sanity_problem,
     sanitize_code_output, use_patch_mode,
 )
 from agents import ANDROID_STAGE_NAMES, classify_android_stages, order_steps_by_stage
@@ -2762,6 +2763,72 @@ class PipelineWorker(QThread):
         known = known_paths or set()
         return [s for s in plan_steps if s.get("path") in missing and s.get("path") not in known]
 
+    def _merge_runtime_safety_tasks(self, tasks: list[dict],
+                                    files: list[str]) -> list[dict]:
+        """Task-uri de reparație din plasa anti-crash, îmbinate cu auditul.
+
+        Scanează fișierele existente (.kt prin runtime_safety_problems,
+        .xml prin layout_overlap_problems). Un fișier semnalat devine task
+        de reparație prin fluxul normal (pasul din plan dacă există, cu
+        problemele adăugate la cerințe); dacă auditul Gemini are deja un
+        task pe fișier, problemele se adaugă la cerințele lui."""
+        state = load_state(self.project_dir)
+        plan_by_path = {s.get("path"): s for s in (state or {}).get("steps") or []}
+        by_path = {t["path"]: t for t in tasks}
+        added: list[str] = []
+        for rel in files:
+            if not rel.endswith((".kt", ".xml")):
+                continue
+            try:
+                code = safe_join(self.project_dir, rel).read_text(
+                    encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                continue
+            problems = (runtime_safety_problems(code, rel)
+                        + layout_overlap_problems(code, rel))
+            if not problems:
+                continue
+            self._check()
+            fix_text = (
+                "\n\nRuntime-safety fixes (mandatory, from the local "
+                "anti-crash net — fix EVERY item, keep all contract "
+                "exports exact):\n"
+                + "\n".join(f"- {p}" for p in problems)
+                + "\n- Wrap failing calls (network, external processes, "
+                "IO, library execute) in try/catch returning Result/error "
+                "state; UI coroutines catch errors and SHOW them; "
+                "user-triggered async actions show loading plus a visible "
+                "success/empty/error outcome; external engines are "
+                "initialized AND updated on first start before dependent "
+                "actions activate (preparation state visible, actions "
+                "gated until ready); search has a visible magnifier "
+                "button next to the field plus the IME search action as "
+                "the main trigger; mutually exclusive sections in one "
+                "FrameLayout start with exactly one visible (the others "
+                "android:visibility=\"gone\" in XML, initial visibility "
+                "set at startup)."
+            )
+            if rel in by_path:
+                by_path[rel]["requirements"] = (
+                    str(by_path[rel].get("requirements") or "") + fix_text)
+            else:
+                step = dict(plan_by_path.get(rel) or {})
+                step["path"] = rel
+                step.setdefault("description",
+                                "Runtime-safety repair (anti-crash net)")
+                step["requirements"] = (
+                    str(step.get("requirements") or "") + fix_text)
+                step.setdefault("depends_on", [])
+                tasks.append(step)
+                by_path[rel] = step
+            added.append(rel)
+        if added:
+            self.agent_log.emit(
+                "🛡 Plasa anti-crash a semnalat fișiere de reparat "
+                "(siguranță la rulare / feedback vizibil):\n"
+                + "\n".join(f"• {r}" for r in added), "warn")
+        return tasks
+
     def _complete_missing_plan_files(
         self, steps: list[dict], failed: list[str], blocked: list[str],
     ) -> tuple[list[dict], list[str], list[str]]:
@@ -3155,6 +3222,12 @@ class PipelineWorker(QThread):
                 "⚠ Fișiere din plan lipsă pe disc (le generez în audit):\n"
                 + "\n".join(f"• {t['path']}" for t in missing_steps), "warn")
             tasks = tasks + missing_steps
+        # Plasa anti-crash + feedback vizibil (PR #29): scanarea locală a
+        # fișierelor existente prinde cazul WizMusic (excepție neprinsă spre
+        # UI, căutare fără declanșator explicit, secțiuni suprapuse) chiar
+        # dacă auditul Gemini le-ar trece cu vederea — devin task-uri de
+        # reparație prin fluxul normal, cu problemele numite.
+        tasks = self._merge_runtime_safety_tasks(tasks, files)
         save_plan_contracts(self.project_dir, tasks)
         if not tasks:
             self.agent_log.emit(f"✔ Audit finalizat: {audit['summary']}", "ok")
