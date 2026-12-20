@@ -39,7 +39,8 @@ from agents import (
     apply_patches, build_file_index, extract_code, format_contract_compact,
     inject_android_constraints, list_ollama_models,
     escalation_json_content, normalize_android_spec, parse_escalation_response,
-    resolve_need_request, sanity_problem, sanitize_code_output, use_patch_mode,
+    diff_marker_problem, resolve_need_request, sanity_problem,
+    sanitize_code_output, use_patch_mode,
 )
 from config import (
     CONTEXT_CHAR_BUDGET, GEMINI_MODELS, IGNORED_DIRS, MAX_ATTEMPTS, PROJECT_TYPES,
@@ -2243,6 +2244,22 @@ class PipelineWorker(QThread):
         except OSError as exc:
             self.console.emit(f"⚠ Nu am putut salva checkpoint-ul: {exc}")
 
+    def _completed_marker_problem(self, rel: str) -> Optional[str]:
+        """Problema de marcaje a unui fișier marcat terminat în checkpoint.
+
+        Checkpoint-ul spune „terminat", dar discul e adevărul: un fișier cu
+        marcaje de diff/conflict e corupt (cazul LibraryManager, 2026-12-20)
+        și trebuie readus în lucru, nu sărit ca terminat. None dacă fișierul
+        lipsește (completitudinea planului îl generează) sau e curat."""
+        try:
+            target = safe_join(self.project_dir, rel)
+            if not target.is_file():
+                return None
+            content = target.read_text(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            return None
+        return diff_marker_problem(content, rel)
+
     def _run_steps(self, steps: list[dict], completed: Optional[list[str]] = None,
                    save_checkpoint: bool = False) -> tuple[list[str], list[str]]:
         """Execută pașii; returnează (failed, blocked).
@@ -2256,8 +2273,17 @@ class PipelineWorker(QThread):
             self._check()
             rel = step["path"]
             if rel in done_list:
-                self.agent_log.emit(f"⏭ Pasul {index}/{len(steps)}: {rel} (deja terminat)", "info")
-                continue
+                marker_prob = self._completed_marker_problem(rel)
+                if marker_prob is None:
+                    self.agent_log.emit(f"⏭ Pasul {index}/{len(steps)}: {rel} (deja terminat)", "info")
+                    continue
+                # „Terminat" în checkpoint, corupt pe disc: baza invalidă din
+                # _produce_file îl rescrie de la zero, fără patch peste marcaje.
+                done_list.remove(rel)
+                self.agent_log.emit(
+                    f"⚠ Pasul {index}/{len(steps)}: {rel} era marcat terminat în "
+                    f"checkpoint, dar fișierul de pe disc e corupt: {marker_prob} "
+                    "Îl readuc în lucru.", "warn")
             broken_deps = [d for d in step.get("depends_on", []) if d in failed or d in blocked]
             if broken_deps:
                 blocked.append(rel)
@@ -2674,7 +2700,10 @@ class PipelineWorker(QThread):
         self.session.entry_file = state.get("entry_file", "")
         steps = self._inject_android_constraints_if_needed(state["steps"])
         save_plan_contracts(self.project_dir, steps)
-        completed = list(state.get("completed", []))
+        # Revalidare pe disc: un „terminat" cu marcaje de diff/conflict nu e
+        # terminat — iese din lista de terminate și reintră în lucru.
+        completed = [rel for rel in state.get("completed", [])
+                     if self._completed_marker_problem(rel) is None]
         if self.text and not architect.history:
             architect._remember(self.text, "Plan restaurat din checkpoint.")
 

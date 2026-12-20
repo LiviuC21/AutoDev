@@ -1373,7 +1373,7 @@ def _is_lone_marker_line(line: str) -> bool:
         return False
     if stripped in _LONE_MARKER_WORDS:
         return True
-    if stripped.startswith("<<<<<<<") or stripped.startswith(">>>>>>>"):
+    if stripped.startswith(("<<<<<<<", ">>>>>>>", "|||||||")):
         return True
     return len(stripped) >= 7 and stripped.strip("=") == ""
 
@@ -1391,8 +1391,24 @@ def sanitize_code_output(code: str, rel: str = "") -> str:
             lines.pop(0)
         if lines and lines[-1].strip() == "```":
             lines.pop()
-        # Resturi de marcaj SEARCH/REPLACE pe linie întreagă: eliminare sigură.
-        lines = [ln for ln in lines if not _is_lone_marker_line(ln)]
+        # Cuvintele rătăcite SEARCH/REPLACE pe linie întreagă se elimină, ca
+        # până acum. Marcajele structurale (<<<<<<<, >>>>>>>, ||||||| și
+        # separatorul ======= dintr-un bloc de conflict) NU se mai șterg:
+        # ștergerea lor ar lipi cele două jumătăți ale patch-ului într-un
+        # fișier corupt care pare curat. Ele rămân, iar sanity_problem
+        # respinge candidatul cu motivul înregistrat (cazul LibraryManager,
+        # 2026-12-20: marcaje de diff salvate ca fișier „terminat").
+        has_structural = any(
+            ln.strip().startswith(("<<<<<<<", ">>>>>>>", "|||||||")) for ln in lines)
+
+        def _stray_word(line: str) -> bool:
+            stripped = line.strip()
+            if stripped in _LONE_MARKER_WORDS:
+                return True
+            return (not has_structural and len(stripped) >= 7
+                    and stripped.strip("=") == "")
+
+        lines = [ln for ln in lines if not _stray_word(ln)]
     cleaned = "\n".join(line.rstrip(" \t") for line in lines)
     return (cleaned + "\n") if cleaned else ""
 
@@ -1682,12 +1698,64 @@ def _todo_call_problem(code: str, rel: str) -> Optional[str]:
             "apelului; un comentariu // TODO e permis, apelul nu.")
 
 
+def diff_marker_problem(code: str, rel: str = "") -> Optional[str]:
+    """Marcaj de diff/conflict rămas în cod: fișierul e corupt, nu „terminat".
+
+    Cazul real (WizMusic, 2026-12-20): LibraryManager.kt conținea marcaje
+    de diff în loc de cod Kotlin valid, dar trecuse ca „deja terminat" la
+    reluare; auditul l-a găsit abia la verificarea finală. Marcajele prinse:
+    <<<<<<<, >>>>>>>, ||||||| (inclusiv formele SEARCH/REPLACE ale fabricii),
+    separatorul ======= pe linie proprie, antetul de hunk @@ și linia
+    „diff --git" — toate pe linie proprie, cu linia numită în motiv.
+    Un ======= într-un comentariu sau șir e legitim și trece: liniile din
+    comentarii-bloc, comentarii XML și șiruri pe mai multe linii sunt sărite.
+    Fișierele .md sunt exceptate (documentația poate cita diff-uri)."""
+    if not code or rel.lower().endswith(".md"):
+        return None
+    name = rel or "Fișierul"
+    block_end: Optional[str] = None  # închiderea blocului curent (comentariu/șir)
+    for line_no, line in enumerate(code.replace("\r\n", "\n").split("\n"), 1):
+        stripped = line.strip()
+        if block_end is not None:
+            if block_end in line:
+                block_end = None
+            continue
+        if not stripped:
+            continue
+        marker: Optional[str] = None
+        if stripped.startswith(("<<<<<<<", ">>>>>>>", "|||||||")):
+            marker = stripped[:7]
+        elif len(stripped) >= 7 and stripped.strip("=") == "":
+            marker = "======="
+        elif stripped == "@@" or re.match(r"^@@[ \t]", stripped):
+            marker = "@@"
+        elif stripped.startswith("diff --git "):
+            marker = "diff --git"
+        if marker is not None:
+            return (f"{name} conține un marcaj de diff/conflict la linia "
+                    f"{line_no}: {marker!r}. Fișierul e corupt (patch sau "
+                    "conflict nesalvat corect), nu cod valid: rescrie "
+                    "fișierul complet, fără blocuri SEARCH/REPLACE și "
+                    "fără marcaje de conflict.")
+        # Deschideri de bloc pe mai multe linii (comentariu/șir): conținutul
+        # lor nu e cod, deci un ======= legitim acolo nu e marcaj.
+        if not stripped.startswith(("//", "#")):
+            for opener, closer in (("/*", "*/"), ("<!--", "-->"),
+                                   ('"""', '"""'), ("'''", "'''")):
+                idx = line.find(opener)
+                if idx != -1 and line.find(closer, idx + len(opener)) == -1:
+                    block_end = closer
+                    break
+    return None
+
+
 def sanity_problem(code: str, rel: str = "") -> Optional[str]:
     """Verifică rapid dacă codul generat are erori evidente de structură."""
     if not code or not code.strip():
         return "Codul generat este gol."
-    if re.search(r"^(<<<<<<<|>>>>>>>|=======)", code, re.M):
-        return "Răspunsul conține tag-uri SEARCH/REPLACE sau markere de conflict."
+    marker_prob = diff_marker_problem(code, rel)
+    if marker_prob:
+        return marker_prob
     if not rel.endswith(".md"):
         for line in code.splitlines():
             if _is_lone_marker_line(line):
