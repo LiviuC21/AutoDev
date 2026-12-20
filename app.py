@@ -1,4 +1,4 @@
-"""app.py — AutoDev Studio: interfață PyQt6 (temă dark) care orchestrează Gemini (Arhitect) și Qwen (Muncitor)."""
+"""app.py — AutoDev Studio: interfață PyQt6 (temă dark) care orchestrează Gemini (Arhitect) și modelul local (Muncitor)."""
 from __future__ import annotations
 
 import ast
@@ -45,7 +45,7 @@ from config import (
     CONTEXT_CHAR_BUDGET, GEMINI_MODELS, IGNORED_DIRS, MAX_ATTEMPTS, PROJECT_TYPES,
     Cancelled, Settings, list_project_files, safe_join,
 )
-from model_rules import SETTING_HELP, profile_for, supports_thinking
+from model_rules import SETTING_HELP, local_model_label, profile_for, supports_thinking
 from github_manager import push_project
 
 TEXT_SUFFIXES = {
@@ -859,7 +859,7 @@ def _extract_signatures(rel: str, text: str) -> list[str]:
 
 
 def build_project_map(project_dir: str, exclude: Optional[set[str]] = None, budget: int = 5000) -> str:
-    """Hartă compactă de semnături din restul fișierelor (context pentru Qwen și reviewer)."""
+    """Hartă compactă de semnături din restul fișierelor (context pentru modelul local și reviewer)."""
     exclude = exclude or set()
     parts: list[str] = []
     used = 0
@@ -1137,7 +1137,7 @@ class PipelineWorker(QThread):
     chat_message = pyqtSignal(str, str)   # (autor, text) -> panoul 1
     agent_log = pyqtSignal(str, str)      # (text, tip) -> panoul 2
     code_set = pyqtSignal(str, str)       # (titlu, text) -> panoul 3 sus (înlocuiește)
-    code_chunk = pyqtSignal(str)          # fragment live de la Qwen
+    code_chunk = pyqtSignal(str)          # fragment live de la modelul local
     console = pyqtSignal(str)             # panoul 3 jos
     finished_run = pyqtSignal(bool, str)  # (reușit, rezumat)
 
@@ -1161,6 +1161,18 @@ class PipelineWorker(QThread):
         )
         self._buffer: list[str] = []
         self._last_flush = 0.0
+
+    def _model_label(self) -> str:
+        """Numele modelului local efectiv, pentru textele de jurnal (PR #20)."""
+        try:
+            worker = self.qwen
+        except AttributeError:
+            worker = None
+        settings = getattr(self, "settings", None)
+        return local_model_label(
+            getattr(worker, "last_model_used", "")
+            or getattr(worker, "model", "")
+            or getattr(settings, "ollama_model", ""))
         # Harta numerotată curentă (PR #6): construită o dată per fișier produs,
         # ca numerotarea să fie identică la toate încercările aceluiași fișier.
         self._file_index: list[tuple[int, str, str]] = []
@@ -1183,6 +1195,8 @@ class PipelineWorker(QThread):
             if self.session.architect is not None:
                 self.session.architect.on_status = self.console.emit
                 self.session.architect.on_quota_wait = self.qwen.unload
+                # Prompturile către Gemini numesc muncitorul real selectat.
+                self.session.architect.worker_model = self.settings.ollama_model
             problem = self.qwen.check_available()
             if problem:
                 raise AgentError(problem)
@@ -1322,7 +1336,7 @@ class PipelineWorker(QThread):
         if architect is None:
             return ""
         self._check()
-        self.agent_log.emit(f"❓ Qwen întreabă pe Gemini ({rel}):\n{question}", "warn")
+        self.agent_log.emit(f"❓ {self._model_label()} întreabă pe Gemini ({rel}):\n{question}", "warn")
         hint = architect.answer_hint(rel, question, requirements, self.project_type, self.cancel)
         self.agent_log.emit(f"💡 Hint de la Gemini:\n{hint}", "info")
         return hint
@@ -1657,7 +1671,7 @@ class PipelineWorker(QThread):
                 "toate exporturile prezente.", "ok")
         return code
 
-    # ----- un fișier: Qwen scrie -> salvare -> validare -> Gemini verifică -- #
+    # ----- un fișier: modelul local scrie -> salvare -> validare -> Gemini verifică -- #
     def _produce_file(self, step: dict) -> bool:
         rel = step["path"]
         target = safe_join(self.project_dir, rel)
@@ -1777,7 +1791,7 @@ class PipelineWorker(QThread):
             current_base = best_record.code if best_record else None
 
             if attempt == 1:
-                self.agent_log.emit(f"📝 Sarcină pentru Qwen → {rel}\n{step['requirements']}", "task")
+                self.agent_log.emit(f"📝 Sarcină pentru {self._model_label()} → {rel}\n{step['requirements']}", "task")
             else:
                 self.agent_log.emit(
                     f"🔁 Refacere {rel} (încercarea {attempt}/{MAX_ATTEMPTS}) pe baza versiunii #{best_record.attempt if best_record else 0}.",
@@ -1829,7 +1843,7 @@ class PipelineWorker(QThread):
 
                     if not escalated and current_base:
                         escalated = True
-                        self.agent_log.emit(f"🆘 Escaladare la Gemini pentru {rel} (Qwen a repetat cod identic)…", "warn")
+                        self.agent_log.emit(f"🆘 Escaladare la Gemini pentru {rel} ({self._model_label()} a repetat cod identic)…", "warn")
                         ref_fix = architect.escalate_fix(
                             rel,
                             step["description"],
@@ -1842,7 +1856,7 @@ class PipelineWorker(QThread):
                         )
                         # Gemini poate răspunde cu plic JSON (content complet) sau patch clasic.
                         # Doar plicul JSON se transformă în rescriere completă exactă; patch-ul
-                        # clasic rămâne feedback SEARCH/REPLACE pentru Qwen, ca până acum.
+                        # clasic rămâne feedback SEARCH/REPLACE pentru modelul local, ca până acum.
                         parsed_fix = parse_escalation_response(ref_fix, rel=rel, base_code=current_base)
                         if (escalation_json_content(ref_fix)
                                 and parsed_fix.strip() and parsed_fix != current_base
@@ -1861,7 +1875,7 @@ class PipelineWorker(QThread):
                         continue
 
                     report = (
-                        f"Raport escaladare `{rel}`: Qwen a produs cod identic chiar și după intervenția Gemini. "
+                        f"Raport escaladare `{rel}`: {self._model_label()} a produs cod identic chiar și după intervenția Gemini. "
                         f"Se păstrează cea mai bună versiune (încercarea #{best_record.attempt if best_record else 'N/A'})."
                     )
                     self.agent_log.emit(f"🛑 {report}", "err")
@@ -3067,6 +3081,9 @@ class MainWindow(QMainWindow):
         self.remote_api.feedback_requested.connect(self._on_remote_feedback)
         self._build_ui()
         self._restore()
+        # PR #20: serverul API pornește automat la fiecare lansare, fără
+        # bifare manuală. Debifarea îl oprește doar pentru sesiunea curentă.
+        self._start_api_at_launch()
         self.clarify_worker: Optional[ClarifyWorker] = None
         self._pending_build: Optional[tuple[str, str, str, str]] = None
 
@@ -3077,6 +3094,7 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(6, 6, 6, 6)
         label = QLabel(title)
         label.setObjectName("panelTitle")
+        box._title_label = label  # titlul poate fi actualizat dinamic (modelul activ)
         layout.addWidget(label)
         layout.addWidget(body, 1)
         return box
@@ -3122,7 +3140,7 @@ class MainWindow(QMainWindow):
         self.export_button.setToolTip("Generează executabil Windows (.exe) pentru C++, Java sau Python")
         # --- NOUL BUTON DE AUDIT / VERIFICARE TOTALĂ ---
         self.audit_button = QPushButton("🔍 Verifică proiect")
-        self.audit_button.setToolTip("Rundează un audit global Gemini pe tot folderul și pune Qwen să repare fișierele cu probleme")
+        self.audit_button.setToolTip("Rundează un audit global Gemini pe tot folderul și pune modelul local să repare fișierele cu probleme")
         top.addWidget(self.export_button)
         top.addWidget(self.audit_button)
         top.addWidget(self.resume_button)
@@ -3155,7 +3173,9 @@ class MainWindow(QMainWindow):
         self.temp_label.setToolTip("Temperatura CPU în timp real (k10temp)")
 
         self.api_check = QCheckBox("📡 API :8765")
-        self.api_check.setToolTip("Pornește serverul API pentru telecomanda Android (Tailscale)")
+        self.api_check.setToolTip(
+            "Serverul API pornește automat la lansarea AutoDev (telecomanda Android prin Tailscale); "
+            "debifează ca să-l oprești pentru sesiunea curentă")
 
         self.studio_check = QCheckBox("🛠 Deschide Android Studio")
         self.studio_check.setToolTip(
@@ -3278,11 +3298,11 @@ class MainWindow(QMainWindow):
         left_layout.addWidget(self.clarify_check)
         left_layout.addWidget(self.send_button)
 
-        # Panoul 2: Gemini <-> Qwen
+        # Panoul 2: Gemini <-> modelul local
         self.agent_view = self._log_widget()
 
         # Panoul 3: cod (sus) + consolă (jos)
-        self.code_title = QLabel("Cod generat de Qwen")
+        self.code_title = QLabel("Cod generat de modelul local")
         self.code_view = QPlainTextEdit()
         self.code_view.setObjectName("mono")
         self.code_view.setReadOnly(True)
@@ -3300,7 +3320,8 @@ class MainWindow(QMainWindow):
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.addWidget(self._panel("1 · Tu ↔ Gemini", left))
-        splitter.addWidget(self._panel("2 · Gemini ↔ Qwen", self.agent_view))
+        self.agent_panel = self._panel("2 · Gemini ↔ modelul local", self.agent_view)
+        splitter.addWidget(self.agent_panel)
         splitter.addWidget(self._panel("3 · Rezultat", right))
         splitter.setSizes([420, 480, 700])
         root.addWidget(splitter, 1)
@@ -3422,7 +3443,7 @@ class MainWindow(QMainWindow):
         self.remote_api.push_console_log(text)
 
     def _on_code_set(self, title: str, text: str) -> None:
-        self.code_title.setText(f"Cod generat de Qwen — {title}")
+        self.code_title.setText(f"Cod generat de {self._active_model_label()} — {title}")
         self.code_view.setPlainText(text)
         self.code_view.moveCursor(QTextCursor.MoveOperation.End)
         self.remote_api.update_status(current_file=title)
@@ -3445,6 +3466,26 @@ class MainWindow(QMainWindow):
         self.push_check.setEnabled(project_type in PROJECT_TYPES)
         self.export_button.setEnabled(project_type in {"Python", "C++", "Java"})
         self._persist_choice()
+
+    def _active_model_label(self) -> str:
+        """Numele modelului local selectat, pentru etichetele din interfață."""
+        return local_model_label(
+            self.ollama_combo.currentText().strip() or self.settings.ollama_model)
+
+    def _refresh_model_labels(self) -> None:
+        """Etichetele care numesc modelul local urmează selecția curentă (PR #20)."""
+        label = self._active_model_label()
+        panel_label = getattr(getattr(self, "agent_panel", None), "_title_label", None)
+        if panel_label is not None:
+            panel_label.setText(f"2 · Gemini ↔ {label}")
+        audit_button = getattr(self, "audit_button", None)
+        if audit_button is not None:
+            audit_button.setToolTip(
+                f"Rundează un audit global Gemini pe tot folderul și pune {label} "
+                "să repare fișierele cu probleme")
+        code_title = getattr(self, "code_title", None)
+        if code_title is not None and " — " not in code_title.text():
+            code_title.setText(f"Cod generat de {label}")
 
     def _refresh_ollama_models(self) -> None:
         current = self.ollama_combo.currentText() or self.settings.ollama_model
@@ -3495,6 +3536,7 @@ class MainWindow(QMainWindow):
 
     def _load_model_panel(self) -> None:
         """Reîncarcă panoul din profil + setările salvate ale modelului curent."""
+        self._refresh_model_labels()
         model = self.ollama_combo.currentText().strip()
         if not model:
             self.model_panel.setEnabled(False)
@@ -3618,9 +3660,11 @@ class MainWindow(QMainWindow):
         if (s.architect is not None and s.project_dir == project_dir
                 and s.project_type == project_type and s.api_key == keys_sig
                 and s.gemini_model == gmodel):
+            s.architect.worker_model = self.settings.ollama_model
             return True
         try:
             architect = GeminiArchitect(keys, model=gmodel)
+            architect.worker_model = self.settings.ollama_model
         except AgentError as exc:
             QMessageBox.warning(self, "Gemini", str(exc))
             return False
@@ -3911,6 +3955,20 @@ class MainWindow(QMainWindow):
         self._chat_add("Tu", "🔍 Am cerut verificarea și repararea totală a proiectului.")
         self._start_pipeline("audit", "Audit complet al tuturor fișierelor din proiect.", project_type)
 
+    def _start_api_at_launch(self) -> None:
+        """Pornește serverul API la lansarea aplicației, întotdeauna (PR #20).
+
+        Bifa arată starea dorită pentru sesiunea curentă: la lansare e
+        bifată și serverul pornește; debifarea manuală îl oprește doar
+        pentru sesiunea curentă, iar la următoarea lansare pornește din
+        nou. Sănătatea (PR #11) rămâne: tick-ul repornește vizibil un
+        server căzut cât timp bifa e bifată.
+        """
+        self.api_check.blockSignals(True)
+        self.api_check.setChecked(True)
+        self.api_check.blockSignals(False)
+        self._toggle_api(True)
+
     def _toggle_api(self, enabled: bool) -> None:
         self._api_wanted = enabled
         if enabled:
@@ -3932,12 +3990,13 @@ class MainWindow(QMainWindow):
         else:
             self._api_down = False
             self.remote_api.stop()
-            self._on_console("📡 Server API oprit.")
+            self._on_console("📡 Server API oprit pentru sesiunea curentă (la următoarea lansare pornește din nou).")
         self._refresh_api_tooltip()
 
     def _refresh_api_tooltip(self) -> None:
         if not self._api_wanted:
-            self.api_check.setToolTip("Pornește serverul API pentru telecomanda Android (Tailscale)")
+            self.api_check.setToolTip(
+                "Server API oprit pentru sesiunea curentă — la următoarea lansare pornește din nou automat")
         elif self.remote_api.is_running():
             self.api_check.setToolTip("Server API pornit pe portul 8765 — telecomanda răspunde")
         else:
