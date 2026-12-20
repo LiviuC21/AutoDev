@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+import xml.etree.ElementTree as ET
 import threading
 import time
 from pathlib import Path
@@ -25,6 +26,7 @@ from model_rules import (
     RULE_PATCH_EXACT,
     RULE_PATCH_FORMAT,
     RULE_ROMANIAN_COMMENTS,
+    RULE_RUNTIME_SAFETY,
     local_model_label,
     lower_effort,
     profile_for,
@@ -1212,6 +1214,7 @@ Strict review rules:
 - Peer signatures above are GROUND TRUTH for cross-file calls. If a requirement or contract names a peer method that is ABSENT from the peer signatures, do NOT demand that absent name: FAIL only when the code actually calls a non-existent peer method, and in `fixes` name the real peer method(s) that fulfill the intent.
 - If the automated verification failed, verdict MUST be `REFA`.
 - Set `"verdict": "OK"` ONLY if ALL exports are PASS, ALL requirements are PASS, and there are no runtime/syntax/integration bugs.
+- Runtime safety is part of the verdict, REFA on any of these: an uncaught exception path (a suspend function calling network/process/IO/library execute APIs without try/catch or runCatching returning Result/error state; a UI coroutine launch reaching a cross-file suspend call without try/catch or CoroutineExceptionHandler); a user-triggered async action with no visible loading state and no visible success/empty/error outcome; dependent actions active before an external engine/library is initialized AND updated on first start (UI must show preparation state and gate actions until ready); search without an explicit visible trigger as the main path (a magnifier search button next to the field plus the IME search action — debounce alone is not enough); mutually exclusive sections in one overlapping container (FrameLayout) starting with more than one visible in the XML (all but one must carry android:visibility="gone", initial visibility set at startup).
 - Do NOT fail for minor formatting or style preferences.
 - In `fixes`, list at most 5 concrete issues sorted by severity (1=crash/syntax/wrong signature, 2=missing R#, 3=logic/edge case). Write `problem` and `action` in ENGLISH.
 - Respond ONLY with valid JSON matching this schema:
@@ -1287,6 +1290,7 @@ Verifică strict:
    rute, id-uri XML/HTML, nume de pachete)?
 3. Lipsește vreo funcționalitate importantă cerută de utilizator?
 4. Există fișiere incomplete, placeholdere (`TODO`, `pass`, NotImplementedError) sau bug-uri evidente de integrare?
+5. Siguranță la rulare: există excepții neprins în coroutine (funcții suspend care cheamă API-uri de rețea/procese/IO/execute fără try/catch cu Result, blocuri launch spre apeluri suspend din alte fișiere fără prindere)? Acțiunile asincrone arată încărcare și rezultat vizibil (succes/gol/eroare)? Motoarele/bibliotecile externe sunt inițializate și actualizate la prima pornire înainte ca acțiunile dependente să fie active, cu starea de pregătire vizibilă? Căutarea are declanșator explicit vizibil ca drum principal — buton de lupă lângă câmp plus acțiune IME de căutare — nu doar debounce la tastare? Secțiunile reciproc exclusive dintr-un container suprapus (FrameLayout) pornesc cu exact una vizibilă în XML, celelalte cu visibility=gone și vizibilitatea inițială setată la pornire (nu două secțiuni vizibile suprapuse la lansare)? Fiecare astfel de problemă devine task de reparație, ca o neconformitate de contract.
 
 Reguli:
 - Pune `"ok": true` și `"tasks": []` DOAR dacă toate contractele trec (toate PASS) și integrarea e corectă.
@@ -1352,6 +1356,8 @@ Current file content:
 {_clip_middle(current_code, 18000)}
 ```
 
+Runtime safety (mandatory in the fix): calls that can fail (network, external processes, IO, library execute) are wrapped in try/catch returning Result/error state; UI coroutines catch errors and show them; user-triggered async actions show loading and a visible outcome; external engines are initialized and updated on first start before dependent actions activate; search has a visible magnifier button next to the field plus the IME search action as the main trigger.
+
 Task: Fix the listed issues. Reply in ENGLISH using EXACTLY ONE of these two formats:
 (A) SEARCH/REPLACE block(s) that fix the listed issues without rewriting unrelated parts:
 <<<<<<< SEARCH
@@ -1412,6 +1418,7 @@ Rules (mandatory):
 - If a previous version and review notes are provided, apply EVERY correction and return the whole corrected file.
 - For Python: put executable code under if __name__ == "__main__": in entry files; auxiliary modules must not run loops, GUI, servers, or input() at import time.
 - For Android/Web/C++/Java: follow the contract's package, asset names, DOM ids, headers, and class names exactly.
+{RULE_RUNTIME_SAFETY}
 {rule_need_file("code")}
 {RULE_ASK_GEMINI}
 - Output format: return ONLY the complete file code in one fenced code block. No explanations, no markdown prose outside the code block. Never output diffs, SEARCH/REPLACE blocks or partial files.
@@ -1443,6 +1450,7 @@ Rules:
 - Do NOT change signatures, imports, or unrelated code. Do NOT output the full file.
 {RULE_NO_INVENTED_APIS}
 - Keep every requirement R1, R2, ... for the current symbol satisfied.
+{RULE_RUNTIME_SAFETY}
 {RULE_ROMANIAN_COMMENTS}
 {RULE_NO_EXPLANATIONS}"""
 
@@ -1560,6 +1568,7 @@ Rules (mandatory):
 - Apply ONLY the listed fixes. Do not refactor unrelated code, rename symbols, or change public signatures unless a fix explicitly requires it.
 - Keep every requirement R1, R2, ... satisfied after your edit, and keep all contract exports/signatures exact.
 {RULE_NO_INVENTED_APIS}
+{RULE_RUNTIME_SAFETY}
 {RULE_ROMANIAN_COMMENTS}
 {RULE_PATCH_FORMAT}
 {RULE_PATCH_EXACT}
@@ -1817,6 +1826,256 @@ def _todo_call_problem(code: str, rel: str) -> Optional[str]:
             "apelului; un comentariu // TODO e permis, apelul nu.")
 
 
+#: Apeluri externe care pot arunca excepții la rulare (listă mică, documentată):
+#: execute de bibliotecă/procese, rețea HTTP, citiri de fișiere de pe disc.
+_RISKY_EXTERNAL_CALLS = (
+    ".execute(", "openConnection(", ".readBytes(", ".readText(",
+    "ProcessBuilder", ".exec(", "Socket(", "HttpURLConnection",
+    "Files.readAllBytes", "Files.readString",
+)
+
+
+def _kt_brace_block(code: str, open_idx: int) -> str:
+    """Conținutul blocului dintre acolada de la open_idx și perechea ei."""
+    depth = 0
+    for i in range(open_idx, len(code)):
+        if code[i] == "{":
+            depth += 1
+        elif code[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return code[open_idx + 1:i]
+    return code[open_idx + 1:]
+
+
+def _kt_functions(code: str) -> list[dict]:
+    """Funcțiile Kotlin din fișier: nume, suspend?, corp (aproximare pe acolade)."""
+    funcs: list[dict] = []
+    starts = [m for m in re.finditer(r"(suspend\s+)?fun\s+(\w+)\s*\(", code)]
+    for idx, m in enumerate(starts):
+        # închiderea parantezei parametrilor
+        depth = 0
+        close = m.end() - 1
+        for i in range(m.end() - 1, len(code)):
+            if code[i] == "(":
+                depth += 1
+            elif code[i] == ")":
+                depth -= 1
+                if depth == 0:
+                    close = i
+                    break
+        brace = code.find("{", close)
+        next_start = starts[idx + 1].start() if idx + 1 < len(starts) else len(code)
+        if brace != -1 and brace < next_start:
+            body = _kt_brace_block(code, brace)
+        else:
+            body = code[close:next_start]
+        funcs.append({"name": m.group(2), "suspend": bool(m.group(1)),
+                      "body": body, "start": m.start()})
+    return funcs
+
+
+def _kt_protected(body: str) -> bool:
+    return bool(re.search(r"\btry\b", body)) or "runCatching" in body
+
+
+def _kt_call_protected(body: str, call: str) -> bool:
+    """Apelul riscant e în interiorul unui bloc try/runCatching?
+
+    Un try care învelește altceva (cazul real: searchSongs avea try doar
+    pe parsarea JSON, nu pe YoutubeDL.execute) nu protejează apelul."""
+    idx = body.find(call)
+    if idx == -1:
+        return True
+    for m in re.finditer(r"\btry\s*\{|runCatching\s*\{", body):
+        block = _kt_brace_block(body, m.end() - 1)
+        start = m.end()
+        if start <= idx < start + len(block):
+            return True
+    return False
+
+
+def _kt_result_handled(body: str) -> bool:
+    """Rezultatul e tratat vizibil: Result (isSuccess/getOrDefault/...) sau
+    rezultat nulabil verificat explicit (!= null / == null, cazul real
+    downloadSong -> File? cu stare Error la null)."""
+    return any(tok in body for tok in
+               (".isSuccess", ".isFailure", "onFailure", "onSuccess",
+                ".fold(", "getOrElse", "getOrNull", "getOrDefault",
+                "exceptionOrNull", "!= null", "== null"))
+
+
+def runtime_safety_problems(code: str, rel: str = "") -> list[str]:
+    """Plasă anti-crash + feedback vizibil pentru cod Kotlin (cazul WizMusic).
+
+    Cazul real (2026-12-20, test pe telefon): YtdlManager.searchSongs chema
+    YoutubeDL.execute fără try/catch, iar MainActivity.performSearch rula
+    în lifecycleScope.launch fără prinderea excepției — motorul yt-dlp vechi
+    a aruncat YoutubeDLException și aplicația s-a închis; căutarea nu avea
+    indicator de încărcare, mesaj de eroare și nici buton de căutare.
+
+    Verificări conservatoare, cu problema numită în română:
+    (i) funcție suspend care cheamă un API extern ce poate arunca
+        (_RISKY_EXTERNAL_CALLS) fără try/catch/runCatching în corp;
+    (ii) bloc launch (lifecycleScope/viewModelScope/GlobalScope) care
+        ajunge la un apel suspend din alt fișier al proiectului (direct
+        sau printr-o funcție suspend din același fișier, un nivel) fără
+        try/catch în bloc, fără CoroutineExceptionHandler în fișier și
+        fără tratarea vizibilă a unui Result;
+    (iii) căutare declanșată doar la tastare (TextWatcher) fără
+        declanșator explicit: nici buton de căutare (lupă) cu click care
+        pornește căutarea, nici acțiune IME de căutare.
+    Apelurile pur locale (fără receptor din importurile proiectului și
+    fără API riscant) nu se semnalează."""
+    if not code or not rel.endswith(".kt"):
+        return []
+    name = rel or "Fișierul"
+    stripped = _strip_comments_and_strings(code)
+    problems: list[str] = []
+
+    pkg_match = re.search(r"^\s*package\s+([\w.]+)", stripped, re.M)
+    pkg_root = ".".join((pkg_match.group(1).split(".")[:2])) if pkg_match else ""
+    project_types: set[str] = set()
+    for imp in re.findall(r"^\s*import\s+([\w.]+)", stripped, re.M):
+        if pkg_root and imp.startswith(pkg_root + "."):
+            project_types.add(imp.rsplit(".", 1)[-1])
+    declared_types = set(re.findall(r"\b(?:class|object|interface)\s+(\w+)", stripped))
+    project_types -= declared_types
+
+    def cross_file_call(body: str) -> Optional[str]:
+        for recv, meth in re.findall(r"\b([A-Z]\w*)\.(\w+)\s*\(", body):
+            if recv in project_types:
+                return f"{recv}.{meth}"
+        return None
+
+    def risky_call(body: str) -> Optional[str]:
+        for call in _RISKY_EXTERNAL_CALLS:
+            if call in body:
+                return call
+        return None
+
+    funcs = _kt_functions(stripped)
+    suspend_by_name = {f["name"]: f for f in funcs if f["suspend"]}
+
+    # (i) suspend + API riscant fără try/catch
+    for f in funcs:
+        if not f["suspend"]:
+            continue
+        call = risky_call(f["body"])
+        if call and not _kt_call_protected(f["body"], call):
+            problems.append(
+                f"{name}: funcția suspend {f['name']} cheamă {call} fără "
+                "try/catch — o excepție (rețea, motor extern, IO) ar scăpa "
+                "neprinsă și ar închide aplicația. Învelește apelul în "
+                "try/catch (sau runCatching) și întoarce Result/stare de "
+                "eroare, niciodată excepție spre UI.")
+
+    # (ii) launch fără prindere spre apel suspend din alt fișier
+    has_handler = "CoroutineExceptionHandler" in stripped
+    for m in re.finditer(r"\blaunch\s*(?:\([^)]*\))?\s*\{", stripped):
+        block = _kt_brace_block(stripped, m.end() - 1)
+        if _kt_protected(block) or has_handler or _kt_result_handled(block):
+            continue
+        reached = cross_file_call(block) or risky_call(block)
+        if not reached:
+            for called in re.findall(r"\b(\w+)\s*\(", block):
+                callee = suspend_by_name.get(called)
+                if (callee and not _kt_protected(callee["body"])
+                        and not _kt_result_handled(callee["body"])):
+                    reached = cross_file_call(callee["body"]) or risky_call(callee["body"])
+                    if reached:
+                        reached = f"{called} → {reached}"
+                        break
+        if reached:
+            line_no = stripped.count("\n", 0, m.start()) + 1
+            problems.append(
+                f"{name}: blocul launch de la linia {line_no} ajunge la "
+                f"{reached} fără try/catch și fără CoroutineExceptionHandler "
+                "— o excepție ar închide aplicația. Prinde eroarea în "
+                "coroutină și arată-o utilizatorului (mesaj/stare de "
+                "eroare), cu indicator de încărcare cât durează operația.")
+
+    # (iii) căutare doar la tastare, fără declanșator explicit
+    has_watcher = any(tok in stripped for tok in
+                      ("addTextChangedListener", "doAfterTextChanged", "TextWatcher"))
+    if has_watcher:
+        search_fns = {f["name"] for f in funcs
+                      if re.search(r"(?i)search|caut", f["name"])}
+        cross_search = bool(re.search(r"\b[A-Z]\w*\.\w*(?i:search|caut)\w*\s*\(", stripped))
+        if search_fns or cross_search:
+            has_ime = ("IME_ACTION_SEARCH" in stripped
+                       or "setOnEditorActionListener" in stripped)
+            has_button = False
+            for cm in re.finditer(r"setOnClickListener\s*\{", stripped):
+                click_block = _kt_brace_block(stripped, cm.end() - 1)
+                if (any(re.search(rf"\b{re.escape(fn)}\s*\(", click_block)
+                        for fn in search_fns)
+                        or re.search(r"\b[A-Z]\w*\.\w*(?i:search|caut)\w*\s*\(", click_block)):
+                    has_button = True
+                    break
+            if not has_ime and not has_button:
+                problems.append(
+                    f"{name}: căutarea pornește doar la tastare "
+                    "(TextWatcher/debounce), fără declanșator explicit "
+                    "vizibil. Adaugă un buton de căutare (lupă) lângă "
+                    "câmp — utilizatorul scrie, apasă lupa, căutarea "
+                    "pornește — plus acțiunea IME de căutare pe "
+                    "tastatură; debounce-ul rămâne doar supliment.")
+    return problems
+
+
+#: Id-uri de secțiuni reciproc exclusive (comutate din cod, ex. tab-uri).
+_SECTION_ID_HINTS = ("section", "page", "tab", "panel", "screen", "content")
+
+
+def layout_overlap_problems(code: str, rel: str = "") -> list[str]:
+    """Secțiuni suprapuse fără gone inițial într-un FrameLayout (cazul WizMusic).
+
+    Cazul real (2026-12-20, captură de pe telefon): search_section și
+    library_section stăteau în același FrameLayout fără
+    android:visibility="gone" pe vreuna — la pornire amândouă erau
+    vizibile și câmpul de filtrare al bibliotecii se desena peste câmpul
+    de căutare („textul se vede peste"). Codul comuta vizibilitatea doar
+    la selectarea unui tab, deci suprapunerea persista până atunci.
+
+    Plasă conservatoare: într-un FrameLayout, copiii direcți-containere
+    cu id-uri de secțiune (section/page/tab/panel/screen/content), cel
+    puțin doi, trebuie să pornească cu exact unul vizibil — ceilalți cu
+    visibility="gone" în XML. Suprapunerile legitime (un singur copil,
+    overlay cu gone pe container) nu se semnalează."""
+    if not code or not rel.endswith(".xml"):
+        return []
+    name = rel or "Layout-ul"
+    try:
+        root = ET.fromstring(code)
+    except ET.ParseError:
+        return []  # XML malformat e treaba altei plase
+    ns = "{http://schemas.android.com/apk/res/android}"
+    problems: list[str] = []
+    for frame in root.iter():
+        if not frame.tag.rsplit("}", 1)[-1].endswith("FrameLayout"):
+            continue
+        sections: list[tuple[str, bool]] = []
+        for child in frame:
+            cid = child.get(ns + "id", "")
+            cid = cid.rsplit("/", 1)[-1]
+            if not cid or not any(h in cid.lower() for h in _SECTION_ID_HINTS):
+                continue
+            gone = child.get(ns + "visibility", "") == "gone"
+            sections.append((cid, gone))
+        if len(sections) < 2:
+            continue
+        visible = [cid for cid, gone in sections if not gone]
+        if len(visible) > 1:
+            problems.append(
+                f"{name}: secțiunile {', '.join(visible)} stau în același "
+                "FrameLayout și pornesc toate vizibile — se suprapun la "
+                "lansare (text peste text). Lasă exact una vizibilă în "
+                "XML, pune android:visibility=\"gone\" pe celelalte și "
+                "setează vizibilitatea inițială din cod la pornire.")
+    return problems
+
+
 def diff_marker_problem(code: str, rel: str = "") -> Optional[str]:
     """Marcaj de diff/conflict rămas în cod: fișierul e corupt, nu „terminat".
 
@@ -1893,6 +2152,12 @@ def sanity_problem(code: str, rel: str = "") -> Optional[str]:
     todo_prob = _todo_call_problem(code, rel)
     if todo_prob:
         return todo_prob
+    safety_probs = runtime_safety_problems(code, rel)
+    if safety_probs:
+        return safety_probs[0]
+    overlap_probs = layout_overlap_problems(code, rel)
+    if overlap_probs:
+        return overlap_probs[0]
     return None
 
 

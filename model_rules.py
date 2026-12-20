@@ -78,6 +78,35 @@ RULE_PATCH_EXACT = (
 
 RULE_NO_EXPLANATIONS = "- No explanations, no markdown prose outside the code block."
 
+RULE_RUNTIME_SAFETY = (
+    "- Runtime safety (the app must never crash on a failed operation):\n"
+    "  * Every call that can fail (network, external processes, file IO, "
+    "library execute/run calls) MUST be wrapped in try/catch (or "
+    "runCatching) and return a Result or an explicit error state — never "
+    "let an uncaught exception escape toward the UI.\n"
+    "  * UI coroutines (lifecycleScope.launch, viewModelScope.launch) MUST "
+    "catch errors (try/catch or a CoroutineExceptionHandler) and SHOW the "
+    "error to the user (message/state), never crash the app.\n"
+    "  * Every user-triggered async action MUST show progress while it "
+    "runs (loading indicator) and a visible outcome: success, empty, or "
+    "error. A silent action looks broken.\n"
+    "  * External engines/libraries MUST be initialized AND updated on "
+    "first start BEFORE dependent actions become active: the UI shows "
+    "the preparation state and keeps dependent actions disabled or "
+    "waiting until \"ready\".\n"
+    "  * Mutually exclusive sections sharing one overlapping container "
+    "(FrameLayout or similar, switched from code) MUST start with exactly "
+    "ONE visible in the XML: every other section carries "
+    "android:visibility=\"gone\" in the layout, and the code sets the "
+    "initial visibility at startup — never leave two sections visible "
+    "overlapping at launch.\n"
+    "  * Search MUST have an explicit visible trigger as the MAIN path: a "
+    "visible magnifier search button next to the search field (the user "
+    "types the query, taps the magnifier, the search starts) AND the IME "
+    "search action on the keyboard. A type-ahead debounce may stay only "
+    "as a supplement, never as the only way to search."
+)
+
 
 def rule_need_file(before: str) -> str:
     """Blocul NEED_FILE canonic; `before` = ce urmează după cereri (code/patch/XML)."""
@@ -104,6 +133,7 @@ FACTORY_RULES: dict[str, str] = {
     "patch_format": RULE_PATCH_FORMAT,
     "patch_exact": RULE_PATCH_EXACT,
     "no_explanations": RULE_NO_EXPLANATIONS,
+    "runtime_safety": RULE_RUNTIME_SAFETY,
     "need_file": rule_need_file("code"),
 }
 
