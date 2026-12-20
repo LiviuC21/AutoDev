@@ -47,6 +47,7 @@ from agents import (
     sanitize_code_output, use_patch_mode,
 )
 from agents import ANDROID_STAGE_NAMES, classify_android_stages, order_steps_by_stage
+from agents import dishonest_download_problem
 from config import (
     CONTEXT_CHAR_BUDGET, GEMINI_MODELS, IGNORED_DIRS, MAX_ATTEMPTS, PROJECT_TYPES,
     Cancelled, Settings, list_project_files, safe_join,
@@ -618,6 +619,527 @@ def _cross_file_call_problems(project_dir: str, rel: str,
         if peer["rel"] not in peer_rels:
             peer_rels.append(peer["rel"])
     return problems[:5], peer_rels
+
+
+# --------------------------------------------------------------------------- #
+# Plase funcționale între fișiere (PR #30): capacități nelegate, descărcare
+# cinstită, progres normalizat o singură dată. Cazurile reale (WizMusic,
+# 2026-12-20): build verde + scor 1000, dar setPlaylist/removeSongFromLibrary
+# nechemate niciodată (next/prev fără efect, ștergerea lăsa melodia în
+# listă), downloadSong raporta succes pe un .m4a presupus, iar progresul
+# era înmulțit de două ori cu 100. Structura trecea; funcționalitatea nu.
+# --------------------------------------------------------------------------- #
+
+_SOURCE_SUFFIXES = (".kt", ".java", ".py", ".js", ".ts", ".cpp", ".cc", ".cxx", ".h", ".hpp")
+
+# Metode chemate de framework (cicluri de viață, callback-uri de adapter/
+# listener, convenții) — nu sunt capacități nelegate, chiar dacă niciun
+# fișier al proiectului nu le cheamă explicit.
+_CAPABILITY_EXEMPT_NAMES = {
+    "main", "run", "call", "invoke", "iterator", "hasNext", "next", "remove",
+    "add", "clear", "get", "set", "contains", "size", "length", "isEmpty",
+    "isNotEmpty", "onCreate", "onDestroy", "onResume", "onPause", "onStart",
+    "onStop", "onRestart", "onCreateView", "onViewCreated", "onDestroyView",
+    "onAttach", "onDetach", "onActivityResult", "onRequestPermissionsResult",
+    "onCreateViewHolder", "onBindViewHolder", "getItemCount",
+    "getItemViewType", "onCreateOptionsMenu", "onOptionsItemSelected",
+    "onBackPressed", "onSaveInstanceState", "onRestoreInstanceState",
+    "onNewIntent", "onConfigurationChanged", "onLowMemory", "onTrimMemory",
+    "onWindowFocusChanged", "onAttachedToWindow", "onDetachedFromWindow",
+    "onMeasure", "onLayout", "onDraw", "onTouchEvent", "onClick",
+    "onLongClick", "beforeTextChanged", "onTextChanged", "afterTextChanged",
+    "onProgressChanged", "onStartTrackingTouch", "onStopTrackingTouch",
+    "onTabSelected", "onTabUnselected", "onTabReselected",
+}
+
+_PROVIDER_DIR_HINTS = {
+    "model", "models", "data", "service", "services", "manager", "managers",
+    "repository", "repositories", "store", "stores", "engine", "player",
+    "client", "api", "helper", "helpers", "util", "utils",
+}
+_PROVIDER_STEM_HINTS = (
+    "manager", "service", "repository", "store", "model", "engine",
+    "player", "client", "helper",
+)
+
+
+def _scrub_strings_comments(code: str) -> str:
+    """Cod fără șiruri și comentarii: mențiunile din text nu sunt chemări."""
+    scrubbed = re.sub(r'"""[\s\S]*?"""', '""', code or "")
+    scrubbed = re.sub(r"'''[\s\S]*?'''", "''", scrubbed)
+    scrubbed = re.sub(r'"(?:\\.|[^"\\])*"', '""', scrubbed)
+    scrubbed = re.sub(r"'(?:\\.|[^'\\])*'", "''", scrubbed)
+    scrubbed = re.sub(r"//[^\n]*", "", scrubbed)
+    scrubbed = re.sub(r"/\*[\s\S]*?\*/", "", scrubbed)
+    scrubbed = re.sub(r"#[^\n]*", "", scrubbed)
+    return scrubbed
+
+
+def _is_test_file(rel: str) -> bool:
+    p = rel.replace("\\", "/").lower()
+    name = Path(rel).name
+    return ("/test/" in p or "/tests/" in p or "/androidtest/" in p
+            or name.startswith("test_") or name.endswith("_test.py")
+            or name.endswith(("Test.kt", "Tests.kt", "Test.java", "Tests.java")))
+
+
+def _read_project_sources(project_dir: str) -> dict[str, str]:
+    """{rel: text} pentru fișierele-sursă ale proiectului (citire sigură)."""
+    sources: dict[str, str] = {}
+    for rel in list_project_files(project_dir, limit=300):
+        if Path(rel).suffix.lower() not in _SOURCE_SUFFIXES:
+            continue
+        try:
+            path = safe_join(project_dir, rel)
+            if not path.is_file() or path.stat().st_size > MAX_MAP_FILE_BYTES:
+                continue
+            sources[rel] = path.read_text(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            continue
+    return sources
+
+
+def _capability_provider_files(files: list[str], project_type: str) -> set[str]:
+    """Fișierele care oferă capacități: modele + manageri/servicii (etapele 2–3).
+
+    La Android, etapa de bază a schemei PR #24 (2 modele, 3 manageri);
+    în rest, indicii de drum/nume (manager/service/repository/model...).
+    Fișierele de test nu sunt furnizori."""
+    providers: set[str] = set()
+    android_stages: dict[str, int] = {}
+    if "android" in (project_type or "").lower():
+        android_stages = classify_android_stages([{"path": f} for f in files])
+    for rel in files:
+        if _is_test_file(rel) or Path(rel).suffix.lower() not in _SOURCE_SUFFIXES:
+            continue
+        if android_stages:
+            if android_stages.get(rel) in (2, 3):
+                providers.add(rel)
+            continue
+        parts = [p.lower() for p in Path(rel).parts]
+        stem = Path(rel).stem.lower()
+        if any(p in _PROVIDER_DIR_HINTS for p in parts[:-1]):
+            providers.add(rel)
+        elif any(h in stem for h in _PROVIDER_STEM_HINTS):
+            providers.add(rel)
+    return providers
+
+
+def _class_blocks(rel: str, text: str) -> list[tuple[str, int, int]]:
+    """Blocurile claselor/obiectelor: [(nume, linie_start, linie_final)] (1-indexat)."""
+    lines = (text or "").replace("\r\n", "\n").split("\n")
+    suffix = Path(rel).suffix.lower()
+    blocks: list[tuple[str, int, int]] = []
+    if suffix == ".py":
+        idx = 0
+        while idx < len(lines):
+            m = re.match(r"^(\s*)class\s+(\w+)", lines[idx])
+            if not m:
+                idx += 1
+                continue
+            base_indent = len(m.group(1))
+            end = len(lines)
+            for j in range(idx + 1, len(lines)):
+                if lines[j].strip() and (len(lines[j]) - len(lines[j].lstrip(" "))) <= base_indent:
+                    end = j
+                    break
+            blocks.append((m.group(2), idx + 1, end))
+            idx += 1
+        return blocks
+    decl_re = re.compile(r"\b(?:class|interface|object|enum\s+class|struct)\s+(\w+)")
+    depth = 0
+    open_stack: list[tuple[str, int, int]] = []  # (nume, linie_start, adâncime_bază)
+    for idx, line in enumerate(lines, 1):
+        m = decl_re.search(line)
+        if m and "{" in line:
+            open_stack.append((m.group(1), idx, depth))
+        depth += line.count("{") - line.count("}")
+        while open_stack and depth <= open_stack[-1][2]:
+            name, start, _base = open_stack.pop()
+            blocks.append((name, start, idx))
+    return blocks
+
+
+def _owner_at(blocks: list[tuple[str, int, int]], line_no: int, fallback: str) -> str:
+    owner = fallback
+    best_start = -1
+    for name, start, end in blocks:
+        if start <= line_no <= end and start > best_start:
+            owner = name
+            best_start = start
+    return owner
+
+
+def _public_capabilities(rel: str, text: str) -> list[dict]:
+    """Metodele/funcțiile publice ale unui fișier furnizor.
+
+    Conservator: doar declarații publice explicite (fără private/protected,
+    fără override — callback-urile de framework sunt chemate de framework),
+    fără extensii, fără constructori, fără nume scutite. Întoarce
+    [{name, owner, signature, line}]."""
+    suffix = Path(rel).suffix.lower()
+    lines = (text or "").replace("\r\n", "\n").split("\n")
+    blocks = _class_blocks(rel, text)
+    stem = Path(rel).stem
+    caps: list[dict] = []
+
+    def add(name: str, line_no: int) -> None:
+        if (not name or name in _CAPABILITY_EXEMPT_NAMES
+                or name in _CROSSFILE_COMMON_METHODS
+                or re.fullmatch(r"component\d+", name)
+                or name.startswith("_") or name == "constructor"):
+            return
+        owner = _owner_at(blocks, line_no, stem)
+        if name == owner:
+            return  # constructor
+        # Semnătura: linia declarației + continuări până la închiderea parantezei.
+        sig_lines = [lines[line_no - 1].strip()]
+        balance = sig_lines[0].count("(") - sig_lines[0].count(")")
+        nxt = line_no
+        while balance > 0 and nxt < len(lines) and len(sig_lines) < 4:
+            sig_lines.append(lines[nxt].strip())
+            balance += lines[nxt].count("(") - lines[nxt].count(")")
+            nxt += 1
+        caps.append({
+            "name": name, "owner": owner,
+            "signature": " ".join(sig_lines)[:220], "line": line_no,
+        })
+
+    if suffix == ".py":
+        for idx, line in enumerate(lines, 1):
+            m = re.match(r"^\s*(?:async\s+)?def\s+(\w+)\s*\(", line)
+            if m and not (m.group(1).startswith("__") and m.group(1).endswith("__")):
+                add(m.group(1), idx)
+        return caps
+    if suffix == ".kt":
+        decl = re.compile(
+            r"^\s*(?P<mods>(?:(?:public|private|protected|internal|override|"
+            r"suspend|inline|final|open|abstract|operator|infix|tailrec)\s+)*)"
+            r"fun\s+(?:<[^>]+>\s*)?(?P<recv>[\w<>?,.\[\] ]+\.)?(?P<name>\w+)\s*\(")
+        for idx, line in enumerate(lines, 1):
+            m = decl.match(line)
+            if not m:
+                continue
+            mods = m.group("mods") or ""
+            if "private" in mods or "protected" in mods or "override" in mods:
+                continue
+            if m.group("recv"):
+                continue  # extensie: chemarea ei e prin receptor, greu de dovedit
+            add(m.group("name"), idx)
+        return caps
+    if suffix == ".java":
+        decl = re.compile(
+            r"^\s*(?P<mods>(?:public|private|protected|static|final|"
+            r"synchronized|abstract|native|strictfp|\s)+?)\s*"
+            r"[\w<>\[\],.?]+\s+(?P<name>\w+)\s*\(")
+        for idx, line in enumerate(lines, 1):
+            m = decl.match(line)
+            if not m or "public" not in (m.group("mods") or ""):
+                continue
+            prev = next((lines[j].strip() for j in range(idx - 2, -1, -1)
+                         if lines[j].strip()), "")
+            if prev.startswith("@Override"):
+                continue
+            add(m.group("name"), idx)
+        return caps
+    if suffix in (".js", ".ts"):
+        for idx, line in enumerate(lines, 1):
+            m = re.match(r"^\s*export\s+(?:async\s+)?function\s+(\w+)\s*\(", line)
+            if m:
+                add(m.group(1), idx)
+                continue
+            m = re.match(
+                r"^\s*(?P<mods>(?:public\s+|private\s+|protected\s+|static\s+|"
+                r"async\s+|get\s+|set\s+)*)(?P<name>[A-Za-z_]\w*)\s*"
+                r"\([^)]*\)\s*(?::[^{]+)?\{", line)
+            if m and "private" not in (m.group("mods") or ""):
+                # Doar metode în interiorul unei clase exportate.
+                if any(start <= idx <= end for _n, start, end in blocks):
+                    add(m.group("name"), idx)
+        return caps
+    return caps
+
+
+def _unbound_capability_findings(project_dir: str, project_type: str = "") -> list[dict]:
+    """Capacități publice scrise dar nechemate de niciun fișier al proiectului.
+
+    Cazul real (WizMusic, 2026-12-20): MusicPlayerManager.setPlaylist și
+    LibraryManager.removeSongFromLibrary existau, dar MainActivity nu le
+    chema niciodată — next/prev fără efect, ștergerea lăsa melodia în
+    listă. Build-ul era verde; funcționalitatea, moartă pe jumătate.
+
+    „Chemată" = numele apare în codul curățat (fără șiruri/comentarii) al
+    proiectului, în afara liniei de declarație: apeluri, referințe ::nume,
+    referințe de atribut (callback-uri înregistrate) contează. Coliziunile
+    de nume maschează (ratăm, nu semnalăm fals) — plasa e conservatoare."""
+    sources = _read_project_sources(project_dir)
+    if not sources:
+        return []
+    providers = _capability_provider_files(list(sources), project_type)
+    if not providers:
+        return []
+    scrubbed = {rel: _scrub_strings_comments(text) for rel, text in sources.items()}
+    corpus = "\n".join(scrubbed.values())
+    caps_by_file = {rel: _public_capabilities(rel, sources[rel])
+                    for rel in providers}
+    findings: list[dict] = []
+    for rel in sorted(providers):
+        for cap in caps_by_file[rel]:
+            name = cap["name"]
+            occurrences = len(re.findall(rf"\b{re.escape(name)}\b", corpus))
+            # Scădem declarațiile (una per fișier furnizor cu același nume).
+            decls = sum(1 for caps in caps_by_file.values()
+                        if any(c["name"] == name for c in caps))
+            if occurrences - decls > 0:
+                continue  # referită undeva: legată
+            findings.append({
+                "rel": rel, "owner": cap["owner"], "method": name,
+                "signature": cap["signature"],
+            })
+            if len(findings) >= 8:
+                return findings
+    return findings
+
+
+_PROGRESS_PERCENT_RE = re.compile(
+    r"(?i)(procent|percent|0\s*[-–—]\s*100|0\.0f?\s*[-–—]\s*100)")
+_PROGRESS_FRACTION_RE = re.compile(
+    r"(?i)(0\.0f?\s*[-–—]\s*1\.0f?|fracți|fraction)")
+_PROGRESS_PRODUCER_RE = re.compile(
+    r"(?i)(onProgress\s*\(|progressCallback|DownloadCallback)")
+_PROGRESS_WORD_RE = re.compile(r"(?i)progress|progres")
+
+
+def _double_progress_findings(project_dir: str, project_type: str = "") -> list[dict]:
+    """Progres înmulțit de două ori cu 100 (sau fracție neconvertită).
+
+    Cazul real (WizMusic, 2026-12-20): callback-ul youtubedl-android dă
+    deja procent 0–100 (documentat „procent" în YtdlManager), dar
+    SearchAdapter făcea `(state.progress * 100).toInt()` cu max=100 —
+    bara sărea la plin de la 1%.
+
+    Conservator: semnalăm doar cu dovadă de unitate — producătorul (fișier
+    furnizor care invocă un callback de progres) își documentează unitatea;
+    consumatorul (widget cu .progress/.max) o contrazice. Fără documentație
+    de unitate, nu semnalăm (checklist-ul de review rămâne plasa)."""
+    sources = _read_project_sources(project_dir)
+    if not sources:
+        return []
+    providers = _capability_provider_files(list(sources), project_type)
+    producer_unit: Optional[str] = None
+    producer_rel = ""
+    for rel in sorted(providers):
+        text = sources[rel]
+        is_producer = bool(_PROGRESS_PRODUCER_RE.search(text)) or (
+            bool(re.search(r"\bexecute\s*\(", text))
+            and bool(_PROGRESS_WORD_RE.search(text)))
+        if not is_producer:
+            continue
+        has_percent = bool(_PROGRESS_PERCENT_RE.search(text))
+        has_fraction = bool(_PROGRESS_FRACTION_RE.search(text))
+        if has_percent == has_fraction:
+            continue  # ambiguu sau nedocumentat: nu ghicim
+        unit = "percent" if has_percent else "fraction"
+        if producer_unit is not None and producer_unit != unit:
+            return []  # producători în dezacord: conservator, tăcem
+        producer_unit = unit
+        producer_rel = rel
+    if producer_unit is None:
+        return []
+    findings: list[dict] = []
+    for rel, text in sorted(sources.items()):
+        if _is_test_file(rel) or ".progress" not in text:
+            continue
+        scrubbed = _scrub_strings_comments(text)
+        x100 = re.search(
+            r"\.progress\s*=\s*\(?\s*[\w.]*[Pp]rogress\w*\s*\*\s*100(?:\.0)?\b",
+            scrubbed)
+        direct = re.search(
+            r"\.progress\s*=\s*\(?\s*[\w.]*[Pp]rogress\w*\s*(?:\.toInt\(\)|\.roundToInt\(\))?\s*$",
+            scrubbed, re.M)
+        if producer_unit == "percent" and x100:
+            findings.append({"rel": rel, "kind": "percent_x100",
+                             "producer_rel": producer_rel})
+        elif (producer_unit == "fraction" and direct and not x100
+              and re.search(r"\.max\s*=\s*100\b", scrubbed)):
+            findings.append({"rel": rel, "kind": "fraction_direct",
+                             "producer_rel": producer_rel})
+    return findings
+
+
+def _net_task_contract(project_dir: str, rel: str, description: str,
+                       req_descs: list[str], depends_on: list[str]) -> dict:
+    """Task de reparație din plasele locale, cu contractul fișierului păstrat.
+
+    Contractul existent rămâne (exporturile lui sunt datoria fișierului);
+    cerințele de legare se adaugă cu numerotare continuată, fără duplicate.
+    Fără contract pe disc, exporturile se extrag din codul real."""
+    existing = load_step_contract(project_dir, rel)
+    if isinstance(existing, dict) and existing:
+        contract = dict(existing)
+        reqs = [dict(r) for r in contract.get("requirements") or [] if isinstance(r, dict)]
+        seen_descs = {str(r.get("desc", "")).strip() for r in reqs}
+        max_r = 0
+        for r in reqs:
+            m = re.fullmatch(r"R(\d+)", str(r.get("id", "")).strip().upper())
+            if m:
+                max_r = max(max_r, int(m.group(1)))
+        for desc in req_descs:
+            if desc.strip() in seen_descs:
+                continue
+            max_r += 1
+            reqs.append({"id": f"R{max_r}", "desc": desc})
+            seen_descs.add(desc.strip())
+        contract["requirements"] = reqs
+        deps = list(contract.get("depends_on") or [])
+        for d in depends_on:
+            if d not in deps:
+                deps.append(d)
+        contract["depends_on"] = deps
+    else:
+        code = ""
+        try:
+            target = safe_join(project_dir, rel)
+            if target.is_file():
+                code = target.read_text(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            code = ""
+        exports = [s for s in _extract_signatures(rel, code)
+                   if not s.startswith("ids:")][:20] if code else []
+        contract = {
+            "file_path": rel,
+            "purpose": description,
+            "depends_on": list(depends_on),
+            "exports": exports,
+            "requirements": [{"id": f"R{i}", "desc": d}
+                             for i, d in enumerate(req_descs, 1)],
+            "constraints": [],
+        }
+    req_text = "\n".join(f"{r['id']}: {r['desc']}" for r in contract["requirements"])
+    return {
+        "path": rel,
+        "description": description,
+        "requirements": req_text or description,
+        "depends_on": list(contract.get("depends_on") or []),
+        "contract": contract,
+        "estimated_lines": 0,
+    }
+
+
+def _wiring_requirement(finding: dict) -> str:
+    """Cerința de legare pentru o capacitate nelegată (cu indiciu de intenție)."""
+    owner = finding["owner"]
+    method = finding["method"]
+    sig = finding["signature"]
+    low = method.lower()
+    if "playlist" in low:
+        action = ("When a song/item is tapped for playback, call "
+                  f"{owner}.{method}(...) with the current list and the "
+                  "tapped index BEFORE starting playback, so next/previous "
+                  "and auto-advance work.")
+    elif low.startswith(("remove", "delete")):
+        action = ("The delete action must call "
+                  f"{owner}.{method}(...) so the stored record is removed "
+                  "together with the file, then refresh the list. Deleting "
+                  "only the file is not enough.")
+    elif "filter" in low or "search" in low:
+        action = ("The filter/search UI must call "
+                  f"{owner}.{method}(...) instead of reimplementing the "
+                  "filtering inline.")
+    else:
+        action = (f"Wire {owner}.{method} to the user action it exists for "
+                  "in this file: call it where that action happens "
+                  "(playback start sets the playlist and index first; "
+                  "delete removes the stored record and the file, then "
+                  "refreshes; filter/search calls the filter capability).")
+    return f"{action} Capability: `{sig}`. Do not delete the capability."
+
+
+def _functional_net_tasks(project_dir: str, project_type: str,
+                          entry_file: str) -> tuple[list[dict], list[str]]:
+    """Task-urile plaselor funcționale + liniile de jurnal (română).
+
+    Trei plase: capacități nelegate (task de legare pe fișierul de legătură),
+    descărcare necinstită (task pe fișierul proprietar al operației),
+    progres dublu (task pe fișierul UI consumator)."""
+    tasks: list[dict] = []
+    journal: list[str] = []
+    sources = _read_project_sources(project_dir)
+    if not sources:
+        return tasks, journal
+
+    # 1) Capacități nelegate → task de legare pe fișierul de legătură.
+    unbound = _unbound_capability_findings(project_dir, project_type)
+    if unbound:
+        glue = entry_file if entry_file in sources else ""
+        if not glue:
+            activities = [r for r in sources
+                          if Path(r).name.endswith(("Activity.kt", "Activity.java"))]
+            glue = activities[0] if activities else ""
+        if glue:
+            reqs = [_wiring_requirement(f) for f in unbound]
+            reqs.append("Keep every existing behavior and contract export; "
+                        "the project must still build green.")
+            deps = sorted({f["rel"] for f in unbound})
+            names = ", ".join(f"{f['owner']}.{f['method']}" for f in unbound)
+            tasks.append(_net_task_contract(
+                project_dir, glue,
+                f"Wire unbound capabilities ({names}) to their user actions",
+                reqs, deps))
+            journal.append(
+                "⚠ Capacități nelegate (plasa locală): " + names
+                + f" — le leg în {glue}.")
+
+    # 2) Descărcare necinstită → task pe fișierul proprietar.
+    for rel, text in sorted(sources.items()):
+        if _is_test_file(rel):
+            continue
+        problem = dishonest_download_problem(text, rel)
+        if not problem:
+            continue
+        tasks.append(_net_task_contract(
+            project_dir, rel,
+            "Make the download honest: explicit format + verified result file",
+            ["Request the download format explicitly (e.g. -f "
+             "bestaudio[ext=m4a]/bestaudio for audio) instead of assuming "
+             "the output extension.",
+             "After the download, verify the resulting file exists on disk "
+             "and return/report the real file found (its real extension); "
+             "report failure when it is missing. Never treat non-empty "
+             "process output as proof of success."],
+            []))
+        journal.append(f"⚠ Descărcare necinstită (plasa locală): {problem}")
+
+    # 3) Progres dublu → task pe fișierul UI consumator.
+    for finding in _double_progress_findings(project_dir, project_type):
+        rel = finding["rel"]
+        if finding["kind"] == "percent_x100":
+            reqs = [
+                f"The progress value from {finding['producer_rel']} is "
+                "already percent 0-100: remove the second multiplication "
+                "by 100 and clamp the displayed value to 0-100 "
+                "(coerceIn(0, 100)).",
+                "Document the progress unit consistently as percent 0-100 "
+                "wherever it is declared.",
+            ]
+            journal.append(
+                f"⚠ Progres înmulțit de două ori (plasa locală): {rel} "
+                f"înmulțește cu 100 un procent deja 0–100 din "
+                f"{finding['producer_rel']}.")
+        else:
+            reqs = [
+                f"The progress value from {finding['producer_rel']} is a "
+                "fraction 0.0-1.0: convert it to percent exactly once at "
+                "display time (multiply by 100 once) and clamp to 0-100.",
+            ]
+            journal.append(
+                f"⚠ Progres fracție neconvertit (plasa locală): {rel} "
+                f"trimite o fracție 0–1 într-un widget 0–100.")
+        tasks.append(_net_task_contract(
+            project_dir, rel,
+            "Normalize progress exactly once (unit documented, UI clamps 0-100)",
+            reqs, [finding["producer_rel"]]))
+    return tasks, journal
 
 
 def _increment_progress(rel: str, code: str, contract: Optional[dict],
@@ -2899,6 +3421,95 @@ class PipelineWorker(QThread):
                 failed.append(rel)
         return failed, blocked
 
+    def _merge_functional_net_tasks(self, tasks: list[dict]) -> list[dict]:
+        """Adaugă task-urile plaselor funcționale locale peste cele ale auditului.
+
+        Plasele (PR #30) prind determinist, fără Gemini: capacități publice
+        nechemate, descărcări care raportează succes pe fișiere presupuse,
+        progres înmulțit de două ori. Task-urile pe același fișier se îmbină
+        (cerințele se adaugă, fără duplicate), nu se dublează."""
+        net_tasks, journal = _functional_net_tasks(
+            self.project_dir, self.project_type, self.session.entry_file)
+        for line in journal:
+            self.agent_log.emit(line, "warn")
+        if not net_tasks:
+            return tasks
+        by_path = {t["path"]: t for t in tasks}
+        for net_task in net_tasks:
+            existing = by_path.get(net_task["path"])
+            if existing is None:
+                tasks.append(net_task)
+                by_path[net_task["path"]] = net_task
+                continue
+            contract = existing.get("contract")
+            if not isinstance(contract, dict):
+                existing["contract"] = net_task["contract"]
+                existing["requirements"] = net_task["requirements"]
+                continue
+            reqs = [dict(r) for r in contract.get("requirements") or []
+                    if isinstance(r, dict)]
+            seen_descs = {str(r.get("desc", "")).strip() for r in reqs}
+            max_r = 0
+            for r in reqs:
+                m = re.fullmatch(r"R(\d+)", str(r.get("id", "")).strip().upper())
+                if m:
+                    max_r = max(max_r, int(m.group(1)))
+            for r in net_task["contract"].get("requirements") or []:
+                desc = str(r.get("desc", "")).strip()
+                if not desc or desc in seen_descs:
+                    continue
+                max_r += 1
+                reqs.append({"id": f"R{max_r}", "desc": desc})
+                seen_descs.add(desc)
+            contract["requirements"] = reqs
+            deps = list(contract.get("depends_on") or [])
+            for d in net_task["contract"].get("depends_on") or []:
+                if d not in deps:
+                    deps.append(d)
+            contract["depends_on"] = deps
+            existing["requirements"] = "\n".join(
+                f"{r['id']}: {r['desc']}" for r in reqs)
+            existing["depends_on"] = deps
+        return tasks
+
+    def _repair_functional_nets(self, steps: list[dict], failed: list[str],
+                                blocked: list[str]) -> tuple[list[dict], list[str], list[str]]:
+        """Repară constatările plaselor funcționale înainte de verificarea finală.
+
+        Un build verde nu dovedește funcționalitatea (WizMusic: BUILD
+        SUCCESSFUL cu next/prev moarte). Plasele rulează pe codul de pe
+        disc; constatările devin task-uri de legare/reparație prin fluxul
+        normal, ca fișierele lipsă din plan."""
+        net_tasks, journal = _functional_net_tasks(
+            self.project_dir, self.project_type, self.session.entry_file)
+        if not net_tasks:
+            return steps, failed, blocked
+        for line in journal:
+            self.agent_log.emit(line, "warn")
+        self.agent_log.emit(
+            "🛠 Plasele funcționale au găsit "
+            + str(len(net_tasks)) + " fișier(e) de legat/reparat:\n"
+            + "\n".join(f"• {t['path']} — {t['description']}" for t in net_tasks),
+            "warn")
+        save_plan_contracts(self.project_dir, net_tasks)
+        f2, b2 = self._run_steps(net_tasks)
+        failed = failed + [f for f in f2 if f not in failed]
+        blocked = blocked + [b for b in b2 if b not in blocked]
+        known = {s["path"] for s in steps}
+        steps = steps + [t for t in net_tasks if t["path"] not in known]
+        # Raportare cinstită: reparația „reușită" pe fișier nu dovedește
+        # legarea — reverificăm plasele pe codul rezultat.
+        remaining, _journal = _functional_net_tasks(
+            self.project_dir, self.project_type, self.session.entry_file)
+        if remaining:
+            self.agent_log.emit(
+                "⚠ Plase funcționale încă nerezolvate după reparație: "
+                + ", ".join(t["path"] for t in remaining), "warn")
+        else:
+            self.agent_log.emit(
+                "✔ Plasele funcționale sunt curate după reparație.", "ok")
+        return steps, failed, blocked
+
     def _run_final_check_and_report(
         self, steps: list[dict], failed: list[str], blocked: list[str],
     ) -> tuple[RunResult, list[dict], list[str], list[str]]:
@@ -2921,6 +3532,7 @@ class PipelineWorker(QThread):
             return final, steps, failed, blocked
         steps, failed, blocked = self._complete_missing_plan_files(steps, failed, blocked)
         failed, blocked = self._reverify_glue_files(steps, failed, blocked)
+        steps, failed, blocked = self._repair_functional_nets(steps, failed, blocked)
 
         self._set_live(phase="verificare finală")
         final = run_final_project_check(
@@ -2951,6 +3563,7 @@ class PipelineWorker(QThread):
             tasks = self._inject_android_constraints_if_needed(audit["tasks"])
             known = {s["path"] for s in steps}
             tasks = tasks + [t for t in self._missing_plan_steps(known) if t["path"] not in {x["path"] for x in tasks}]
+            tasks = self._merge_functional_net_tasks(tasks)
             if not tasks:
                 self.agent_log.emit(
                     "⚠ Auditul nu a produs task-uri concrete de reparație; opresc bucla.", "warn")
@@ -2962,6 +3575,7 @@ class PipelineWorker(QThread):
             steps = steps + [t for t in tasks if t["path"] not in known]
             steps, failed, blocked = self._complete_missing_plan_files(steps, failed, blocked)
             failed, blocked = self._reverify_glue_files(steps, failed, blocked)
+            steps, failed, blocked = self._repair_functional_nets(steps, failed, blocked)
             self._set_live(phase="verificare finală")
             final = run_final_project_check(
                 self.project_type, self.project_dir, self.session.entry_file,
@@ -3016,6 +3630,7 @@ class PipelineWorker(QThread):
                 "⚠ Fișiere din plan lipsă pe disc (le adaug la reparații):\n"
                 + "\n".join(f"• {t['path']}" for t in missing_steps), "warn")
             tasks = tasks + missing_steps
+        tasks = self._merge_functional_net_tasks(tasks)
         save_plan_contracts(self.project_dir, tasks)
         if not tasks:
             if audit.get("ok"):
@@ -3212,6 +3827,10 @@ class PipelineWorker(QThread):
         )
         self.chat_message.emit("Gemini (Audit)", audit["summary"])
         tasks = self._inject_android_constraints_if_needed(audit.get("tasks", []))
+        # Plasele funcționale locale (capacități nelegate, descărcare
+        # necinstită, progres dublu) se îmbină peste task-urile auditului:
+        # un audit „curat" nu mai trece peste funcționalitatea moartă.
+        tasks = self._merge_functional_net_tasks(tasks)
         # Completitudinea planului, independent de verdictul auditului: fișierele
         # din plan lipsă de pe disc devin task-uri de generare, nu sunt trecute
         # cu vederea (cazul WizMusic: auditul a reparat 2 fișiere, 4 lipseau).
