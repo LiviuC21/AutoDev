@@ -30,6 +30,7 @@ from model_rules import (
     profile_for,
     rule_need_file,
 )
+from model_rules import RULE_HONEST_DOWNLOAD, RULE_PROGRESS_ONCE, RULE_WIRE_CAPABILITIES
 
 MAX_HISTORY_PAIRS = 8  # perechi (utilizator, Gemini) păstrate în conversație
 TRANSIENT_MARKERS = ("429", "500", "503", "unavailable", "resource_exhausted", "overloaded", "deadline")
@@ -1213,6 +1214,9 @@ Strict review rules:
 - If the automated verification failed, verdict MUST be `REFA`.
 - Set `"verdict": "OK"` ONLY if ALL exports are PASS, ALL requirements are PASS, and there are no runtime/syntax/integration bugs.
 - Do NOT fail for minor formatting or style preferences.
+- FAIL if a public capability (method/function) of a peer manager/service/model is left uncalled by this file while this file owns the corresponding user action: starting playback must set the playlist and current index first, delete must remove the stored record together with the file, a filter/search UI must call the filter capability. The fix wires the capability; deleting it is NOT a fix.
+- FAIL if success is reported for a produced file without verifying the file exists on disk, or if a download assumes an output extension without requesting the format explicitly.
+- FAIL if a progress value documented as percent (0-100) is multiplied by 100 again, or a fraction (0.0-1.0) reaches a 0-100 widget without conversion. Progress is normalized exactly once; the UI clamps to 0-100.
 - In `fixes`, list at most 5 concrete issues sorted by severity (1=crash/syntax/wrong signature, 2=missing R#, 3=logic/edge case). Write `problem` and `action` in ENGLISH.
 - Respond ONLY with valid JSON matching this schema:
 {REVIEW_SCHEMA}"""
@@ -1293,6 +1297,7 @@ Reguli:
 - Pentru fiecare fișier picat pune în `tasks` un pas cu contractul COMPLET actualizat (în engleză).
 - Nu cere modificări cosmetice sau de stil. Pune în `tasks` DOAR reparații reale de integrare sau funcții lipsă.
 - Scrie `summary` în ROMÂNĂ, dar `description`, `requirements` și contractele din `tasks` în ENGLEZĂ (pentru modelul local).
+- Verifică și funcționalitatea legată: capacități publice (metode/funcții ale managerilor, serviciilor sau modelelor) nechemate de niciun fișier deși acțiunea UI corespunzătoare există (redare fără setarea listei și a indexului, ștergere fără eliminarea înregistrării stocate, filtrare fără capacitatea de filtrare), succes raportat pentru un fișier produs fără verificarea existenței lui pe disc sau descărcare care presupune extensia fără format cerut explicit, progres înmulțit de două ori cu 100 (procent tratat ca fracție) sau fracție trimisă direct într-un widget 0-100. Pentru fiecare, pune un task de legare/reparație pe fișierul care deține acțiunea sau operația — capacitatea se leagă, nu se șterge.
 Răspunde DOAR cu JSON valid, exact în această schemă:
 {AUDIT_SCHEMA}"""
         data = self._json_call(prompt, use_history=False, cancel=cancel)
@@ -1408,6 +1413,9 @@ Rules (mandatory):
 - Respect every constraint in the contract (imports, forbidden libraries, UI paradigm, package names, line limits).
 - Keep the file self-contained and complete: no placeholders, no TODO, no "...", no truncated code.
 - Do not import modules that are not part of the project or the standard library unless the contract or requirements list them.
+{RULE_WIRE_CAPABILITIES}
+{RULE_HONEST_DOWNLOAD}
+{RULE_PROGRESS_ONCE}
 {RULE_ROMANIAN_COMMENTS}
 - If a previous version and review notes are provided, apply EVERY correction and return the whole corrected file.
 - For Python: put executable code under if __name__ == "__main__": in entry files; auxiliary modules must not run loops, GUI, servers, or input() at import time.
@@ -1444,6 +1452,9 @@ Rules:
 {RULE_NO_INVENTED_APIS}
 - Keep every requirement R1, R2, ... for the current symbol satisfied.
 {RULE_ROMANIAN_COMMENTS}
+{RULE_WIRE_CAPABILITIES}
+{RULE_HONEST_DOWNLOAD}
+{RULE_PROGRESS_ONCE}
 {RULE_NO_EXPLANATIONS}"""
 
 QWEN_XML_SKELETON_SYSTEM = f"""You are an expert Android engineer creating the SKELETON of a large XML layout file.
@@ -1562,6 +1573,9 @@ Rules (mandatory):
 {RULE_NO_INVENTED_APIS}
 {RULE_ROMANIAN_COMMENTS}
 {RULE_PATCH_FORMAT}
+{RULE_WIRE_CAPABILITIES}
+{RULE_HONEST_DOWNLOAD}
+{RULE_PROGRESS_ONCE}
 {RULE_PATCH_EXACT}
 {rule_need_file("SEARCH/REPLACE blocks")}
 {RULE_ASK_GEMINI}
@@ -1890,6 +1904,9 @@ def sanity_problem(code: str, rel: str = "") -> Optional[str]:
         gradle_prob = _gradle_sanity_problem(code, rel)
         if gradle_prob:
             return gradle_prob
+    download_prob = dishonest_download_problem(code, rel)
+    if download_prob:
+        return download_prob
     todo_prob = _todo_call_problem(code, rel)
     if todo_prob:
         return todo_prob
@@ -1960,6 +1977,212 @@ def collapsed_candidate_problem(code: str, rel: str, best_code: str) -> Optional
         f"mai bune versiuni și pierde declarația principală {missing} — pare o prăbușire, "
         "nu o rescriere. Respins local; versiunea bună rămâne pe disc."
     )
+
+_FUNC_DECL_RES = (
+    # Kotlin: fun nume(...) (cu modificatori opționali)
+    re.compile(
+        r"^\s*(?:(?:public|private|protected|internal|override|suspend|inline|"
+        r"final|open|abstract|operator|infix|tailrec)\s+)*fun\s+"
+        r"(?:<[^>]+>\s*)?(?:[\w<>?,.\[\] ]+\.)?(\w+)\s*\("),
+    # Java: public Tip nume(...)
+    re.compile(
+        r"^\s*(?:@\w+(?:\([^)]*\))?\s*)*(?:public|private|protected)\s+"
+        r"(?:static\s+|final\s+|synchronized\s+|abstract\s+)*"
+        r"[\w<>\[\],.?]+\s+(\w+)\s*\("),
+    # JS/TS: function nume(...) / export function
+    re.compile(r"^\s*(?:export\s+)?(?:async\s+)?function\s+(\w+)\s*\("),
+)
+
+
+def _function_bodies(code: str, rel: str) -> list[tuple[str, str, int]]:
+    """Corpurile funcțiilor dintr-un fișier: [(nume, text_corp, linie_start)].
+
+    Limbajele cu acolade: corpul ține de la declarație până când adâncimea
+    acoladelor revine la nivelul declarației. Python: indentare. Folosit de
+    plasele locale care judecă o funcție întreagă (descărcare cinstită),
+    nu linii izolate."""
+    lines = (code or "").replace("\r\n", "\n").split("\n")
+    suffix = Path(rel).suffix.lower()
+    bodies: list[tuple[str, str, int]] = []
+    if suffix == ".py":
+        idx = 0
+        while idx < len(lines):
+            m = re.match(r"^(\s*)(?:async\s+)?def\s+(\w+)\s*\(", lines[idx])
+            if not m:
+                idx += 1
+                continue
+            base_indent = len(m.group(1))
+            end = len(lines)
+            for j in range(idx + 1, len(lines)):
+                if lines[j].strip() and (len(lines[j]) - len(lines[j].lstrip(" "))) <= base_indent:
+                    end = j
+                    break
+            bodies.append((m.group(2), "\n".join(lines[idx:end]), idx + 1))
+            idx = end
+        return bodies
+    if suffix not in (".kt", ".java", ".js", ".ts", ".kts"):
+        return bodies
+    depth = 0
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        name: Optional[str] = None
+        for pattern in _FUNC_DECL_RES:
+            m = pattern.match(line)
+            if m:
+                name = m.group(1)
+                break
+        if name is None:
+            depth += line.count("{") - line.count("}")
+            idx += 1
+            continue
+        base_depth = depth
+        start = idx
+        # Semnătura poate ține mai multe linii (parametri pe rânduri separate):
+        # o scanăm până la echilibrarea parantezelor, nu o tăiem după 3 linii
+        # (cazul real downloadSong: semnătură pe 5 linii, corpul după).
+        paren = 0
+        sig_end = idx
+        while sig_end < len(lines) and sig_end - start < 12:
+            paren += lines[sig_end].count("(") - lines[sig_end].count(")")
+            sig_end += 1
+            if paren <= 0:
+                break
+        sig_text = "\n".join(lines[start:sig_end])
+        if "{" not in sig_text:
+            # Fără acoladă în semnătură: corp-expresie scurt sau declarație
+            # abstractă — corpul e semnătura însăși.
+            bodies.append((name, sig_text, start + 1))
+            idx = sig_end
+            continue
+        opened = False
+        while idx < len(lines):
+            depth += lines[idx].count("{") - lines[idx].count("}")
+            if "{" in lines[idx]:
+                opened = True
+            idx += 1
+            if opened and depth <= base_depth:
+                break
+            if not opened and idx - start > 12:
+                break
+        bodies.append((name, "\n".join(lines[start:idx]), start + 1))
+    return bodies
+
+
+_MEDIA_EXTS = {
+    "m4a", "mp3", "mp4", "webm", "ogg", "wav", "flac", "opus", "aac",
+    "mkv", "mov", "avi", "mpg", "mpeg",
+}
+_EXISTS_RES = (
+    re.compile(r"\.exists\s*\("),
+    re.compile(r"\.isFile\b"),
+    re.compile(r"Files\.exists"),
+    re.compile(r"os\.path\.(?:exists|isfile)"),
+)
+_DOWNLOAD_OP_RES = (
+    re.compile(r"\bexecute\s*\("),
+    re.compile(r"\bopenConnection\b"),
+    re.compile(r"\bHttpURLConnection\b"),
+    re.compile(r"\bYoutubeDLRequest\b"),
+    re.compile(r"\baddOption\s*\("),
+    re.compile(r"\brequests\.(?:get|post|request)\s*\("),
+    re.compile(r"\burlretrieve\b"),
+    re.compile(r"\bdownload\w*\s*\(", re.I),
+)
+_SELF_WRITE_RES = (
+    re.compile(r"\.writeBytes\s*\("),
+    re.compile(r"\.writeText\s*\("),
+    re.compile(r"\.write_bytes\s*\("),
+    re.compile(r"\.write_text\s*\("),
+    re.compile(r"\.outputStream\s*\("),
+    re.compile(r"\.copyTo\s*\("),
+    re.compile(r"\.transferTo\s*\("),
+    re.compile(r"open\([^)]*['\"][wa]b?['\"]"),
+)
+_FORMAT_OPTION_RES = (
+    re.compile(r"""["']-f["']"""),
+    re.compile(r"""["']--format["']"""),
+    re.compile(r"""["']-x["']"""),
+    re.compile(r"""["']--extract-audio["']"""),
+    re.compile(r"""["']--audio-format["']"""),
+    re.compile(r"""["']format["']\s*:"""),
+    re.compile(r"\bformat\s*="),
+)
+_OUTPUT_TEMPLATE_RES = (
+    re.compile(r"""["']-o["']"""),
+    re.compile(r"""["']--output["']"""),
+    re.compile(r"%\(ext\)s"),
+    re.compile(r"\bouttmpl\b"),
+)
+
+
+def _assumed_file_ext(body: str, rel: str) -> Optional[str]:
+    """Extensia literală presupusă de o construcție File/Path din corp, sau None."""
+    if Path(rel).suffix.lower() == ".py":
+        patterns = (
+            r"Path\s*\([^)]*?[\"'][^\"']*\.(\w{2,5})[\"']",
+            r"/\s*f?[\"'][^\"']*\.(\w{2,5})[\"']",
+            r"os\.path\.join\s*\([^)]*?[\"'][^\"']*\.(\w{2,5})[\"']",
+        )
+    else:
+        patterns = (r"File\s*\([^)]*?[\"'][^\"']*\.(\w{2,5})[\"']",)
+    for pattern in patterns:
+        m = re.search(pattern, body)
+        if m:
+            return m.group(1).lower()
+    return None
+
+
+def dishonest_download_problem(code: str, rel: str = "") -> Optional[str]:
+    """Descărcare necinstită: succes raportat pe un fișier presupus, neverificat.
+
+    Cazul real (WizMusic, 2026-12-20): `downloadSong` nu cerea formatul
+    audio (lipsea `-f`), verifica doar că ieșirea procesului e ne-goală și
+    întorcea `File(outputDir, "${song.id}.m4a")` fără verificare pe disc —
+    fișierul real putea fi alt format (sau lipsea), biblioteca arăta
+    iconița de fișier lipsă și redarea offline cădea pe streaming.
+
+    Plasa, conservatoare: într-o funcție care descarcă printr-un proces/
+    cerere externă și presupune un fișier cu extensie literală, cere (a)
+    verificarea existenței fișierului rezultat pe disc înainte de succes și
+    (b) formatul cerut explicit când ieșirea e un șablon (`-o`/`%(ext)s`)
+    iar extensia presupusă e media. Fișierele scrise de funcția însăși
+    (writeBytes etc.) nu se semnalează: scrierea reușită e dovada."""
+    suffix = Path(rel).suffix.lower()
+    if suffix not in (".kt", ".java", ".py", ".js", ".ts"):
+        return None
+    for name, body, start_line in _function_bodies(code, rel):
+        ext = _assumed_file_ext(body, rel)
+        if not ext:
+            continue
+        # Corpul fără linia declarației: numele funcției (downloadSong)
+        # nu e o operație de descărcare.
+        body_rest = "\n".join(body.split("\n")[1:])
+        if not any(p.search(body_rest) for p in _DOWNLOAD_OP_RES):
+            continue
+        if any(p.search(body_rest) for p in _SELF_WRITE_RES):
+            continue
+        has_exists = any(p.search(body) for p in _EXISTS_RES)
+        has_format = any(p.search(body) for p in _FORMAT_OPTION_RES)
+        has_template = any(p.search(body) for p in _OUTPUT_TEMPLATE_RES)
+        problems: list[str] = []
+        if not has_exists:
+            problems.append(
+                f"presupune fișierul cu extensia .{ext} fără să verifice "
+                "existența lui pe disc (succesul trebuie raportat pe "
+                "fișierul real găsit, cu extensia lui reală, nu pe "
+                "presupunere sau pe ieșire ne-goală a procesului)")
+        if ext in _MEDIA_EXTS and has_template and not has_format:
+            problems.append(
+                f"nu cere formatul explicit (lipsește -f/--format), deși "
+                f"presupune extensia .{ext}: cere formatul (ex. "
+                "-f bestaudio[ext=m4a]/bestaudio) sau găsește fișierul "
+                "real produs de descărcare")
+        if problems:
+            return (f"{rel}: funcția {name} (linia {start_line}) "
+                    + "; ".join(problems) + ".")
+    return None
+
 
 def _gradle_sanity_problem(code: str, rel: str) -> Optional[str]:
     """Plasă locală pentru fișierele Gradle: prinde candidații goi/trunchiați fără să aștepte Gemini."""

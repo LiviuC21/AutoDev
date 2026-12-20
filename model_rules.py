@@ -96,6 +96,34 @@ def rule_need_file(before: str) -> str:
     )
 
 
+RULE_WIRE_CAPABILITIES = (
+    "- Wire every public capability you write or use: a public method/function "
+    "of a manager, service, or model file must be CALLED from the user action "
+    "it exists for (starting playback sets the playlist and current index "
+    "first; delete removes the stored record together with the file, then "
+    "refreshes the list; a filter/search UI calls the filter capability). "
+    "Never leave a public capability uncalled, and never delete a capability "
+    "to silence a check — wire it."
+)
+
+RULE_HONEST_DOWNLOAD = (
+    "- An operation that produces a file must request the expected format "
+    "explicitly (e.g. a format selector such as `-f bestaudio[ext=m4a]/bestaudio` "
+    "for audio downloads) and MUST verify the resulting file exists on disk "
+    "(the real file, with its real extension) before reporting success. "
+    "Report success only on the real file found; never assume a file name or "
+    "extension, and never treat non-empty log output as proof the file exists."
+)
+
+RULE_PROGRESS_ONCE = (
+    "- Normalize progress values exactly once. The producing function "
+    "documents the unit in its contract (percent 0-100 preferred); the UI "
+    "clamps the displayed value to 0-100 and NEVER multiplies a percent by "
+    "100 again. A fraction (0.0-1.0) is converted to percent in exactly one "
+    "place, at display time."
+)
+
+
 #: Toate regulile universale, pentru documentare și teste.
 FACTORY_RULES: dict[str, str] = {
     "no_invented_apis": RULE_NO_INVENTED_APIS,
@@ -105,6 +133,9 @@ FACTORY_RULES: dict[str, str] = {
     "patch_exact": RULE_PATCH_EXACT,
     "no_explanations": RULE_NO_EXPLANATIONS,
     "need_file": rule_need_file("code"),
+    "wire_capabilities": RULE_WIRE_CAPABILITIES,
+    "honest_download": RULE_HONEST_DOWNLOAD,
+    "progress_once": RULE_PROGRESS_ONCE,
 }
 
 
