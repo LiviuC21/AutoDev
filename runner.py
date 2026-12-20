@@ -688,6 +688,87 @@ def android_local_config_problems(project_dir: str | Path) -> list[str]:
     return problems
 
 
+def detect_project_type(project_dir: str | Path) -> Optional[tuple[str, str]]:
+    """Deduce tipul proiectului din structura de pe disc; None dacă e ambiguu.
+
+    Cazul real (WizMusic, 2026-12-20): verificarea finală a rulat ca proiect
+    Python pe un proiect Android („Execut MainActivity.kt" cu python3), iar
+    rundele de reparație au alergat după o eroare fantomă. Structura de pe
+    disc e adevărul: marcajele tari (settings.gradle + AndroidManifest etc.)
+    spun tipul fără ambiguitate. Returnează (tip, dovada) sau None când
+    structura nu decide (proiect gol/nou) — atunci tipul selectat guvernează.
+    """
+    base = Path(project_dir)
+    if not base.is_dir():
+        return None
+
+    def has(*rels: str) -> bool:
+        return any((base / rel).is_file() for rel in rels)
+
+    def find(name: str, under: str = "") -> Optional[str]:
+        root = base / under if under else base
+        if not root.is_dir():
+            return None
+        for dirpath, dirs, files in os.walk(root):
+            dirs[:] = sorted(d for d in dirs if d not in IGNORED_DIRS and d != ".autodev")
+            if name in files:
+                return Path(dirpath, name).relative_to(base).as_posix()
+        return None
+
+    def any_suffix(suffixes: set[str]) -> bool:
+        for dirpath, dirs, files in os.walk(base):
+            dirs[:] = sorted(d for d in dirs if d not in IGNORED_DIRS and d != ".autodev")
+            if any(Path(f).suffix.lower() in suffixes for f in files):
+                return True
+        return False
+
+    manifest = find("AndroidManifest.xml", "app/src/main") or find("AndroidManifest.xml")
+    settings_gradle = has("settings.gradle.kts", "settings.gradle")
+    app_gradle = has("app/build.gradle.kts", "app/build.gradle")
+    if manifest or (settings_gradle and app_gradle):
+        evidence = []
+        if settings_gradle:
+            evidence.append("settings.gradle.kts")
+        if app_gradle:
+            evidence.append("app/build.gradle.kts")
+        if manifest:
+            evidence.append(manifest)
+        return "Android", " + ".join(evidence)
+
+    if has("CMakeLists.txt", "Makefile", "makefile") and any_suffix({".cpp", ".cc", ".cxx"}):
+        return "C++", "CMakeLists.txt/Makefile + surse .cpp"
+    if any_suffix({".java"}):
+        return "Java", "surse .java fără marcaje Android"
+    if any_suffix({".py"}):
+        return "Python", "surse .py fără marcaje Android"
+    if has("index.html") or any_suffix({".html", ".htm"}):
+        return "Web", "index.html/pagini .html fără surse .py/.java/.cpp"
+    return None
+
+
+def project_type_mismatch_message(selected_type: str,
+                                  project_dir: str | Path) -> Optional[str]:
+    """Mesajul de oprire când tipul selectat contrazice structura de pe disc.
+
+    Selecția utilizatorului nu e schimbată niciodată pe tăcute: la
+    nepotrivire clară, rularea se oprește cu ambele tipuri numite și pasul
+    de corectare, fără să atingă vreun fișier. Structură ambiguă (None)
+    sau tip corect -> None (rularea continuă normal)."""
+    detected = detect_project_type(project_dir)
+    if detected is None:
+        return None
+    detected_type, evidence = detected
+    selected = (selected_type or "").strip()
+    if not selected or selected.lower() == detected_type.lower():
+        return None
+    return (
+        f"⛔ Tip de proiect nepotrivit: tipul selectat e «{selected}», dar structura "
+        f"proiectului de pe disc e «{detected_type}» ({evidence}). Opresc rularea fără "
+        "să ating vreun fișier — verificarea pe tipul greșit ar „repara” fișiere bune. "
+        f"Schimbă selectorul de tip pe «{detected_type}» și pornește din nou."
+    )
+
+
 def run_final_project_check(project_type: str, project_dir: str | Path, entry_file: str,
                             emit: Emit, cancel: Optional[threading.Event] = None) -> RunResult:
     """Verificarea finală cap-coadă a întregului proiect, per limbaj (Faza 3)."""

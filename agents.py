@@ -1708,6 +1708,72 @@ def sanity_problem(code: str, rel: str = "") -> Optional[str]:
         return todo_prob
     return None
 
+
+_MAIN_DECL_PATTERNS = (
+    # Kotlin / Java: clase, obiecte, interfețe
+    re.compile(
+        r"^\s*(?:(?:public|private|internal|protected|data|sealed|open|abstract|final)\s+)*"
+        r"(?:class|interface|object|enum\s+class)\s+(\w+)", re.M),
+    # Python: clase la nivel superior
+    re.compile(r"^class\s+(\w+)", re.M),
+    # C++: clase/structuri
+    re.compile(r"^\s*(?:class|struct)\s+(\w+)", re.M),
+    # JS/TS: clase
+    re.compile(r"^\s*(?:export\s+)?(?:default\s+)?class\s+(\w+)", re.M),
+)
+_FUNC_DECL_PATTERNS = (
+    re.compile(r"^(?:async\s+)?def\s+(\w+)", re.M),
+    re.compile(r"^\s*(?:export\s+)?(?:async\s+)?function\s+(\w+)", re.M),
+    re.compile(r"^\s*(?:(?:public|private|internal|protected|suspend|override)\s+)*fun\s+(\w+)", re.M),
+)
+
+
+def _main_declaration_names(code: str) -> list[str]:
+    """Numele declarațiilor principale (clase, altfel funcții de nivel superior)."""
+    names: list[str] = []
+    for pattern in _MAIN_DECL_PATTERNS:
+        for name in pattern.findall(code or ""):
+            if name not in names:
+                names.append(name)
+    if names:
+        return names
+    for pattern in _FUNC_DECL_PATTERNS:
+        for name in pattern.findall(code or ""):
+            if name not in names:
+                names.append(name)
+    return names
+
+
+def collapsed_candidate_problem(code: str, rel: str, best_code: str) -> Optional[str]:
+    """Plasă împotriva candidaților prăbușiți (cazul real: 6 linii peste 325).
+
+    Un candidat care micșorează drastic fișierul față de cea mai bună
+    versiune existentă (sub un sfert din linii, pe un fișier substanțial)
+    ȘI pierde toate declarațiile principale ale ei nu e o rescriere — e o
+    prăbușire. Îl respingem local, cu motivul numit, iar versiunea bună
+    rămâne pe disc. O rescriere legitimă mai scurtă, dar completă
+    (declarațiile principale prezente), trece."""
+    if not code or not best_code:
+        return None
+    best_lines = [ln for ln in best_code.splitlines() if ln.strip()]
+    if len(best_lines) < 40:
+        return None  # fișier mic: micșorarea nu e dovadă de prăbușire
+    cand_lines = [ln for ln in code.splitlines() if ln.strip()]
+    if len(cand_lines) * 4 >= len(best_lines):
+        return None  # nu e o micșorare drastică
+    best_decls = _main_declaration_names(best_code)
+    if not best_decls:
+        return None
+    cand_decls = set(_main_declaration_names(code))
+    if cand_decls & set(best_decls):
+        return None  # declarația principală e prezentă: rescriere legitimă
+    missing = ", ".join(f"«{n}»" for n in best_decls[:3])
+    return (
+        f"Candidatul are doar {len(cand_lines)} linii față de {len(best_lines)} ale celei "
+        f"mai bune versiuni și pierde declarația principală {missing} — pare o prăbușire, "
+        "nu o rescriere. Respins local; versiunea bună rămâne pe disc."
+    )
+
 def _gradle_sanity_problem(code: str, rel: str) -> Optional[str]:
     """Plasă locală pentru fișierele Gradle: prinde candidații goi/trunchiați fără să aștepte Gemini."""
     name = Path(rel).name.lower()

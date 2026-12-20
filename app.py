@@ -18,7 +18,8 @@ from runner import (
     RunResult, android_local_config_problems, check_syntax_only,
     deploy_and_capture_android, export_windows_exe,
     load_android_spec, open_android_studio, prepare_android_project,
-    resolve_android_package, run_final_project_check, run_gradle_build,
+    project_type_mismatch_message, resolve_android_package, run_final_project_check,
+    run_gradle_build,
     save_android_spec, validate_file,
 )
 from pathlib import Path
@@ -37,7 +38,7 @@ from PyQt6.QtWidgets import (
 from agents import (
     AgentError, GeminiArchitect, IdenticalCodeError, PatchError, QwenWorker,
     apply_patches, build_file_index, extract_code, format_contract_compact,
-    inject_android_constraints, list_ollama_models,
+    collapsed_candidate_problem, inject_android_constraints, list_ollama_models,
     escalation_json_content, normalize_android_spec, parse_escalation_response,
     resolve_need_request, sanity_problem, sanitize_code_output, use_patch_mode,
 )
@@ -1178,8 +1179,26 @@ class PipelineWorker(QThread):
         return [path for _, path, _ in self._file_index]
 
     # ----- ciclu de viață -------------------------------------------------- #
+    def _project_type_mismatch(self) -> Optional[str]:
+        """Nepotrivirea tip selectat ↔ structură de pe disc, sau None.
+
+        Tipul selectat de Liviu nu e schimbat niciodată pe tăcute: la
+        nepotrivire clară rularea se oprește cu ambele tipuri numite,
+        înainte să atingă vreun fișier (cazul WizMusic: verificare Python
+        pe proiect Android)."""
+        try:
+            return project_type_mismatch_message(self.project_type, self.project_dir)
+        except Exception:  # noqa: BLE001 — detecția nu trebuie să blocheze rularea la eroare proprie
+            return None
+
     def run(self) -> None:
         try:
+            mismatch = self._project_type_mismatch()
+            if mismatch:
+                self.agent_log.emit(mismatch, "err")
+                self.console.emit(mismatch)
+                self.finished_run.emit(False, mismatch)
+                return
             if self.session.architect is not None:
                 self.session.architect.on_status = self.console.emit
                 self.session.architect.on_quota_wait = self.qwen.unload
@@ -1846,7 +1865,8 @@ class PipelineWorker(QThread):
                         parsed_fix = parse_escalation_response(ref_fix, rel=rel, base_code=current_base)
                         if (escalation_json_content(ref_fix)
                                 and parsed_fix.strip() and parsed_fix != current_base
-                                and sanity_problem(parsed_fix, rel) is None):
+                                and sanity_problem(parsed_fix, rel) is None
+                                and collapsed_candidate_problem(parsed_fix, rel, current_base) is None):
                             force_full = True
                             feedback = (
                                 "MANDATORY: The architect provided the complete corrected file below. "
@@ -1929,6 +1949,8 @@ class PipelineWorker(QThread):
             self.code_set.emit(title, code)
 
             prob = sanity_problem(code, rel)
+            if not prob and best_record is not None:
+                prob = collapsed_candidate_problem(code, rel, best_record.code)
             if self.qwen.last_truncated or self.qwen.last_looped:
                 prob = prob or "răspunsul a fost tăiat sau blocat într-o buclă; scrie o versiune mai scurtă și simplă"
 
@@ -2158,6 +2180,10 @@ class PipelineWorker(QThread):
         code = parse_escalation_response(ref_fix, rel=rel, base_code=base_code)
 
         prob = sanity_problem(code, rel) if code.strip() else "Corecția Gemini este goală."
+        if not prob:
+            reference = best_record.code if best_record is not None else (initial_code or "")
+            if reference:
+                prob = collapsed_candidate_problem(code, rel, reference)
         if prob:
             self.console.emit(f"✘ Corecția Gemini pentru {rel} respinsă înainte de salvare: {prob}")
             rec = AttemptRecord(
@@ -2497,6 +2523,17 @@ class PipelineWorker(QThread):
         (MAX_FINAL_REPAIR_ROUNDS): eșecurile vin în straturi, deci o singură
         rundă urmată de upload e o finalizare falsă. Returnează
         (rezultat_final, steps_actualizate, failed, blocked)."""
+        mismatch = self._project_type_mismatch()
+        if mismatch:
+            # Verificarea pe tipul greșit nu poate trece niciodată, iar
+            # rundele de reparație ar alerga după o eroare fantomă: oprim
+            # aici, cu cauza numită în raport, fără nicio rundă.
+            self.agent_log.emit(mismatch, "err")
+            self.console.emit(mismatch)
+            final = RunResult(False, mismatch)
+            report = build_final_report(self.project_dir, self.project_type, steps, failed, blocked, final)
+            self.chat_message.emit("AutoDev (Raport)", report)
+            return final, steps, failed, blocked
         steps, failed, blocked = self._complete_missing_plan_files(steps, failed, blocked)
 
         final = run_final_project_check(
@@ -2672,6 +2709,13 @@ class PipelineWorker(QThread):
 
         self.text = state.get("goal", "")
         self.session.entry_file = state.get("entry_file", "")
+        # Tipul din checkpoint nu suprascrie selecția curentă pe tăcute:
+        # reluarea folosește tipul selectat acum, iar diferența e numită.
+        checkpoint_type = str(state.get("project_type") or "").strip()
+        if checkpoint_type and checkpoint_type.lower() != (self.project_type or "").strip().lower():
+            self.agent_log.emit(
+                f"↻ Checkpoint-ul spunea «{checkpoint_type}»; folosesc tipul selectat acum: "
+                f"«{self.project_type}».", "warn")
         steps = self._inject_android_constraints_if_needed(state["steps"])
         save_plan_contracts(self.project_dir, steps)
         completed = list(state.get("completed", []))
@@ -3378,7 +3422,17 @@ class MainWindow(QMainWindow):
             state = load_state(self.settings.last_dir)
             if state and state.get("done"):
                 self.session.project_dir = self.settings.last_dir
-                self.session.project_type = str(state.get("project_type") or self.settings.last_type)
+                # Tipul din checkpoint nu suprascrie selecția curentă pe
+                # tăcute: sesiunea păstrează tipul din selector, iar
+                # diferența e numită în chat.
+                self.session.project_type = self.type_combo.currentText()
+                state_type = str(state.get("project_type") or "").strip()
+                if state_type and state_type.lower() != self.session.project_type.lower():
+                    self._chat_add(
+                        "Sistem",
+                        f"Checkpoint-ul proiectului spunea tipul «{state_type}»; păstrez tipul "
+                        f"selectat acum: «{self.session.project_type}». Dacă nu e cel bun, "
+                        "schimbă selectorul de tip înainte de pornire.")
                 self.session.entry_file = str(state.get("entry_file", "") or "")
                 self.session.built = True
         self.push_check.setChecked(self.qsettings.value("auto_push", False, type=bool))
