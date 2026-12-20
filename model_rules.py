@@ -124,6 +124,20 @@ def universal_rules_text() -> str:
 REASONING_EFFORTS = ("low", "medium", "high")
 
 
+def local_model_label(model: Optional[str]) -> str:
+    """Numele afișat al modelului local activ — singura sursă de adevăr.
+
+    Orice text vizibil utilizatorului sau jurnalizat care numește modelul
+    local trece prin funcția asta cu numele modelului selectat/efectiv
+    folosit, ca etichetele să se schimbe automat când utilizatorul schimbă
+    modelul din selector (PR #20: jurnalul spunea „Sarcină pentru Qwen"
+    deși modelul activ era gpt-oss:20b). Numele goale cad pe o etichetă
+    neutră, niciodată pe un nume de model scris fix.
+    """
+    name = (model or "").strip()
+    return name or "modelul local"
+
+
 def lower_effort(effort: Optional[str]) -> Optional[str]:
     """Treapta de efort imediat mai mică („high"→„medium"→„low"), sau None."""
     if effort in REASONING_EFFORTS:
@@ -169,7 +183,7 @@ class ModelProfile:
             think_txt = {False: "gândire oprită", True: "gândire pornită",
                          None: "fără parametru de gândire"}[self.think]
         custom_txt = " (cu setările tale din panou)" if custom else ""
-        return (f"🧭 Profil model {model}: {think_txt}, "
+        return (f"🧭 Profil model {local_model_label(model)}: {think_txt}, "
                 f"temperatură {self.temp_full}/{self.temp_patch}, "
                 f"patch {self.patch_num_predict} tokeni{custom_txt}. {self.note}")
 
@@ -237,9 +251,9 @@ SETTING_HELP: dict[str, str] = {
     "think": (
         "Gândire internă: modelul raționează în tăcere înainte să scrie. "
         "Pornită = mai atent la cerințe și cazuri-limită, dar mai lent și "
-        "consumă din bugetul de tokeni. Exemplu: gpt-oss cu gândire "
-        "pornită prinde ordinea greșită a verificărilor; oprită scrie mai "
-        "repede, dar mai grăbit."
+        "consumă din bugetul de tokeni. Exemplu: cu gândirea pornită, "
+        "modelul prinde ordinea greșită a verificărilor înainte să scrie; "
+        "oprită scrie mai repede, dar mai grăbit."
     ),
     "reasoning_effort": (
         "Efort de gândire: cât de adânc raționează modelul înainte să "
@@ -253,26 +267,33 @@ SETTING_HELP: dict[str, str] = {
     "patch_num_predict": (
         "Patch (tokeni): cât spațiu primește o corecție mică (un "
         "SEARCH/REPLACE). Mai mare = corecții mai lungi dintr-o dată; mai "
-        "mic = mai rapid, dar risc de răspuns tăiat. Exemplu: 2800 pentru "
-        "gpt-oss cu gândire, 1200 pentru Qwen."
+        "mic = mai rapid, dar risc de răspuns tăiat. Exemplu: un model "
+        "cu gândire internă are nevoie de patch mai mare, ca gândirea să "
+        "nu mănânce spațiul corecției; valorile active pentru modelul "
+        "curent le vezi în linia „Acum activ” de sub panou."
     ),
     "num_ctx": (
         "Context (tokeni): cât text ține modelul în minte deodată — "
         "promptul, fișierul curent și răspunsul. Mai mare = vede fișiere "
-        "mai lungi, dar consumă mai mult RAM. Exemplu: 16384 pentru "
-        "gpt-oss, 8192 pentru Qwen pe 16 GB RAM."
+        "mai lungi, dar consumă mai mult RAM. Exemplu: pe un laptop cu "
+        "memorie limitată, un context prea mare alături de compilare "
+        "poate împinge sistemul în swap; valorile active pentru modelul "
+        "curent le vezi în linia „Acum activ” de sub panou."
     ),
     "num_predict": (
         "Scriere completă (tokeni): bugetul pentru un fișier scris "
         "dintr-o dată (schelet sau rescriere). Mai mare = fișiere mai "
         "lungi fără tăiere; mai mic = oprește buclele de generare. "
-        "Exemplu: 6144 pentru gpt-oss cu gândire, 4096 pentru Qwen."
+        "Exemplu: un model cu gândire internă are nevoie de buget mai "
+        "mare la scrierea completă, pentru că gândirea și codul trag din "
+        "același buget; valorile active le vezi în linia „Acum activ”."
     ),
     "temp_full": (
         "Temperatură scriere: cât de creativ vs precis e modelul la "
-        "scrierea completă. Mică (0.1) = precis și repetabil, bună pentru "
-        "cod; mare (0.8) = mai variat, dar mai multe greșeli. Exemplu: "
-        "0.2 pentru gpt-oss, 0.1 pentru Qwen."
+        "scrierea completă. Mică = precis și repetabil, bună pentru cod; "
+        "mare = mai variat, dar mai multe greșeli. Exemplu: la cod, o "
+        "temperatură mică ține răspunsurile stabile între încercări, ca "
+        "reparațiile să nu rescrie fișierul altfel de fiecare dată."
     ),
     "temp_patch": (
         "Temperatură patch: precizia la corecțiile mici, unde blocul "
@@ -297,7 +318,7 @@ def _default_profile(family: str = "implicit", note: str = "") -> ModelProfile:
         num_predict=QWEN_NUM_PREDICT,
         patch_num_ctx=QWEN_PATCH_NUM_CTX,
         patch_num_predict=QWEN_PATCH_NUM_PREDICT,
-        note=note or "Valorile istorice ale fabricii, calibrate pe qwen2.5-coder.",
+        note=note or "Valorile istorice ale fabricii.",
     )
 
 

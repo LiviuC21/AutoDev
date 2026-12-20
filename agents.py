@@ -1,4 +1,4 @@
-"""agents.py — agenții AI: GeminiArchitect (plan/review/conversație) și QwenWorker (cod local prin Ollama)."""
+"""agents.py — agenții AI: GeminiArchitect (plan/review/conversație) și workerul local (cod prin Ollama)."""
 from __future__ import annotations
 
 import json
@@ -25,6 +25,7 @@ from model_rules import (
     RULE_PATCH_EXACT,
     RULE_PATCH_FORMAT,
     RULE_ROMANIAN_COMMENTS,
+    local_model_label,
     lower_effort,
     profile_for,
     rule_need_file,
@@ -40,7 +41,7 @@ QUOTA_MAX_TOTAL_WAIT_SEC = 2 * 3600  # după 2 ore de așteptare la același ape
 
 
 class AgentError(RuntimeError):
-    """Eroare la comunicarea cu un agent (Gemini sau Qwen/Ollama)."""
+    """Eroare la comunicarea cu un agent (Gemini sau modelul local/Ollama)."""
 
 
 # --------------------------------------------------------------------------- #
@@ -388,7 +389,7 @@ def _build_step_contract(
 
 
 def format_contract_compact(contract: Optional[dict]) -> str:
-    """Format compact pentru promptul Qwen: ~200-500 caractere, fără JSON brut risipitor."""
+    """Format compact pentru promptul modelului local: ~200-500 caractere, fără JSON brut risipitor."""
     if not isinstance(contract, dict) or not contract:
         return ""
     lines = ["FILE CONTRACT (authoritative; implement exactly):"]
@@ -601,7 +602,7 @@ def _format_context(context: dict[str, str]) -> str:
 # Gemini — Arhitect + Reviewer
 # --------------------------------------------------------------------------- #
 ARCHITECT_SYSTEM = """Ești Arhitectul software și Reviewer-ul unui sistem cu doi agenți.
-Un model local (Qwen2.5-Coder 14B prin Ollama) scrie codul, CÂTE UN FIȘIER PE RÂND, pe un laptop cu
+Un model local (prin Ollama; numele exact al modelului curent îți este dat mai jos) scrie codul, CÂTE UN FIȘIER PE RÂND, pe un laptop cu
 16 GB RAM și GTX 4 GB VRAM, fără să vadă tot proiectul și cu un context limitat. Tu planifici proiectul
 în fișiere mici și verifici fiecare fișier cu o matrice strictă R#/exports.
 
@@ -626,7 +627,7 @@ Reguli obligatorii de planificare:
   fișierele mari (>100 de linii) vor fi generate incremental, în pași mici.
 - Răspunzi în limba română în câmpurile `message`, `reply` și `summary` (pentru utilizator), dar scrii
   ÎNTOTDEAUNA în limba ENGLEZĂ câmpurile `description`, `requirements` și toate câmpurile contractului
-  (purpose, exports, desc, constraints) — sunt pentru Qwen.
+  (purpose, exports, desc, constraints) — sunt pentru modelul local.
 - Răspunzi DOAR cu JSON valid conform schemei cerute, fără text în afara JSON-ului.
 
 Reguli per limbaj:
@@ -856,6 +857,10 @@ class GeminiArchitect:
         self.history: list[tuple[str, str]] = []
         self.on_status: Optional[Callable[[str], None]] = None
         self.on_quota_wait: Optional[Callable[[], None]] = None
+        # Numele modelului local curent (setat de PipelineWorker din
+        # selecția utilizatorului), ca prompturile către Gemini să numească
+        # muncitorul real, nu un nume scris fix (PR #20).
+        self.worker_model: str = ""
 
     def _switch_to_key(self, idx: int) -> None:
         self.key_index = idx % len(self.api_keys)
@@ -957,7 +962,13 @@ class GeminiArchitect:
     def _generate(self, prompt: str, json_mode: bool, use_history: bool,
                   cancel: Optional[threading.Event]) -> str:
         contents = self._contents(prompt, use_history)
-        kwargs: dict[str, Any] = {"system_instruction": ARCHITECT_SYSTEM, "temperature": 0.3}
+        system_instruction = ARCHITECT_SYSTEM
+        if getattr(self, "worker_model", ""):
+            system_instruction += (
+                f"\nModelul local curent care scrie codul: "
+                f"{local_model_label(self.worker_model)} (prin Ollama)."
+            )
+        kwargs: dict[str, Any] = {"system_instruction": system_instruction, "temperature": 0.3}
         if json_mode:
             kwargs["response_mime_type"] = "application/json"
         config = types.GenerateContentConfig(**kwargs)
@@ -1189,16 +1200,16 @@ Răspunde DOAR cu JSON valid, exact în această schemă:
         )
         return {"ok": ok, "summary": summary, "tasks": tasks}
 
-    # ----- hint rapid pentru Qwen (ASK_GEMINI) ----------------------------- #
+    # ----- hint rapid pentru modelul local (ASK_GEMINI) -------------------- #
     def answer_hint(self, rel: str, question: str, requirements: str, project_type: str,
                     cancel: Optional[threading.Event] = None) -> str:
-        """Răspunde scurt și tehnic în engleză la o întrebare punctuală a lui Qwen."""
-        prompt = f"""The local coding model (Qwen) is writing `{rel}` ({project_type}) and asks for clarification.
+        """Răspunde scurt și tehnic în engleză la o întrebare punctuală a modelului local."""
+        prompt = f"""The local coding model ({local_model_label(getattr(self, 'worker_model', ''))}) is writing `{rel}` ({project_type}) and asks for clarification.
 
 File requirements:
 {_clip(requirements, 3000)}
 
-Qwen's question:
+The local model's question:
 {_clip(question, 1000)}
 
 Rules:
@@ -1207,16 +1218,16 @@ Rules:
 - Do NOT write the whole file."""
         return self._generate(prompt, json_mode=False, use_history=False, cancel=cancel)
 
-    # ----- escaladare: Qwen blocat pe cod identic -------------------------- #
+    # ----- escaladare: modelul local blocat pe cod identic ----------------- #
     def escalate_fix(self, rel: str, description: str, requirements: str, current_code: str,
                      issues: str, project_type: str,
                      cancel: Optional[threading.Event] = None,
                      peer_signatures: str = "") -> str:
-        """Generează corecția de referință când Qwen se blochează (cod identic sau nicio versiune validă).
+        """Generează corecția de referință când modelul local se blochează (cod identic sau nicio versiune validă).
 
         Răspunsul acceptat de parser (parse_escalation_response): fie blocuri
         SEARCH/REPLACE, fie un obiect JSON cu câmpul `content` = fișierul complet corectat."""
-        prompt = f"""The local model (Qwen) got stuck producing identical code and failed to fix `{rel}` ({project_type}).
+        prompt = f"""The local model ({local_model_label(getattr(self, 'worker_model', ''))}) got stuck producing identical code and failed to fix `{rel}` ({project_type}).
 
 Role: {description}
 Requirements:
@@ -1279,7 +1290,7 @@ Use format (B) when the current file content above is empty, invalid, or the fix
         return verdict, "\n".join(rest).strip()
 
 # --------------------------------------------------------------------------- #
-# Qwen — Muncitorul (Ollama, streaming)
+# Modelul local — Muncitorul (Ollama, streaming)
 # --------------------------------------------------------------------------- #
 QWEN_SYSTEM = f"""You are an expert software engineer implementing ONE project file strictly according to its FILE CONTRACT.
 Rules (mandatory):
@@ -1398,7 +1409,7 @@ def sanitize_code_output(code: str, rel: str = "") -> str:
 
 
 def extract_code(text: str, rel: str = "") -> str:
-    """Extrage curat codul dintr-un răspuns Qwen (tolerant la fence-uri lipsă sau neterminate)."""
+    """Extrage curat codul dintr-un răspuns al modelului local (tolerant la fence-uri lipsă sau neterminate)."""
     text = text.replace("\r\n", "\n").strip("\n")
     stripped = text.strip()
     if stripped.startswith("```"):
@@ -1438,7 +1449,7 @@ _PATCH_RE = re.compile(
     re.S,
 )
 
-EDIT_MODE_MIN_LINES = 40  # patch ca regulă pentru orice fișier non-trivial; sub prag, Qwen rescrie tot fișierul
+EDIT_MODE_MIN_LINES = 40  # patch ca regulă pentru orice fișier non-trivial; sub prag, modelul local rescrie tot fișierul
 
 class PatchError(Exception):
     """Patch SEARCH/REPLACE invalid sau periculos."""
@@ -1476,7 +1487,7 @@ _DIFF_HUNK_RE = re.compile(r"^@@(?:[ \t].*)?$", re.M)
 def _diff_to_patches(raw: str) -> list[tuple[str, str]]:
     """Traduce un răspuns în format unified diff în perechi SEARCH/REPLACE.
 
-    Unele modele (gpt-oss) răspund la editări cu diff-uri (`@@`, linii +/-)
+    Unele modele răspund la editări cu diff-uri (`@@`, linii +/-)
     în loc de blocuri SEARCH/REPLACE. Fiecare hunk devine o pereche:
     SEARCH = liniile de context + liniile `-`, REPLACE = context + `+`.
     Perechile trec apoi prin aceeași aplicare tolerantă ca patch-urile
@@ -1869,7 +1880,7 @@ def parse_escalation_response(raw: str, rel: str = "", base_code: str = "") -> s
 
 
 def parse_ask_gemini(raw: str) -> Optional[str]:
-    """Returnează întrebarea dacă Qwen a răspuns cu `ASK_GEMINI: ...`, altfel None."""
+    """Returnează întrebarea dacă modelul local a răspuns cu `ASK_GEMINI: ...`, altfel None."""
     cleaned = raw.strip()
     if len(cleaned) > 600 or "```" in cleaned:
         return None
@@ -1992,6 +2003,7 @@ class QwenWorker:
     last_truncated = False
     last_looped = False
     last_empty = False
+    last_model_used = ""
 
     def __init__(self, base_url: str = OLLAMA_URL, model: str = QWEN_MODEL, num_thread: int = 0,
                  on_log: Optional[Callable[[str], None]] = None,
@@ -1999,6 +2011,9 @@ class QwenWorker:
                  model_overrides: Optional[dict] = None) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
+        # Modelul efectiv folosit la ultimul apel (poate fi cel rapid în
+        # modul hibrid): textele de jurnal/eroare îl numesc pe acesta.
+        self.last_model_used = model
         self.num_thread = num_thread
         self.on_log = on_log
         # Hibridul (7B pentru sarcini simple) e opt-in: implicit modelul ales de utilizator e respectat mereu.
@@ -2010,6 +2025,11 @@ class QwenWorker:
         self.last_looped = False
         self.last_empty = False
         self._installed_cache: Optional[list[str]] = None  # None = încă neinterogat
+
+    def _label(self, model: Optional[str] = None) -> str:
+        """Eticheta modelului pentru texte vizibile: cel efectiv folosit."""
+        return local_model_label(
+            model or getattr(self, "last_model_used", "") or getattr(self, "model", ""))
 
     # ----- alegerea modelului (mod hibrid 14B/7B) -------------------------- #
     def _installed_models(self) -> list[str]:
@@ -2181,6 +2201,7 @@ class QwenWorker:
         """
         _check_cancel(cancel)
         used_model = model or self.model
+        self.last_model_used = used_model
         profile = self._effective_profile(used_model)
         overrides = (getattr(self, "model_overrides", None) or {}).get(used_model)
         log_key = (used_model, json.dumps(overrides or {}, sort_keys=True))
@@ -2482,7 +2503,7 @@ class QwenWorker:
             raw = self.generate(system, prompt, on_token, cancel,
                                 model=model, **self._mode_kwargs(is_patch, model=model))
 
-            # 1) Verifică dacă Qwen cere fișiere
+            # 1) Verifică dacă modelul local cere fișiere
             requested_files = parse_need_files(raw)
             if requested_files:
                 repeated: list[str] = []
@@ -2498,7 +2519,7 @@ class QwenWorker:
                 current_feedback = (current_feedback + "\n" + note).strip()
                 continue
 
-            # 2) Verifică dacă Qwen pune o întrebare lui Gemini
+            # 2) Verifică dacă modelul local pune o întrebare lui Gemini
             question = parse_ask_gemini(raw)
             if question:
                 if allow_ask:
@@ -2514,11 +2535,11 @@ class QwenWorker:
             break
 
         if parse_need_files(raw) or parse_ask_gemini(raw):
-            raise AgentError("Qwen nu a generat cod după clarificări.")
+            raise AgentError(f"{self._label(model)} nu a generat cod după clarificări.")
         if self.last_looped:
-            raise AgentError("Qwen a intrat în buclă repetitivă în timpul generării.")
+            raise AgentError(f"{self._label(model)} a intrat în buclă repetitivă în timpul generării.")
         if self.last_truncated:
-            raise AgentError("Răspunsul Qwen a fost trunchiat (limită num_predict atinsă).")
+            raise AgentError(f"Răspunsul {self._label(model)} a fost trunchiat (limită num_predict atinsă).")
 
         if use_patch_mode(previous_code) and not force_full:
             try:
@@ -2538,15 +2559,15 @@ class QwenWorker:
                 if self.last_looped or self.last_truncated:
                     raise AgentError("Generarea completă de rezervă a fost trunchiată sau a intrat în buclă.")
                 if self.last_empty:
-                    raise AgentError("Qwen a returnat un răspuns gol la generarea completă de rezervă (după scara anti-trunchiere).")
+                    raise AgentError(f"{self._label(self.model)} a returnat un răspuns gol la generarea completă de rezervă (după scara anti-trunchiere).")
                 code = extract_code(fallback_raw, rel=rel)
         else:
             code = extract_code(raw, rel=rel)
         if not code.strip():
-            raise AgentError("Qwen a returnat un răspuns gol.")
+            raise AgentError(f"{self._label(model)} a returnat un răspuns gol.")
         if previous_code and sanitize_code_output(code, rel) == sanitize_code_output(previous_code, rel):
             raise IdenticalCodeError(
-                f"Qwen a produs cod identic cu versiunea anterioară pentru `{rel}`."
+                f"{self._label(model)} a produs cod identic cu versiunea anterioară pentru `{rel}`."
             )
         return code
 
@@ -2618,14 +2639,14 @@ class QwenWorker:
             break
 
         if parse_need_files(raw) or parse_ask_gemini(raw):
-            raise AgentError("Qwen nu a generat scheletul după clarificări.")
+            raise AgentError(f"{self._label(self.model)} nu a generat scheletul după clarificări.")
         if self.last_looped:
-            raise AgentError("Qwen a intrat în buclă repetitivă la generarea scheletului.")
+            raise AgentError(f"{self._label(self.model)} a intrat în buclă repetitivă la generarea scheletului.")
         if self.last_truncated:
-            raise AgentError("Scheletul Qwen a fost trunchiat (limită num_predict atinsă).")
+            raise AgentError(f"Scheletul {self._label(self.model)} a fost trunchiat (limită num_predict atinsă).")
         code = extract_code(raw, rel=rel)
         if not code.strip():
-            raise AgentError("Qwen a returnat un schelet gol.")
+            raise AgentError(f"{self._label(self.model)} a returnat un schelet gol.")
         return code
 
     def implement_increment(self, rel: str, batch: list[str], current_code: str, project_type: str,
@@ -2693,9 +2714,9 @@ Return ONLY SEARCH/REPLACE blocks replacing the placeholder body of the CURRENT 
         raw = self.generate(QWEN_INCREMENT_SYSTEM, prompt, on_token, cancel,
                             model=model, **self._mode_kwargs(True, model=model))
         if self.last_looped or self.last_truncated:
-            raise AgentError("Increment Qwen trunchiat sau intrat în buclă repetitivă.")
+            raise AgentError(f"Increment {self._label(model)} trunchiat sau intrat în buclă repetitivă.")
         if self.last_empty:
-            raise AgentError("Qwen a returnat un răspuns gol la increment (după scara anti-trunchiere).")
+            raise AgentError(f"{self._label(model)} a returnat un răspuns gol la increment (după scara anti-trunchiere).")
         code = apply_patches(current_code, raw, rel=rel)
         if sanitize_code_output(code, rel) == sanitize_code_output(current_code, rel):
             raise IdenticalCodeError(f"Incrementul nu a modificat nimic în `{rel}`.")
@@ -2744,9 +2765,9 @@ Return ONLY SEARCH/REPLACE blocks replacing the <!-- SECTION: <id> --> marker + 
         raw = self.generate(QWEN_XML_INCREMENT_SYSTEM, prompt, on_token, cancel,
                             model=model, **self._mode_kwargs(True, model=model))
         if self.last_looped or self.last_truncated:
-            raise AgentError("Secțiune XML Qwen trunchiată sau intrată în buclă repetitivă.")
+            raise AgentError(f"Secțiune XML {self._label(model)} trunchiată sau intrată în buclă repetitivă.")
         if self.last_empty:
-            raise AgentError("Qwen a returnat un răspuns gol la secțiunea XML (după scara anti-trunchiere).")
+            raise AgentError(f"{self._label(model)} a returnat un răspuns gol la secțiunea XML (după scara anti-trunchiere).")
         code = apply_patches(current_code, raw, rel=rel)
         if sanitize_code_output(code, rel) == sanitize_code_output(current_code, rel):
             raise IdenticalCodeError(f"Secțiunea XML nu a modificat nimic în `{rel}`.")
@@ -2797,9 +2818,9 @@ Return ONLY SEARCH/REPLACE blocks fixing the listed errors."""
         raw = self.generate(QWEN_GRADLE_FIX_SYSTEM, prompt, on_token, cancel,
                             model=model, **self._mode_kwargs(True, model=model))
         if self.last_looped or self.last_truncated:
-            raise AgentError("Corecția Gradle Qwen a fost trunchiată sau a intrat în buclă.")
+            raise AgentError(f"Corecția Gradle {self._label(model)} a fost trunchiată sau a intrat în buclă.")
         if self.last_empty:
-            raise AgentError("Qwen a returnat un răspuns gol la corecția Gradle (după scara anti-trunchiere).")
+            raise AgentError(f"{self._label(model)} a returnat un răspuns gol la corecția Gradle (după scara anti-trunchiere).")
         code = apply_patches(current_code, raw, rel=rel)
         if sanitize_code_output(code, rel) == sanitize_code_output(current_code, rel):
             raise IdenticalCodeError(f"Corecția Gradle nu a modificat `{rel}`.")
