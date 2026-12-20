@@ -43,6 +43,7 @@ from agents import (
     diff_marker_problem, resolve_need_request, sanity_problem,
     sanitize_code_output, use_patch_mode,
 )
+from agents import ANDROID_STAGE_NAMES, classify_android_stages, order_steps_by_stage
 from config import (
     CONTEXT_CHAR_BUDGET, GEMINI_MODELS, IGNORED_DIRS, MAX_ATTEMPTS, PROJECT_TYPES,
     Cancelled, Settings, list_project_files, safe_join,
@@ -806,6 +807,35 @@ def load_step_contract(project_dir: str, rel: str) -> Optional[dict]:
         return data if isinstance(data, dict) else None
     except (OSError, ValueError):
         return None
+
+
+def refresh_contract_from_code(project_dir: str, rel: str, code: str) -> bool:
+    """Rescrie exports-urile contractului din semnăturile reale ale codului.
+
+    Contractul scris la planificare poate numi metode pe care fișierul
+    reparat nu le definește (cercul downloadSong, WizMusic 2026-12-19):
+    după fiecare reparație acceptată, contractul de pe disc se
+    reîmprospătează din codul real, ca generările următoare — mai ales
+    fișierele de legătură — să lucreze după realitate, nu după harta
+    veche. Scopul, cerințele și constrângerile contractului rămân."""
+    contract = load_step_contract(project_dir, rel)
+    if not isinstance(contract, dict):
+        return False
+    exports = [s for s in _extract_signatures(rel, code)
+               if not s.startswith("ids:")][:20]
+    if not exports or contract.get("exports") == exports:
+        return False
+    contract = dict(contract)
+    contract["exports"] = exports
+    contract["exports_from_code"] = True
+    try:
+        atomic_write_verified(
+            _contract_path_for(project_dir, rel),
+            json.dumps(contract, ensure_ascii=False, indent=2),
+        )
+        return True
+    except (OSError, ValueError, RuntimeError):
+        return False
 
 
 COLORS = {
@@ -1746,6 +1776,37 @@ class PipelineWorker(QThread):
         # Vecini descoperiți de verificarea între fișiere: intră forțat în
         # context la încercarea următoare, cu semnăturile lor reale.
         extra_deps: list[str] = []
+        # Fișierul de legătură (etapa 5, schema PR #24) se generează ultimul,
+        # cu realitatea în față: contractele vecinilor se reîmprospătează din
+        # codul de pe disc, toți vecinii relevanți intră forțat în context cu
+        # semnăturile lor reale, iar contractul lui numește vecinii reali —
+        # nu harta veche de la planificare.
+        if step.get("stage") == 5 and "android" in self.project_type.lower():
+            neighbor_set: list[str] = []
+            probe = initial_code or ""
+            for cand in (list(deps) + list((contract or {}).get("depends_on") or [])
+                         + _detect_auto_dependencies(self.project_dir, rel, probe_text=probe)):
+                if cand and cand != rel and cand not in neighbor_set:
+                    neighbor_set.append(cand)
+            refreshed: list[str] = []
+            for neighbor in neighbor_set:
+                try:
+                    neighbor_path = safe_join(self.project_dir, neighbor)
+                    if neighbor_path.is_file() and refresh_contract_from_code(
+                            self.project_dir, neighbor,
+                            neighbor_path.read_text(encoding="utf-8", errors="replace")):
+                        refreshed.append(neighbor)
+                except (OSError, ValueError):
+                    continue
+            extra_deps = neighbor_set
+            if isinstance(contract, dict):
+                contract = dict(contract)
+                contract["depends_on"] = list(neighbor_set)
+            self.agent_log.emit(
+                f"🧩 {rel} e fișier de legătură (etapa 5): primește semnăturile reale ale vecinilor "
+                f"({', '.join(neighbor_set) or 'niciun vecin pe disc încă'})"
+                + (f"; contracte reîmprospătate din cod: {', '.join(refreshed)}." if refreshed else "."),
+                "info")
         # Fișierele vecine nu se schimbă în timpul producerii acestui fișier: hărțile se calculează o dată.
         pmap = build_project_map(self.project_dir, exclude={rel, *deps})
         peer_sigs = build_project_map(self.project_dir, exclude={rel})
@@ -2091,6 +2152,7 @@ class PipelineWorker(QThread):
                 "ok" if verdict == "OK" else "warn",
             )
             if verdict == "OK":
+                self._refresh_contract(rel)
                 return True
 
             rejection_reasons.extend(unmet)
@@ -2104,6 +2166,7 @@ class PipelineWorker(QThread):
             if not escalated and self._escalate_no_valid_version(
                 step, target, best_record, initial_code, rejection_reasons, contract, peer_sigs
             ):
+                self._refresh_contract(rel)
                 return True
             if best_record and best_record.code:
                 atomic_write_verified(target, best_record.code)
@@ -2126,6 +2189,7 @@ class PipelineWorker(QThread):
         if not escalated and self._escalate_no_valid_version(
             step, target, best_record, initial_code, rejection_reasons, contract, peer_sigs
         ):
+            self._refresh_contract(rel)
             return True
 
         if best_record and best_record.attempt > 0:
@@ -2305,13 +2369,24 @@ class PipelineWorker(QThread):
         """Execută pașii; returnează (failed, blocked).
 
         Pașii ale căror dependențe directe au eșuat în această rulare sunt săriți
-        (blocked_by_dependency) — modulele independente continuă. Checkpoint după fiecare pas."""
+        (blocked_by_dependency) — modulele independente continuă. Checkpoint după fiecare pas.
+        La Android pașii se ordonează pe schema de etape (PR #24): piesele
+        ușoare întâi, fișierele de legătură la final, cu etapa numită în jurnal."""
+        stages: dict[str, int] = {}
+        if "android" in self.project_type.lower():
+            steps = order_steps_by_stage(steps, self.session.entry_file, self.project_type)
+            stages = classify_android_stages(steps, self.session.entry_file)
+            for step in steps:
+                step["stage"] = stages[step["path"]]
         failed: list[str] = []
         blocked: list[str] = []
         done_list = list(completed or [])
         for index, step in enumerate(steps, 1):
             self._check()
             rel = step["path"]
+            stage_suffix = (
+                f" · etapa {stages[rel]} ({ANDROID_STAGE_NAMES[stages[rel]]})"
+                if rel in stages else "")
             if rel in done_list:
                 marker_prob = self._completed_marker_problem(rel)
                 if marker_prob is None:
@@ -2328,7 +2403,7 @@ class PipelineWorker(QThread):
             if broken_deps:
                 blocked.append(rel)
                 self.agent_log.emit(
-                    f"⏭ Pasul {index}/{len(steps)}: {rel} omis (dependență eșuată: {', '.join(broken_deps)})",
+                    f"⏭ Pasul {index}/{len(steps)}: {rel} omis (dependență eșuată: {', '.join(broken_deps)}){stage_suffix}",
                     "warn",
                 )
                 if save_checkpoint:
@@ -2337,7 +2412,7 @@ class PipelineWorker(QThread):
             if save_checkpoint:
                 self._save_progress(steps, done_list, done=False, failed=failed, blocked=blocked,
                                     in_progress={"file": rel})
-            self.agent_log.emit(f"━━ Pasul {index}/{len(steps)}: {rel} ━━", "plan")
+            self.agent_log.emit(f"━━ Pasul {index}/{len(steps)}: {rel}{stage_suffix} ━━", "plan")
             if self._produce_file(step):
                 done_list.append(rel)
             else:
@@ -2399,6 +2474,7 @@ class PipelineWorker(QThread):
             self.console.emit(f"⚠ Corecția Gradle pentru {rel_err} respinsă la sanity check: {prob}")
             return False
         atomic_write_verified(target, fixed)
+        self._refresh_contract(rel_err)
         _record_attempt_artifact(
             self.project_dir, rel_err, 100 + round_idx, fixed, "gradle_fix",
             "\n".join(err_lines), 90)
@@ -2502,6 +2578,17 @@ class PipelineWorker(QThread):
                 contracts[rel] = contract
         return contracts
 
+    def _refresh_contract(self, rel: str) -> None:
+        """După o reparație acceptată, contractul fișierului se rescrie din codul real."""
+        try:
+            target = safe_join(self.project_dir, rel)
+            if target.is_file() and refresh_contract_from_code(
+                    self.project_dir, rel,
+                    target.read_text(encoding="utf-8", errors="replace")):
+                self.console.emit(f"📄 Contract reîmprospătat din codul real: {rel}")
+        except (OSError, ValueError):
+            pass
+
     def _inject_android_constraints_if_needed(self, steps: list[dict]) -> list[dict]:
         """La Android, constrângerile din fișa salvată intră în contractele task-urilor noi."""
         if "android" not in self.project_type.lower():
@@ -2554,6 +2641,47 @@ class PipelineWorker(QThread):
             self.agent_log.emit("✔ Planul e complet pe disc: toate fișierele din plan există.", "ok")
         return steps, failed, blocked
 
+    def _reverify_glue_files(self, steps: list[dict], failed: list[str],
+                             blocked: list[str]) -> tuple[list[str], list[str]]:
+        """Reverifică local fișierele de legătură înainte de verificarea finală.
+
+        Un vecin reparat după ce fișierul de legătură a trecut poate rupe o
+        chemare (metoda redenumită sau ștearsă): verificarea între fișiere
+        (PR #18) prinde ruptura local, iar fișierul de legătură reintră în
+        lucru cu semnăturile reale — înainte ca Gradle să ardă o rundă pe o
+        legătură cunoscut ruptă."""
+        if "android" not in self.project_type.lower():
+            return failed, blocked
+        stages = classify_android_stages(steps, self.session.entry_file)
+        for step in steps:
+            rel = step["path"]
+            if stages.get(rel) != 5 or rel in failed or rel in blocked:
+                continue
+            try:
+                target = safe_join(self.project_dir, rel)
+                if not target.is_file():
+                    continue
+                code = target.read_text(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                continue
+            problems, _peers = _cross_file_call_problems(self.project_dir, rel, code)
+            if not problems:
+                continue
+            self._check()
+            self.agent_log.emit(
+                f"⚠ Reverificare legătură: {rel} cheamă metode vecine inexistente "
+                f"({len(problems)} chemare(i)) — îl readuc în lucru înainte de Gradle.",
+                "warn")
+            repair_step = dict(step)
+            repair_step["stage"] = 5
+            repair_step["requirements"] = (
+                str(step.get("requirements") or "")
+                + "\n\nFix ONLY these exact cross-file issues:\n"
+                + "\n".join(f"- {p}" for p in problems))
+            if not self._produce_file(repair_step) and rel not in failed:
+                failed.append(rel)
+        return failed, blocked
+
     def _run_final_check_and_report(
         self, steps: list[dict], failed: list[str], blocked: list[str],
     ) -> tuple[RunResult, list[dict], list[str], list[str]]:
@@ -2575,6 +2703,7 @@ class PipelineWorker(QThread):
             self.chat_message.emit("AutoDev (Raport)", report)
             return final, steps, failed, blocked
         steps, failed, blocked = self._complete_missing_plan_files(steps, failed, blocked)
+        failed, blocked = self._reverify_glue_files(steps, failed, blocked)
 
         final = run_final_project_check(
             self.project_type, self.project_dir, self.session.entry_file,
@@ -2611,6 +2740,7 @@ class PipelineWorker(QThread):
             blocked = blocked + [b for b in b2 if b not in blocked]
             steps = steps + [t for t in tasks if t["path"] not in known]
             steps, failed, blocked = self._complete_missing_plan_files(steps, failed, blocked)
+            failed, blocked = self._reverify_glue_files(steps, failed, blocked)
             final = run_final_project_check(
                 self.project_type, self.project_dir, self.session.entry_file,
                 self.console.emit, self.cancel)
@@ -2711,7 +2841,14 @@ class PipelineWorker(QThread):
         self.chat_message.emit("Gemini", plan["message"])
 
         lines = [f"Plan: {plan['message']}", f"Fișier de intrare: {plan['entry_file'] or '—'}"]
-        lines += [f"{i}. {s['path']} — {s['description']}" for i, s in enumerate(plan["files"], 1)]
+        if "android" in self.project_type.lower():
+            plan_stages = classify_android_stages(plan["files"], plan["entry_file"])
+            lines += [
+                f"{i}. {s['path']} — etapa {plan_stages[s['path']]} "
+                f"({ANDROID_STAGE_NAMES[plan_stages[s['path']]]}): {s['description']}"
+                for i, s in enumerate(plan["files"], 1)]
+        else:
+            lines += [f"{i}. {s['path']} — {s['description']}" for i, s in enumerate(plan["files"], 1)]
         self.agent_log.emit("\n".join(lines), "plan")
 
         self._save_progress(plan["files"], [], done=False)

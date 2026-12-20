@@ -438,14 +438,122 @@ def _android_layer_rank(path: str) -> int:
     return 5
 
 
+ANDROID_STAGE_NAMES = {
+    1: "configurație și resurse",
+    2: "modele de date",
+    3: "manageri și servicii",
+    4: "piese de interfață",
+    5: "fișiere de legătură",
+}
+
+
+def _android_base_stage(path: str) -> int:
+    """Etapa de bază a unui fișier Android, dedusă din drum (schema PR #24).
+
+    1 configurație/resurse, 2 modele, 3 manageri/servicii, 4 piese UI,
+    5 fișiere de legătură (activitățile, după nume)."""
+    p = path.replace("\\", "/")
+    low = p.lower()
+    name = p.rsplit("/", 1)[-1]
+    if (name in ("settings.gradle.kts", "settings.gradle", "build.gradle.kts",
+                 "build.gradle", "gradle.properties", "libs.versions.toml",
+                 "AndroidManifest.xml")
+            or "/res/" in p or low.startswith("res/")):
+        return 1
+    if name.endswith("Activity.kt") or name.endswith("Activity.java"):
+        return 5
+    if "/model/" in low or "/models/" in low:
+        return 2
+    if ("/ui/adapter/" in low or "/adapter/" in low or "/adapters/" in low
+            or name.endswith("Adapter.kt") or name.endswith("Adapter.java")
+            or name.endswith("Fragment.kt") or name.endswith("Fragment.java")
+            or name.endswith("ViewModel.kt") or name.endswith("ViewModel.java")
+            or "/ui/" in low or "/view/" in low or "/views/" in low
+            or "/widget/" in low or "/widgets/" in low):
+        return 4
+    return 3
+
+
+def classify_android_stages(steps: list[dict[str, Any]],
+                            entry_file: str = "") -> dict[str, int]:
+    """Clasifică fișierele planului pe etapele schemei Android.
+
+    Fișier de legătură (etapa 5): punctul de intrare și activitățile, plus
+    orice fișier ale cărui dependențe de cod acoperă mai multe etape
+    anterioare — el leagă piesele ușoare între ele, deci se generează
+    ultimul, cu semnăturile reale ale vecinilor deja pe disc (cazul
+    MainActivity din WizMusic, reparat de mai multe ori împotriva unor
+    vecini care se schimbau). Detectarea se face din dependențele planului
+    și ale contractelor, nu doar după nume."""
+    base = {s["path"]: _android_base_stage(s["path"]) for s in steps}
+    stages = dict(base)
+    for step in steps:
+        path = step["path"]
+        if path == entry_file:
+            stages[path] = 5
+            continue
+        if base[path] == 5:
+            continue
+        deps = [str(d) for d in step.get("depends_on") or []]
+        contract = step.get("contract")
+        if isinstance(contract, dict):
+            deps += [str(d) for d in contract.get("depends_on") or []]
+        dep_stages = {base[d] for d in deps if d in base and base[d] in (2, 3, 4)}
+        if len(dep_stages) >= 3 or (base[path] == 4 and len(dep_stages) >= 2):
+            stages[path] = 5
+    return stages
+
+
+def _android_stage_order(steps: list[dict[str, Any]],
+                         entry_file: str = "") -> list[dict[str, Any]]:
+    """Ordonează pașii Android pe etape, cu dependențele respectate (Kahn).
+
+    La fiecare pas se emite fișierul gata (dependențele lui sunt deja emise)
+    cu etapa cea mai mică: piesele ușoare întâi, fișierele de legătură la
+    final, punctul de intrare ultimul. Ciclurile cad pe ordinea etapelor,
+    fără blocaj."""
+    stages = classify_android_stages(steps, entry_file)
+    by_path = {s["path"]: s for s in steps}
+    index = {s["path"]: i for i, s in enumerate(steps)}
+    deps: dict[str, list[str]] = {}
+    for path, step in by_path.items():
+        raw = [str(d) for d in step.get("depends_on") or []]
+        contract = step.get("contract")
+        if isinstance(contract, dict):
+            raw += [str(d) for d in contract.get("depends_on") or []]
+        deps[path] = [d for d in dict.fromkeys(raw) if d in by_path and d != path]
+    emitted: list[dict[str, Any]] = []
+    done: set[str] = set()
+    remaining = set(by_path)
+    while remaining:
+        ready = [p for p in remaining if all(d in done for d in deps[p])]
+        candidates = ready or list(remaining)  # ciclu: emitem pe etape, nu blocăm
+        candidates.sort(key=lambda p: (stages[p], _android_layer_rank(p), index[p]))
+        pick = candidates[0]
+        if pick == entry_file and len(candidates) > 1:
+            pick = candidates[1]  # punctul de intrare rămâne ultimul
+        emitted.append(by_path[pick])
+        done.add(pick)
+        remaining.discard(pick)
+    return emitted
+
+
+def order_steps_by_stage(steps: list[dict[str, Any]], entry_file: str = "",
+                         project_type: str = "") -> list[dict[str, Any]]:
+    """Ordinea de generare: schema pe etape la Android, topologică în rest."""
+    if "android" in (project_type or "").lower():
+        return _android_stage_order(steps, entry_file)
+    return _topo_sort_steps(steps, entry_file=entry_file, project_type=project_type)
+
+
 def _topo_sort_steps(steps: list[dict[str, Any]], entry_file: str = "",
                      project_type: str = "") -> list[dict[str, Any]]:
     """Sortează topologic: dependențele întâi, entry_file ultimul. Ciclurile păstrează ordinea inițială.
 
-    La Android, ordinea inițială urmează straturile (Gradle -> Manifest -> res -> data -> ui),
-    apoi graful `depends_on` rafinează ordinea."""
+    La Android ordinea urmează schema pe etape (PR #24): configurație și
+    resurse, modele, manageri, piese UI, fișiere de legătură la final."""
     if "android" in (project_type or "").lower():
-        steps = sorted(steps, key=lambda s: (s["path"] == entry_file, _android_layer_rank(s["path"])))
+        return _android_stage_order(steps, entry_file)
     by_path = {s["path"]: s for s in steps}
     visited: set[str] = set()
     visiting: set[str] = set()
