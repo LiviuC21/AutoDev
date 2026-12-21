@@ -33,7 +33,7 @@ from model_rules import (
     profile_for,
     rule_need_file,
 )
-from model_rules import RULE_COMPLETE_BODIES, RULE_HONEST_DOWNLOAD, RULE_PROGRESS_ONCE, RULE_WIRE_CAPABILITIES
+from model_rules import RULE_COMPLETE_BODIES, RULE_HONEST_DOWNLOAD, RULE_PROGRESS_ONCE, RULE_THINKING_PLAN, RULE_WIRE_CAPABILITIES
 
 MAX_HISTORY_PAIRS = 8  # perechi (utilizator, Gemini) păstrate în conversație
 TRANSIENT_MARKERS = ("429", "500", "503", "unavailable", "resource_exhausted", "overloaded", "deadline")
@@ -1541,6 +1541,7 @@ Rules (mandatory):
 - For Python: put executable code under if __name__ == "__main__": in entry files; auxiliary modules must not run loops, GUI, servers, or input() at import time.
 - For Android/Web/C++/Java: follow the contract's package, asset names, DOM ids, headers, and class names exactly.
 {RULE_RUNTIME_SAFETY}
+{RULE_THINKING_PLAN}
 {rule_need_file("code")}
 {RULE_ASK_GEMINI}
 - Output format: return ONLY the complete file code in one fenced code block. No explanations, no markdown prose outside the code block. Never output diffs, SEARCH/REPLACE blocks or partial files.
@@ -1579,6 +1580,7 @@ Rules:
 {RULE_WIRE_CAPABILITIES}
 {RULE_HONEST_DOWNLOAD}
 {RULE_PROGRESS_ONCE}
+{RULE_THINKING_PLAN}
 {RULE_NO_EXPLANATIONS}"""
 
 QWEN_XML_SKELETON_SYSTEM = f"""You are an expert Android engineer creating the SKELETON of a large XML layout file.
@@ -1608,6 +1610,7 @@ Rules:
 {RULE_PATCH_FORMAT}
 {RULE_PATCH_EXACT}
 {RULE_PATCH_EXCERPT}
+{RULE_THINKING_PLAN}
 - Respect the Android spec exactly: package_name/namespace/applicationId, UI_MODE (COMPOSE vs XML are mutually exclusive), SDK and pinned versions. Never change the package name.
 - Use ONLY symbols from the FILE CONTRACT, context, peer signatures, and Android spec.
 - No explanations, no full-file rewrite."""
@@ -1704,6 +1707,7 @@ Rules (mandatory):
 {RULE_PROGRESS_ONCE}
 {RULE_PATCH_EXACT}
 {RULE_PATCH_EXCERPT}
+{RULE_THINKING_PLAN}
 {rule_need_file("SEARCH/REPLACE blocks")}
 {RULE_ASK_GEMINI}
 - No explanations, no full-file rewrite, no markdown prose outside SEARCH/REPLACE blocks.
@@ -3636,6 +3640,184 @@ def _increment_file_view(rel: str, code: str, current_symbol: str, limit: int = 
         sigs.pop()
 
 
+# --------------------------------------------------------------------------- #
+# Memoria gândirii distilate (PR #34, ideea lui Liviu: „atunci cand gandeste,
+# sa salveze ceea ce a gandit si sa se foloseasca de ceea ce a gandit")
+# --------------------------------------------------------------------------- #
+# Gândirea internă a modelului local se arunca după fiecare apel: încercarea
+# următoare re-deriva aceleași decizii (structura fișierului, metodele vecine
+# folosite, ordinea legăturilor) și uneori ghicea ce deja stabilise. Fabrica
+# salvează acum un plan scurt de decizii distilat din gândire, per fișier, și
+# îl reinjectează la încercările următoare. Gândirea brută NU se salvează și
+# NU se reinjectează: doar deciziile, plafonate, cu igienă — deciziile
+# contrazise de review sau de plasele locale se marchează respinse și nu se
+# mai reinjectează; semnăturile reale și review-ul bat planul.
+
+THINKING_PLAN_MAX_DECISIONS = 12
+THINKING_PLAN_CHAR_LIMIT = 1500
+
+_PLAN_LINE_RE = re.compile(r"^\s*(?:PLAN|Plan|DECIZIE|Decizie|DECISION|Decision)\s*[:\-]\s*(.+)$")
+_DECISION_VERB_RE = re.compile(
+    r"\b(use|using|call|calls|wire|connect|set|add|implement|create|invoke|"
+    r"wrap|handle|guard|protect|comes|get|fetch|load|show|display|must|should|"
+    r"folosesc|folosim|chem|cheama|leg|conectez|adaug|pun|implementez|creez|"
+    r"trebuie|vine|iau|arat)\b",
+    re.IGNORECASE)
+_IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+|[A-Z][A-Za-z0-9]+[A-Z][A-Za-z0-9]*|`[^`]{2,60}`")
+_LIST_ITEM_RE = re.compile(r"^\s*(?:[-*•]|\d{1,2}[.)])\s+(.+)$")
+_NOT_CALL_RE = re.compile(r"Do NOT call\s+`?([A-Za-z_][A-Za-z0-9_.]*)", re.IGNORECASE)
+_NOT_EXIST_RE = re.compile(
+    r"`?([A-Za-z_][A-Za-z0-9_.]*)\s*(?:\(\))?\s*(?:does not exist|nu exist[ăa]|inexistent)",
+    re.IGNORECASE)
+_PEER_CALL_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]*)\.([a-zA-Z_][A-Za-z0-9_]*)\s*\(")
+
+
+def _clean_decision(text: str) -> str:
+    cleaned = re.sub(r"\s+", " ", str(text or "")).strip(" \t-*•`")
+    return cleaned[:180].strip()
+
+
+def _decision_key(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", str(text or "").lower())[:60]
+
+
+def distill_thinking_plan(thinking: str, limit: int = THINKING_PLAN_MAX_DECISIONS) -> list[str]:
+    """Distilează deciziile din gândirea brută a modelului (determinist).
+
+    Preferă liniile marcate PLAN:/Decizie:; altfel ia propozițiile de decizie
+    (verb de decizie + identificator) și itemii de listă cu identificatori.
+    Fără gândire (model fără câmp thinking) întoarce [] — comportamentul
+    rămâne cel de azi."""
+    text = str(thinking or "")
+    if not text.strip():
+        return []
+    marked: list[str] = []
+    derived: list[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m = _PLAN_LINE_RE.match(line)
+        if m:
+            marked.append(_clean_decision(m.group(1)))
+            continue
+        item = _LIST_ITEM_RE.match(line)
+        candidate = _clean_decision(item.group(1) if item else line)
+        if not (15 <= len(candidate) <= 200):
+            continue
+        if _IDENTIFIER_RE.search(candidate) and (item or _DECISION_VERB_RE.search(candidate)):
+            derived.append(candidate)
+    decisions: list[str] = []
+    seen: set[str] = set()
+    for cand in marked + derived:
+        if not cand or len(cand) < 8:
+            continue
+        key = _decision_key(cand)
+        if key in seen:
+            continue
+        seen.add(key)
+        decisions.append(cand)
+        if len(decisions) >= limit:
+            break
+    return decisions
+
+
+def plan_contradicted_identifiers(feedback: str) -> set[str]:
+    """Identificatorii declarați greșiți de review/plase („Do NOT call X",
+    „X does not exist") — deciziile care îi numesc nu se mai reinjectează."""
+    text = str(feedback or "")
+    names: set[str] = set()
+    for pattern in (_NOT_CALL_RE, _NOT_EXIST_RE):
+        for m in pattern.finditer(text):
+            name = m.group(1).strip("`")
+            names.add(name)
+            names.add(name.rsplit(".", 1)[-1])
+    return {n for n in names if n}
+
+
+def _decision_mentions(decision: str, identifiers: set[str]) -> bool:
+    if not identifiers:
+        return False
+    tokens = set(re.findall(r"[A-Za-z_][A-Za-z0-9_.]*", decision or ""))
+    tokens |= {t.rsplit(".", 1)[-1] for t in list(tokens)}
+    return bool(tokens & identifiers)
+
+
+def merge_thinking_plan(plan: Optional[dict], new_decisions: list[str],
+                        source: str = "thinking", attempt: int = 1,
+                        contradicted: Optional[set[str]] = None,
+                        rel: str = "") -> dict:
+    """Îmbină decizii noi în planul fișierului, cu igienă și plafon.
+
+    Deciziile contrazise se marchează respinse (rămân în istoric, nu se
+    reinjectează); deciziile noi identice cu unele respinse nu reînvie."""
+    merged = dict(plan or {})
+    entries: list[dict] = [dict(e) for e in (merged.get("decisions") or []) if isinstance(e, dict)]
+    contradicted = contradicted or set()
+    for entry in entries:
+        if entry.get("status") == "active" and _decision_mentions(str(entry.get("text", "")), contradicted):
+            entry["status"] = "rejected"
+    known = {_decision_key(str(e.get("text", ""))): e for e in entries}
+    for text in new_decisions or []:
+        cleaned = _clean_decision(text)
+        if not cleaned:
+            continue
+        key = _decision_key(cleaned)
+        if key in known:
+            continue
+        status = "rejected" if _decision_mentions(cleaned, contradicted) else "active"
+        entry = {"text": cleaned, "status": status, "source": source, "attempt": int(attempt or 1)}
+        entries.append(entry)
+        known[key] = entry
+    # Plafon: păstrăm cele mai recente decizii active + istoricul respins scurt.
+    active = [e for e in entries if e.get("status") == "active"]
+    rejected = [e for e in entries if e.get("status") != "active"]
+    entries = rejected[-6:] + active[-THINKING_PLAN_MAX_DECISIONS:]
+    merged.update({"file": rel or merged.get("file", ""), "attempt": int(attempt or 1),
+                   "decisions": entries})
+    return merged
+
+
+def render_thinking_plan(plan: Optional[dict], focus_text: str = "",
+                         char_limit: int = THINKING_PLAN_CHAR_LIMIT) -> str:
+    """Textul planului pentru prompt: doar decizii active, cele despre zona
+    atinsă întâi, plafonat ca mărime. Gol dacă planul nu are decizii active."""
+    entries = [e for e in ((plan or {}).get("decisions") or [])
+               if isinstance(e, dict) and e.get("status") == "active" and str(e.get("text", "")).strip()]
+    if not entries:
+        return ""
+    focus_tokens = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", focus_text or ""))
+    def _relevant(entry: dict) -> int:
+        tokens = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", str(entry.get("text", ""))))
+        return 0 if tokens & focus_tokens else 1
+    ordered = sorted(entries, key=_relevant)
+    lines: list[str] = []
+    total = 0
+    for entry in ordered:
+        line = f"- {entry['text']}"
+        if total + len(line) + 1 > char_limit and lines:
+            break
+        lines.append(line)
+        total += len(line) + 1
+    return "\n".join(lines)
+
+
+def decisions_from_code(code: str, limit: int = 8) -> list[str]:
+    """Decizii extrase determinist dintr-o reparație acceptată (ex. Gemini):
+    chemările reale către vecini devin decizii ale planului."""
+    decisions: list[str] = []
+    seen: set[str] = set()
+    for m in _PEER_CALL_RE.finditer(code or ""):
+        call = f"{m.group(1)}.{m.group(2)}"
+        if call in seen:
+            continue
+        seen.add(call)
+        decisions.append(f"Folosește {call}(...) — din reparația acceptată")
+        if len(decisions) >= limit:
+            break
+    return decisions
+
+
 class QwenWorker:
     """Scrie cod prin Ollama, cu streaming live și suport pentru Stop."""
 
@@ -3666,6 +3848,15 @@ class QwenWorker:
         self.last_looped = False
         self.last_empty = False
         self._installed_cache: Optional[list[str]] = None  # None = încă neinterogat
+        # PR #34 — memoria gândirii distilate: gândirea ultimului apel (brută,
+        # doar în memorie) și cârligele de stocare per fișier, setate de worker
+        # (app.py le leagă de .autodev/thinking/). Fără cârlige, planurile trăiesc
+        # în memoria procesului — comportamentul de azi rămâne neschimbat.
+        self.last_thinking = ""
+        self._thinking_parts: list[str] = []
+        self.plan_load: Optional[Callable[[str], Optional[dict]]] = None
+        self.plan_save: Optional[Callable[[str, dict], None]] = None
+        self._plans_memory: dict[str, dict] = {}
 
     def _label(self, model: Optional[str] = None) -> str:
         """Eticheta modelului pentru texte vizibile: cel efectiv folosit."""
@@ -3751,7 +3942,8 @@ class QwenWorker:
                      allow_ask_gemini: bool = True,
                      force_full: bool = False,
                      contract: Optional[dict] = None,
-                     extra_excerpt: Optional[str] = None) -> tuple[str, str]:
+                     extra_excerpt: Optional[str] = None,
+                     thinking_plan: Optional[str] = None) -> tuple[str, str]:
         """Construiește (system, prompt) încadrat în QWEN_PROMPT_CHAR_BUDGET."""
         is_edit = use_patch_mode(previous_code) and not force_full
         system_prompt = QWEN_EDIT_SYSTEM if is_edit else QWEN_SYSTEM
@@ -3827,6 +4019,18 @@ class QwenWorker:
                 "\nExact current text of the zone to edit (copy SEARCH lines ONLY from here):\n"
                 f"```\n{extra_excerpt}\n```\n")
             budget -= len(excerpt_text)
+        # PR #34: planul de gândire salvat intră DUPĂ excerptul exact (excerptul
+        # are prioritate în buget); planul se scurtează la ce rămâne, plafonat.
+        plan_text = ""
+        if thinking_plan:
+            plan_body = _clip(thinking_plan, max(0, min(THINKING_PLAN_CHAR_LIMIT, budget - 400)))
+            if len(plan_body.strip()) >= 40:
+                plan_text = (
+                    "\nYour saved thinking plan for this file (decisions you already "
+                    "made — start from them and write the code directly; real "
+                    "signatures and review notes override the plan):\n"
+                    f"{plan_body}\n")
+                budget -= len(plan_text)
         context_text = ""
         for path, code in (context or {}).items():
             if budget < 400:
@@ -3835,7 +4039,7 @@ class QwenWorker:
             chunk = f"\nOther project file {path}:\n```\n{_clip(code, part_limit)}\n```\n"
             context_text += chunk
             budget -= len(chunk)
-        return system_prompt, head + context_text + previous_text + excerpt_text + feedback_text + footer
+        return system_prompt, head + context_text + previous_text + excerpt_text + plan_text + feedback_text + footer
     # ----- generare -------------------------------------------------------- #
     def generate(self, system: str, prompt: str, on_token: Optional[Callable[[str], None]] = None,
                  cancel: Optional[threading.Event] = None,
@@ -3971,6 +4175,7 @@ class QwenWorker:
                 threading.Thread(target=watchdog, daemon=True).start()
 
             chunks: list[str] = []
+            thinking_chunks: list[str] = []
             try:
                 for raw in response.iter_lines():
                     _check_cancel(cancel)
@@ -3998,6 +4203,14 @@ class QwenWorker:
                                 on_token(recovered)
                             break
                         raise AgentError(f"Ollama: {data['error']}")
+                    # PR #34: gândirea internă vine în câmpul separat
+                    # `thinking` (Ollama, la modelele cu gândire pornită).
+                    # O captăm pentru distilarea planului; codul rămâne doar
+                    # din `response`, ca până acum. Fără câmp, nimic nu se
+                    # schimbă.
+                    thought = data.get("thinking", "")
+                    if thought:
+                        thinking_chunks.append(str(thought))
                     piece = data.get("response", "")
                     if piece:
                         chunks.append(piece)
@@ -4024,6 +4237,8 @@ class QwenWorker:
                 except Exception:  # noqa: BLE001
                     pass
             _check_cancel(cancel)
+            if thinking_chunks:
+                self._thinking_parts.append("".join(thinking_chunks))
             return "".join(chunks)
 
         def _log(message: str) -> None:
@@ -4039,6 +4254,7 @@ class QwenWorker:
 
         think_on = profile.think is True
         effort = profile.reasoning_effort if think_on else None
+        self._thinking_parts = []
         text = _generate_once(effort, think_on, num_predict)
 
         def _budget_failed(current: str) -> bool:
@@ -4078,7 +4294,57 @@ class QwenWorker:
                     _log(f"⚠ {_failure_label()}: bugetul nu poate crește în contextul "
                          "curent (prompt + ieșire ar depăși fereastra).")
         self.last_empty = not text.strip()
+        self.last_thinking = "\n".join(self._thinking_parts)
         return text
+
+    # ----- memoria gândirii distilate (PR #34) ---------------------------- #
+    def _load_plan(self, rel: str) -> dict:
+        plan = None
+        loader = getattr(self, "plan_load", None)
+        if loader is not None:
+            try:
+                plan = loader(rel)
+            except Exception:  # noqa: BLE001 — planul e optimizare, nu oprește fabrica
+                plan = None
+        if not isinstance(plan, dict):
+            plan = (getattr(self, "_plans_memory", None) or {}).get(rel) or {}
+        return dict(plan) if isinstance(plan, dict) else {}
+
+    def _save_plan(self, rel: str, plan: dict) -> None:
+        memory = getattr(self, "_plans_memory", None)
+        if memory is None:
+            memory = self._plans_memory = {}
+        memory[rel] = plan
+        saver = getattr(self, "plan_save", None)
+        if saver is not None:
+            try:
+                saver(rel, plan)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _plan_prompt_text(self, rel: str, focus_text: str = "",
+                          feedback: str = "") -> str:
+        """Textul planului salvat pentru prompt, cu igiena contradicțiilor."""
+        plan = self._load_plan(rel)
+        contradicted = plan_contradicted_identifiers(feedback)
+        if contradicted:
+            plan = merge_thinking_plan(plan, [], contradicted=contradicted, rel=rel)
+            self._save_plan(rel, plan)
+        return render_thinking_plan(plan, focus_text=focus_text)
+
+    def _capture_thinking_plan(self, rel: str, attempt: int = 1,
+                               on_log: Optional[Callable[[str], None]] = None) -> None:
+        """Distilează gândirea ultimului apel în planul fișierului și o salvează."""
+        decisions = distill_thinking_plan(getattr(self, "last_thinking", ""))
+        if not decisions:
+            return
+        plan = merge_thinking_plan(self._load_plan(rel), decisions,
+                                   source="thinking", attempt=attempt, rel=rel)
+        self._save_plan(rel, plan)
+        active = sum(1 for e in plan.get("decisions", []) if e.get("status") == "active")
+        log = on_log or self.on_log
+        if log is not None:
+            log(f"🧠 Plan de gândire salvat pentru {rel} ({active} decizii).")
 
     def _satisfy_need_files(self, requested_files: list[str], rel: str,
                             project_files: Optional[list[str]], project_type: str,
@@ -4163,6 +4429,15 @@ class QwenWorker:
         raw = ""
         file_asks = 0
         gemini_asks = 0
+        # PR #34: planul de gândire salvat pornește încercarea de la deciziile
+        # deja luate; contradicțiile din feedback se marchează respinse întâi.
+        plan_text = self._plan_prompt_text(
+            rel, focus_text=f"{requirements}\n{current_feedback}", feedback=current_feedback)
+        if plan_text:
+            log = on_log or self.on_log
+            if log is not None:
+                n = plan_text.count("\n- ") + (1 if plan_text.startswith("- ") else 0)
+                log(f"🧠 Refolosesc planul de gândire salvat pentru {rel} ({n} decizii).")
 
         for _ in range(8):  # maxim 4 runde NEED_FILE + 2 runde ASK_GEMINI + generarea finală
             allow_need = (on_need_file is not None) and (file_asks < 4)
@@ -4176,6 +4451,7 @@ class QwenWorker:
                 allow_ask_gemini=allow_ask,
                 force_full=force_full,
                 contract=contract,
+                thinking_plan=plan_text or None,
             )
             is_patch = use_patch_mode(previous_code) and not force_full
             model = self._pick_model(
@@ -4223,6 +4499,9 @@ class QwenWorker:
             # 3) A generat cod
             break
 
+        # PR #34: gândirea apelului se distilează în plan chiar și când
+        # încercarea eșuează — deciziile bune nu se pierd cu eșecul.
+        self._capture_thinking_plan(rel, attempt=attempt, on_log=on_log)
         if parse_need_files(raw) or parse_ask_gemini(raw):
             raise AgentError(f"{self._label(model)} nu a generat cod după clarificări.")
         if self.last_looped:
@@ -4247,7 +4526,7 @@ class QwenWorker:
                 system, prompt = self.build_prompt(
                     rel, description, requirements, project_type, project_files, ctx, project_map,
                     previous_code, note, allow_need_file=False, allow_ask_gemini=False,
-                    contract=contract, extra_excerpt=zone)
+                    contract=contract, extra_excerpt=zone, thinking_plan=plan_text or None)
                 retry_raw = self.generate(system, prompt, on_token, cancel,
                                           model=model, **self._mode_kwargs(True, model=model))
                 refusal = refusal_problem(retry_raw)
@@ -4271,7 +4550,7 @@ class QwenWorker:
                 system, prompt = self.build_prompt(
                     rel, description, requirements, project_type, project_files, ctx, project_map,
                     previous_code, note, allow_need_file=False, allow_ask_gemini=False, force_full=True,
-                    contract=contract)
+                    contract=contract, thinking_plan=plan_text or None)
                 # Rescrierea completă de rezervă rămâne mereu pe modelul principal.
                 fallback_raw = self.generate(system, prompt, on_token, cancel,
                                              model=self.model, **self._mode_kwargs(False))
@@ -4291,6 +4570,9 @@ class QwenWorker:
             raise IdenticalCodeError(
                 f"{self._label(model)} a produs cod identic cu versiunea anterioară pentru `{rel}`."
             )
+        # Reîmprospătăm planul cu gândirea apelului care a produs codul final
+        # (reîncercarea de patch / rescrierea de rezervă au gândirea lor).
+        self._capture_thinking_plan(rel, attempt=attempt, on_log=on_log)
         return code
 
     # ----- generare incrementală (Faza 3): schelet + loturi ---------------- #
@@ -4327,6 +4609,7 @@ class QwenWorker:
                 feedback=current_feedback or None,
                 allow_need_file=allow_need, allow_ask_gemini=allow_ask,
                 force_full=True, contract=contract,
+                thinking_plan=self._plan_prompt_text(rel, focus_text=requirements) or None,
             )
             # Scheletul rămâne mereu pe modelul principal, cu opțiuni de scriere completă.
             raw = self.generate(system, prompt, on_token, cancel,
@@ -4373,6 +4656,7 @@ class QwenWorker:
         code = extract_code(raw, rel=rel)
         if not code.strip():
             raise AgentError(f"{self._label(self.model)} a returnat un schelet gol.")
+        self._capture_thinking_plan(rel, attempt=1)
         return code
 
     def implement_increment(self, rel: str, batch: list[str], current_code: str, project_type: str,
@@ -4414,6 +4698,12 @@ class QwenWorker:
         remaining_text = "\n".join(remaining_lines) or "  (none)"
         batch_text = ", ".join(f"`{_export_symbol_name(b)}`" for b in batch_items) or "`?`"
         feedback_text = f"\nFixes to apply:\n{feedback}\n" if feedback else ""
+        plan_body = self._plan_prompt_text(
+            rel, focus_text=f"{batch_text}\n{feedback or ''}", feedback=feedback or "")
+        plan_block = (
+            "\nYour saved thinking plan for this file (decisions already made — "
+            "start from them; real signatures and review notes override the plan):\n"
+            f"{plan_body}\n" if plan_body else "")
         files_text = format_file_index(build_file_index(project_files or [], project_type)) or "(none)"
         prompt = f"""Implement the CURRENT SYMBOL(S) {batch_text} in `{rel}` ({project_type}) — one small piece at a time, complete bodies only.
 
@@ -4424,7 +4714,7 @@ ALREADY WRITTEN (finished and verified — do NOT rewrite, repeat, or modify the
 
 STILL TO WRITE (in order):
 {remaining_text}
-{feedback_text}
+{feedback_text}{plan_block}
 Project file index:
 {files_text}
 Peer signatures:
@@ -4484,6 +4774,7 @@ CURRENT FILE (re-read it carefully before writing — implement only the CURRENT
             code = apply_patches(current_code, _generate_checked(retry_prompt), rel=rel)
         if sanitize_code_output(code, rel) == sanitize_code_output(current_code, rel):
             raise IdenticalCodeError(f"Incrementul nu a modificat nimic în `{rel}`.")
+        self._capture_thinking_plan(rel, attempt=attempt, on_log=on_log)
         return code
 
     def implement_xml_section(self, rel: str, batch: list[str], current_code: str, project_type: str,
@@ -4564,6 +4855,11 @@ Return ONLY SEARCH/REPLACE blocks replacing the <!-- SECTION: <id> --> marker + 
             file_block = ("Current file (EXACT excerpt: the map lists every function "
                           "with its lines; copy SEARCH text ONLY from the verbatim blocks):\n"
                           f"```\n{_exact_excerpt(rel, current_code, errors_text, 20000)}\n```")
+        plan_body = self._plan_prompt_text(rel, focus_text=errors_text)
+        plan_block = (
+            "\nYour saved thinking plan for this file (decisions already made — "
+            "start from them; real signatures and the errors above override the plan):\n"
+            f"{_clip(plan_body, THINKING_PLAN_CHAR_LIMIT)}\n" if plan_body else "")
         prompt_head = f"""Fix the Gradle compilation errors in `{rel}`.
 
 Android spec (immutable):
@@ -4581,7 +4877,7 @@ Context files:
 {_format_context(context or {})}
 
 {file_block}
-"""
+{plan_block}"""
         final_line = "\nReturn ONLY SEARCH/REPLACE blocks fixing the listed errors."
         model = self._pick_model(
             is_patch=True, attempt=attempt,
@@ -4619,4 +4915,5 @@ Context files:
             code = apply_patches(current_code, _generate_checked(retry_prompt), rel=rel)
         if sanitize_code_output(code, rel) == sanitize_code_output(current_code, rel):
             raise IdenticalCodeError(f"Corecția Gradle nu a modificat `{rel}`.")
+        self._capture_thinking_plan(rel, attempt=attempt, on_log=on_log)
         return code

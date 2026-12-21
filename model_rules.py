@@ -193,6 +193,20 @@ RULE_COMPLETE_BODIES = (
 )
 
 
+RULE_THINKING_PLAN = (
+    "- The factory saves a distilled plan of your thinking for each file "
+    "and gives it back on later attempts. When a saved thinking plan is "
+    "included in the prompt, start from those decisions and write the "
+    "code directly — do not re-derive what the plan already settled. "
+    "Real neighbor signatures and review notes OVERRIDE the plan: if a "
+    "saved decision contradicts a real signature or a review fix, follow "
+    "the signature/review, not the plan. At the end of your thinking, "
+    "state your decisions as short lines starting with 'PLAN:' (file "
+    "structure, neighbor methods you will call, wiring order) so the "
+    "factory can save them for the next attempt."
+)
+
+
 #: Toate regulile universale, pentru documentare și teste.
 FACTORY_RULES: dict[str, str] = {
     "no_invented_apis": RULE_NO_INVENTED_APIS,
@@ -208,6 +222,7 @@ FACTORY_RULES: dict[str, str] = {
     "honest_download": RULE_HONEST_DOWNLOAD,
     "progress_once": RULE_PROGRESS_ONCE,
     "complete_bodies": RULE_COMPLETE_BODIES,
+    "thinking_plan": RULE_THINKING_PLAN,
 }
 
 
