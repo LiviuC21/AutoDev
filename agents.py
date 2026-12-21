@@ -32,7 +32,7 @@ from model_rules import (
     profile_for,
     rule_need_file,
 )
-from model_rules import RULE_HONEST_DOWNLOAD, RULE_PROGRESS_ONCE, RULE_WIRE_CAPABILITIES
+from model_rules import RULE_COMPLETE_BODIES, RULE_HONEST_DOWNLOAD, RULE_PROGRESS_ONCE, RULE_WIRE_CAPABILITIES
 
 MAX_HISTORY_PAIRS = 8  # perechi (utilizator, Gemini) păstrate în conversație
 TRANSIENT_MARKERS = ("429", "500", "503", "unavailable", "resource_exhausted", "overloaded", "deadline")
@@ -45,6 +45,64 @@ QUOTA_MAX_TOTAL_WAIT_SEC = 2 * 3600  # după 2 ore de așteptare la același ape
 
 class AgentError(RuntimeError):
     """Eroare la comunicarea cu un agent (Gemini sau modelul local/Ollama)."""
+
+
+class ModelRefusalError(AgentError):
+    """Modelul local a refuzat sarcina (refuz de siguranță al modelului).
+
+    Un refuz nu e o eroare de generare: aceeași sarcină identică ar primi
+    același refuz, deci încercările nu se ard — fabrica escaladează direct
+    la Gemini pentru fișierul curent (PR #32, cazul WizMusic 2026-12-21:
+    gpt-oss a răspuns „I'm sorry, but I can't provide that." la MainActivity)."""
+
+
+#: Fraze de refuz cunoscute (engleză + română). Detecția e conservatoare:
+#: fraza trebuie să apară la începutul răspunsului ȘI răspunsul să nu
+#: conțină cod (fără fence, fără patch, fără declarații) — un răspuns cu
+#: cod care menționează o frază asemănătoare într-un comentariu nu e refuz.
+_REFUSAL_PHRASES = (
+    "i'm sorry, but i can't", "i am sorry, but i can't",
+    "i'm sorry, but i cannot", "i am sorry, but i cannot",
+    "sorry, but i can't", "sorry, but i cannot",
+    "i can't provide", "i cannot provide",
+    "i can't help with", "i cannot help with",
+    "i can't assist", "i cannot assist",
+    "i'm unable to", "i am unable to",
+    "i cannot comply", "i can't comply",
+    "i won't be able to", "i will not be able to",
+    "îmi pare rău, dar nu pot", "imi pare rau, dar nu pot",
+    "nu pot furniza", "nu pot ajuta", "nu pot genera",
+    "nu pot îndeplini", "nu pot indeplini",
+)
+
+_CODE_MARKERS = (
+    "```", "<<<<<<<", "SEARCH", "REPLACE",
+    "NEED_FILE:", "ASK_GEMINI:",
+)
+
+
+def refusal_problem(text: Optional[str]) -> Optional[str]:
+    """Motivul pentru care răspunsul e un refuz al modelului, sau None.
+
+    Conservator: frază de refuz în primele ~400 de caractere și niciun
+    semn de cod în tot răspunsul (fence, patch, declarație de funcție/
+    clasă/import). Un răspuns cu cod nu e niciodată refuz, chiar dacă
+    începe cu o scuză."""
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    lowered = raw.lower()
+    head = lowered[:400]
+    phrase = next((p for p in _REFUSAL_PHRASES if p in head), None)
+    if phrase is None:
+        return None
+    if any(marker in raw for marker in _CODE_MARKERS):
+        return None
+    if re.search(r"(?m)^\s*(?:package|import|class|interface|object|def|fun|function|public|private|protected)\b", raw):
+        return None
+    return (f"Modelul local a refuzat sarcina (răspunsul începe cu «{phrase}…» "
+            "și nu conține cod).")
+
 
 
 # --------------------------------------------------------------------------- #
@@ -341,6 +399,59 @@ def _extract_json_object(raw: Optional[str]) -> Optional[dict[str, Any]]:
     return None
 
 
+def _requirement_tokens(desc: str) -> set[str]:
+    """Tokenii normalizați ai unei cerințe (fără prefix R#, punctuație, majuscule)."""
+    text = re.sub(r"^\s*R\d+\s*[:.\-]?\s*", "", str(desc or ""), flags=re.I)
+    return set(re.findall(r"[a-z0-9_]+", text.lower()))
+
+
+def _requirements_similar(a: str, b: str) -> bool:
+    """Două cerințe spun același lucru? (similaritate conservatoare pe tokeni)
+
+    Cazul real (MainActivity, 2026-12-21): R1≈R10 (performSearch),
+    R2≈R11 (controale player), R3≈R12 (startDownload), R4=R13 (tab-uri),
+    R5≈R14 (update) — contractul + auditul au repetat aceleași cerințe cu
+    formulări ușor diferite. Similar = Jaccard ≥ 0,72 pe tokeni SAU un set
+    de tokeni îl conține pe celălalt în proporție ≥ 0,85. Cerințele de
+    legare a capacităților („Capability: ...") sunt precizări, nu duplicate:
+    nu se scot niciodată prin similaritate. Duplicatele exacte (același
+    text normalizat) se scot însă întotdeauna — a doua îmbinare audit +
+    plase nu are voie să dubleze aceeași cerință de legare."""
+    norm_a = re.sub(r"[^a-z0-9_]+", " ", str(a or "").lower()).strip()
+    norm_b = re.sub(r"[^a-z0-9_]+", " ", str(b or "").lower()).strip()
+    if norm_a and norm_a == norm_b:
+        return True
+    if "capability:" in str(a).lower() or "capability:" in str(b).lower():
+        return False
+    ta, tb = _requirement_tokens(a), _requirement_tokens(b)
+    if not ta or not tb:
+        return False
+    inter = len(ta & tb)
+    union = len(ta | tb)
+    if union and inter / union >= 0.72:
+        return True
+    smaller = min(len(ta), len(tb))
+    return smaller > 0 and inter / smaller >= 0.85
+
+
+def dedupe_requirements(reqs: list[dict]) -> tuple[list[dict], int]:
+    """Scoate cerințele duplicate/aproape identice; renumerotează R1..Rn.
+
+    Întoarce (cerințe_curățate, câte_duplicate_scoase). Ordinea primei
+    apariții se păstrează; cerințele distincte rămân toate."""
+    kept: list[dict] = []
+    removed = 0
+    for req in reqs or []:
+        desc = str((req or {}).get("desc", "")).strip()
+        if not desc:
+            continue
+        if any(_requirements_similar(desc, str(k.get("desc", ""))) for k in kept):
+            removed += 1
+            continue
+        kept.append({"id": f"R{len(kept) + 1}", "desc": desc})
+    return kept, removed
+
+
 def _build_step_contract(
     rel: str,
     description: str,
@@ -378,7 +489,7 @@ def _build_step_contract(
                 if desc:
                     reqs.append({"id": rid if re.fullmatch(r"R\d+", rid) else f"R{idx}", "desc": desc})
             if reqs:
-                base["requirements"] = reqs
+                base["requirements"], _removed = dedupe_requirements(reqs)
     if not base["requirements"]:
         if isinstance(requirements, list):
             chunks = [str(x).strip() for x in requirements if str(x).strip()]
@@ -387,7 +498,8 @@ def _build_step_contract(
             chunks = [c.strip(" -\t") for c in re.split(r"\n+|(?<=[.!?])\s+(?=[A-Z0-9])", text) if c.strip()]
             if not chunks and text.strip():
                 chunks = [text.strip()]
-        base["requirements"] = [{"id": f"R{i}", "desc": c[:300]} for i, c in enumerate(chunks[:12], start=1)]
+        base["requirements"], _removed = dedupe_requirements(
+            [{"id": f"R{i}", "desc": c[:300]} for i, c in enumerate(chunks[:12], start=1)])
     return base
 
 
@@ -1418,6 +1530,7 @@ Rules (mandatory):
 {RULE_NO_INVENTED_APIS}
 - Respect every constraint in the contract (imports, forbidden libraries, UI paradigm, package names, line limits).
 - Keep the file self-contained and complete: no placeholders, no TODO, no "...", no truncated code.
+{RULE_COMPLETE_BODIES}
 - Do not import modules that are not part of the project or the standard library unless the contract or requirements list them.
 {RULE_WIRE_CAPABILITIES}
 {RULE_HONEST_DOWNLOAD}
@@ -1458,6 +1571,7 @@ Rules:
 - Do NOT change signatures, imports, or unrelated code. Do NOT output the full file.
 {RULE_NO_INVENTED_APIS}
 - Keep every requirement R1, R2, ... for the current symbol satisfied.
+{RULE_COMPLETE_BODIES}
 {RULE_RUNTIME_SAFETY}
 {RULE_ROMANIAN_COMMENTS}
 {RULE_WIRE_CAPABILITIES}
@@ -2508,8 +2622,13 @@ def diff_marker_problem(code: str, rel: str = "") -> Optional[str]:
     return None
 
 
-def sanity_problem(code: str, rel: str = "") -> Optional[str]:
-    """Verifică rapid dacă codul generat are erori evidente de structură."""
+def sanity_problem(code: str, rel: str = "", allow_placeholders: bool = False) -> Optional[str]:
+    """Verifică rapid dacă codul generat are erori evidente de structură.
+
+    allow_placeholders=True doar pentru scheletul incremental (Apelul 0):
+    placeholder-ele TODO() și corpurile goale sunt starea așteptată acolo,
+    pentru că incrementurile le înlocuiesc unul câte unul — dar asamblarea
+    finală e judecată cu verificarea normală, fără scutire."""
     if not code or not code.strip():
         return "Codul generat este gol."
     marker_prob = diff_marker_problem(code, rel)
@@ -2533,9 +2652,13 @@ def sanity_problem(code: str, rel: str = "") -> Optional[str]:
     download_prob = dishonest_download_problem(code, rel)
     if download_prob:
         return download_prob
-    todo_prob = _todo_call_problem(code, rel)
+    todo_prob = None if allow_placeholders else _todo_call_problem(code, rel)
     if todo_prob:
         return todo_prob
+    if not allow_placeholders:
+        skeleton_prob = skeleton_like_problem(code, rel)
+        if skeleton_prob:
+            return skeleton_prob
     safety_probs = runtime_safety_problems(code, rel)
     if safety_probs:
         return safety_probs[0]
@@ -2664,6 +2787,13 @@ def _function_bodies(code: str, rel: str) -> list[tuple[str, str, int]]:
     while idx < len(lines):
         line = lines[idx]
         name: Optional[str] = None
+        # Linia de declarație a unei clase cu apel de constructor
+        # (`class MainActivity : AppCompatActivity() {`) nu e o funcție:
+        # tiparul C++ ar înghiți tot corpul clasei ca pe un corp de funcție.
+        if re.search(r"\b(?:class|interface|object|struct|enum)\s+\w+", line):
+            depth += line.count("{") - line.count("}")
+            idx += 1
+            continue
         for pattern in _FUNC_DECL_RES:
             m = pattern.match(line)
             if m:
@@ -2704,6 +2834,82 @@ def _function_bodies(code: str, rel: str) -> list[tuple[str, str, int]]:
                 break
         bodies.append((name, "\n".join(lines[start:idx]), start + 1))
     return bodies
+
+
+def _body_inner_is_empty(name: str, body: str, rel: str) -> bool:
+    """Corpul unei funcții e gol/stub? (fără instrucțiuni după curățarea comentariilor)
+
+    Gol înseamnă: acolade goale, doar comentarii, `pass`/`...` singur sau
+    nimic între semnătură și sfârșitul corpului. Declarațiile abstracte
+    (fără corp) și corpurile-expresie (`fun f() = 42`) NU sunt goale.
+    Constructorii impliciți (numele = numele clasei) sunt scutiți."""
+    suffix = Path(rel).suffix.lower()
+    stripped = _strip_comments_and_strings(body or "")
+    if suffix == ".py":
+        lines = stripped.splitlines()
+        # Sare semnătura (poate ține mai multe linii, până la linia cu „:" final).
+        start = 0
+        for i, line in enumerate(lines):
+            if line.rstrip().endswith(":"):
+                start = i + 1
+                break
+        inner = "\n".join(lines[start:])
+        tokens = [t for t in re.split(r"\s+", inner.strip()) if t]
+        return not tokens or all(t in ("pass", "...") for t in tokens)
+    if "{" not in stripped:
+        # Fără acoladă: corp-expresie (are conținut) sau declarație abstractă.
+        return False
+    open_idx = stripped.find("{")
+    close_idx = stripped.rfind("}")
+    inner = stripped[open_idx + 1:close_idx] if close_idx > open_idx else stripped[open_idx + 1:]
+    # Corpuri imbricate goale rămân goale după scoaterea acoladelor/punctuației.
+    tokens = [t for t in re.split(r"[\s;{}]+", inner.strip()) if t]
+    return not tokens
+
+
+def empty_function_bodies(code: str, rel: str = "") -> list[tuple[str, int]]:
+    """Funcțiile/metodele cu corp gol sau stub: [(nume, linie_start)].
+
+    Cazul real (WizMusic MainActivity, 2026-12-21): asamblarea incrementală
+    a produs un schelet de 38 de linii cu metode goale, care a trecut
+    validarea de exporturi pentru că verificarea căuta doar marcaje TODO.
+    Corpul gol se judecă pe corpul întreg al funcției, după curățarea
+    comentariilor și șirurilor — un corp cu doar un comentariu e tot gol."""
+    bodies = _function_bodies(code or "", rel)
+    if not bodies:
+        return []
+    class_names = {
+        m.group(1)
+        for m in re.finditer(r"\b(?:class|struct)\s+(\w+)", _strip_comments_and_strings(code or ""))
+    }
+    empty: list[tuple[str, int]] = []
+    for name, body, line_no in bodies:
+        if name in class_names:
+            continue  # constructor implicit: corpul gol poate fi legitim
+        if _body_inner_is_empty(name, body, rel):
+            empty.append((name, line_no))
+    return empty
+
+
+def skeleton_like_problem(code: str, rel: str = "") -> Optional[str]:
+    """Candidatul e doar un schelet (toate funcțiile au corpuri goale)?
+
+    Respinge local scheletul care ar fi salvat ca fișier terminat: cel
+    puțin 2 funcții și fiecare cu corp gol. Un fișier real cu o metodă
+    goală printre altele implementate trece — îl judecă review-ul și
+    validarea incrementală pe simbolurile din contract."""
+    bodies = _function_bodies(code or "", rel)
+    if len(bodies) < 2:
+        return None
+    empty = empty_function_bodies(code, rel)
+    if len(empty) < len(bodies):
+        return None
+    names = ", ".join(f"«{n}»" for n, _ in empty[:4])
+    return (
+        f"Candidatul e doar un schelet: toate cele {len(bodies)} funcții au "
+        f"corpuri goale ({names}). Implementează corpurile reale; un schelet "
+        "nu e un fișier terminat."
+    )
 
 
 _MEDIA_EXTS = {
@@ -3682,6 +3888,12 @@ class QwenWorker:
             raw = self.generate(system, prompt, on_token, cancel,
                                 model=model, **self._mode_kwargs(is_patch, model=model))
 
+            # 0) Refuzul modelului nu e o eroare de generare: aceeași sarcină
+            # ar primi același refuz, deci nu ardem încercări — escaladăm.
+            refusal = refusal_problem(raw)
+            if refusal:
+                raise ModelRefusalError(f"{self._label(model)}: {refusal}")
+
             # 1) Verifică dacă modelul local cere fișiere
             requested_files = parse_need_files(raw)
             if requested_files:
@@ -3735,6 +3947,9 @@ class QwenWorker:
                 # Rescrierea completă de rezervă rămâne mereu pe modelul principal.
                 fallback_raw = self.generate(system, prompt, on_token, cancel,
                                              model=self.model, **self._mode_kwargs(False))
+                refusal = refusal_problem(fallback_raw)
+                if refusal:
+                    raise ModelRefusalError(f"{self._label(self.model)}: {refusal}")
                 if self.last_looped or self.last_truncated:
                     raise AgentError("Generarea completă de rezervă a fost trunchiată sau a intrat în buclă.")
                 if self.last_empty:
@@ -3789,6 +4004,10 @@ class QwenWorker:
             raw = self.generate(system, prompt, on_token, cancel,
                                 model=self.model, **self._mode_kwargs(False))
 
+            refusal = refusal_problem(raw)
+            if refusal:
+                raise ModelRefusalError(f"{self._label(self.model)}: {refusal}")
+
             requested_files = parse_need_files(raw)
             if requested_files:
                 repeated: list[str] = []
@@ -3839,29 +4058,35 @@ class QwenWorker:
                             attempt: int = 1,
                             done_symbols: Optional[list[str]] = None,
                             remaining_symbols: Optional[list[str]] = None) -> str:
-        """Implementează UN simbol (batch[0]) prin patch pe placeholder, cu recitire + liste gata/rămas.
+        """Implementează simbolurile din lot (1–3) prin patch pe placeholder, cu recitire + liste gata/rămas.
 
         Promptul arată explicit ce e deja scris (nu se rescrie/repetă) și ce a rămas,
-        cu simbolul curent marcat, plus conținutul curent al fișierului — modelul scrie
-        o piesă, o termină, apoi recitește fișierul înainte de următoarea."""
+        cu simbolurile curente marcate, plus conținutul curent al fișierului — modelul scrie
+        o piesă mică, o termină, apoi recitește fișierul înainte de următoarea. Loturile
+        de 2–3 simboluri apar la fișierele de legătură (etapa 5), unde clasa întreagă
+        ar fi o singură piesă prea mare pentru un singur apel (PR #32)."""
         contract_text = format_contract_compact(contract) if contract else ""
-        current_export = str(batch[0]) if batch else ""
+        batch_items = [str(b) for b in (batch or []) if str(b).strip()]
+        current_export = batch_items[0] if batch_items else ""
         current_symbol = _export_symbol_name(current_export)
-        done = [str(d) for d in (done_symbols or []) if str(d) != current_export]
+        current_set = set(batch_items)
+        done = [str(d) for d in (done_symbols or []) if str(d) not in current_set]
         remaining = [str(r) for r in (remaining_symbols or [])]
-        if current_export and current_export not in remaining:
-            remaining.insert(0, current_export)
+        for item in reversed(batch_items):
+            if item not in remaining:
+                remaining.insert(0, item)
         if not remaining and current_export:
             remaining = [current_export]
         done_text = "\n".join(f"  - {d}" for d in done) or "  (none yet)"
         remaining_lines = []
         for item in remaining:
-            mark = "  ← CURRENT SYMBOL — write this one now" if item == current_export else ""
+            mark = "  ← CURRENT SYMBOL — write this one now" if item in current_set else ""
             remaining_lines.append(f"  - {item}{mark}")
         remaining_text = "\n".join(remaining_lines) or "  (none)"
+        batch_text = ", ".join(f"`{_export_symbol_name(b)}`" for b in batch_items) or "`?`"
         feedback_text = f"\nFixes to apply:\n{feedback}\n" if feedback else ""
         files_text = format_file_index(build_file_index(project_files or [], project_type)) or "(none)"
-        prompt = f"""Implement the CURRENT SYMBOL in `{rel}` ({project_type}) — one small piece at a time.
+        prompt = f"""Implement the CURRENT SYMBOL(S) {batch_text} in `{rel}` ({project_type}) — one small piece at a time, complete bodies only.
 
 {contract_text}
 
@@ -3884,7 +4109,7 @@ CURRENT FILE (re-read it carefully before writing — implement only the CURRENT
 {_increment_file_view(rel, current_code, current_symbol)}
 ```
 
-Return ONLY SEARCH/REPLACE blocks replacing the placeholder body of the CURRENT SYMBOL. Do not touch any other symbol."""
+Return ONLY SEARCH/REPLACE blocks replacing the placeholder bodies of the CURRENT SYMBOL(S), each with its COMPLETE working implementation (no empty bodies, no stubs). Do not touch any other symbol."""
         model = self._pick_model(
             is_patch=True, attempt=attempt,
             estimated_lines=len(current_code.splitlines()),
@@ -3892,6 +4117,9 @@ Return ONLY SEARCH/REPLACE blocks replacing the placeholder body of the CURRENT 
         )
         raw = self.generate(QWEN_INCREMENT_SYSTEM, prompt, on_token, cancel,
                             model=model, **self._mode_kwargs(True, model=model))
+        refusal = refusal_problem(raw)
+        if refusal:
+            raise ModelRefusalError(f"{self._label(model)}: {refusal}")
         if self.last_looped or self.last_truncated:
             raise AgentError(f"Increment {self._label(model)} trunchiat sau intrat în buclă repetitivă.")
         if self.last_empty:
@@ -3943,6 +4171,9 @@ Return ONLY SEARCH/REPLACE blocks replacing the <!-- SECTION: <id> --> marker + 
         )
         raw = self.generate(QWEN_XML_INCREMENT_SYSTEM, prompt, on_token, cancel,
                             model=model, **self._mode_kwargs(True, model=model))
+        refusal = refusal_problem(raw)
+        if refusal:
+            raise ModelRefusalError(f"{self._label(model)}: {refusal}")
         if self.last_looped or self.last_truncated:
             raise AgentError(f"Secțiune XML {self._label(model)} trunchiată sau intrată în buclă repetitivă.")
         if self.last_empty:
@@ -3996,6 +4227,9 @@ Return ONLY SEARCH/REPLACE blocks fixing the listed errors."""
         )
         raw = self.generate(QWEN_GRADLE_FIX_SYSTEM, prompt, on_token, cancel,
                             model=model, **self._mode_kwargs(True, model=model))
+        refusal = refusal_problem(raw)
+        if refusal:
+            raise ModelRefusalError(f"{self._label(model)}: {refusal}")
         if self.last_looped or self.last_truncated:
             raise AgentError(f"Corecția Gradle {self._label(model)} a fost trunchiată sau a intrat în buclă.")
         if self.last_empty:
