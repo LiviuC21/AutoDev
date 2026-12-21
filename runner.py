@@ -657,6 +657,126 @@ ANDROID_CONFIG_FILES = (
 )
 
 
+def _android_source_files(base: Path) -> list[Path]:
+    """Sursele Kotlin/Java ale modulului app (pentru plasele locale)."""
+    out: list[Path] = []
+    for root in (base / "app" / "src" / "main" / "java",
+                 base / "app" / "src" / "main" / "kotlin"):
+        if not root.is_dir():
+            continue
+        for dirpath, dirs, files in os.walk(root):
+            dirs[:] = sorted(d for d in dirs if d not in IGNORED_DIRS)
+            for name in sorted(files):
+                if Path(name).suffix.lower() in (".kt", ".java"):
+                    out.append(Path(dirpath, name))
+    return out
+
+
+def _camel_from_id(view_id: str) -> str:
+    """Id de layout `full_play_pause` -> proprietate de binding `fullPlayPause`."""
+    parts = view_id.split("_")
+    return parts[0] + "".join(p[:1].upper() + p[1:] for p in parts[1:])
+
+
+def viewbinding_problems(project_dir: str | Path) -> list[str]:
+    """ViewBinding folosit fără activare / include fără id (PR #35).
+
+    Cazul real (WizMusic, 2026-12-21, commit 3074025): MainActivity a fost
+    rescris pe `ActivityMainBinding`, dar app/build.gradle.kts nu avea
+    `viewBinding = true` — clasa de binding nu se genera și ~25 de
+    referințe `binding.*` cădeau în cascadă la compileDebugKotlin.
+    Al doilea strat: `<include>` fără `android:id` — view-urile din
+    layout-ul inclus nu sunt accesibile prin binding nici după activare.
+    Ambele se prind determinist, înainte de Gradle."""
+    base = Path(project_dir)
+    gradle_path = base / "app" / "build.gradle.kts"
+    gradle_groovy = base / "app" / "build.gradle"
+    if not gradle_path.is_file() and not gradle_groovy.is_file():
+        return []
+    gradle_rel = "app/build.gradle.kts" if gradle_path.is_file() else "app/build.gradle"
+    gradle_text = (gradle_path if gradle_path.is_file() else gradle_groovy).read_text(
+        encoding="utf-8", errors="replace")
+    viewbinding_on = bool(re.search(
+        r"viewBinding\s*(?:=\s*true|true\b)", gradle_text))
+
+    sources: dict[str, str] = {}
+    for path in _android_source_files(base):
+        try:
+            if path.stat().st_size > 2_000_000:
+                continue
+            sources[path.relative_to(base).as_posix()] = path.read_text(
+                encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+    binding_users = [
+        rel for rel, text in sorted(sources.items())
+        if re.search(r"\.databinding\.\w*Binding\b", text)
+        or re.search(r"\b\w+Binding\.inflate\s*\(", text)
+    ]
+    problems: list[str] = []
+    if binding_users and not viewbinding_on:
+        problems.append(
+            "ViewBinding folosit fără activare: "
+            + ", ".join(binding_users)
+            + f" folosește clase *Binding, dar {gradle_rel} nu conține "
+            "buildFeatures { viewBinding = true } — clasa de binding nu "
+            "se generează și toate referințele binding.* pică la "
+            f"compilare. Adaugă în blocul android din {gradle_rel}: "
+            "buildFeatures { viewBinding = true } (Groovy: "
+            "buildFeatures { viewBinding true })."
+        )
+    if not binding_users:
+        return problems
+
+    # Include-uri fără id: view-urile incluse nu sunt accesibile prin
+    # binding. Semnalăm doar când codul chiar accesează binding.<view>
+    # pentru un id care trăiește doar într-un include fără id.
+    layout_dir = base / "app" / "src" / "main" / "res" / "layout"
+    if not layout_dir.is_dir():
+        return problems
+    layouts: dict[str, str] = {}
+    for path in sorted(layout_dir.glob("*.xml")):
+        try:
+            layouts[path.name] = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+
+    def layout_ids(text: str) -> set[str]:
+        return set(re.findall(r'android:id\s*=\s*"@\+?id/(\w+)"', text))
+
+    for layout_name, layout_text in sorted(layouts.items()):
+        for m in re.finditer(r"<include\b([^>]*?)/?>", layout_text, re.S):
+            attrs = m.group(1)
+            inc = re.search(r'layout\s*=\s*"@layout/(\w+)"', attrs)
+            if not inc or re.search(r'android:id\s*=\s*"@\+?id/\w+"', attrs):
+                continue
+            included_name = inc.group(1) + ".xml"
+            included_text = layouts.get(included_name, "")
+            if not included_text:
+                continue
+            own_ids = layout_ids(layout_text)
+            hidden_ids = layout_ids(included_text) - own_ids
+            accessed = []
+            for rel in binding_users:
+                for view_id in sorted(hidden_ids):
+                    camel = _camel_from_id(view_id)
+                    if re.search(rf"\bbinding\.{re.escape(camel)}\b",
+                                 sources[rel]):
+                        accessed.append(f"binding.{camel} ({rel})")
+            if accessed:
+                layout_rel = (layout_dir / layout_name).relative_to(base).as_posix()
+                problems.append(
+                    f"<include> fără android:id în {layout_rel} "
+                    f"(include @layout/{inc.group(1)}): view-urile incluse "
+                    "nu sunt accesibile prin binding, dar codul accesează "
+                    + ", ".join(accessed[:4])
+                    + ". Dă include-ului un android:id (ex. "
+                    f"android:id=\"@+id/{inc.group(1)}_root\") și accesează "
+                    f"view-urile prin binding.{_camel_from_id(inc.group(1) + '_root')}.<view>."
+                )
+    return problems
+
+
 def android_local_config_problems(project_dir: str | Path) -> list[str]:
     """Plasă locală Android: capcane de configurare prinse înainte de Gradle.
 
@@ -664,7 +784,10 @@ def android_local_config_problems(project_dir: str | Path) -> list[str]:
     pentru că gradle.properties nu avea android.useAndroidX=true, deși proiectul
     folosea appcompat/material — o rundă de build arsă pentru o linie lipsă.
     Aici o semnalăm local, cu linia exactă de adăugat, ca bucla de reparare
-    să o repare fără să pornească Gradle."""
+    să o repare fără să pornească Gradle.
+
+    PR #35 adaugă ViewBinding folosit fără activare și include-urile fără
+    id accesate prin binding (cazul WizMusic 2026-12-21)."""
     base = Path(project_dir)
     if not (base / "app" / "build.gradle.kts").is_file() and not (base / "app" / "build.gradle").is_file():
         return []
@@ -685,6 +808,7 @@ def android_local_config_problems(project_dir: str | Path) -> list[str]:
                 "Gradle pică la checkDebugAarMetadata. Adaugă linia "
                 "android.useAndroidX=true în gradle.properties."
             )
+    problems.extend(viewbinding_problems(base))
     return problems
 
 
