@@ -38,8 +38,8 @@ from PyQt6.QtWidgets import (
 )
 
 from agents import (
-    AgentError, GeminiArchitect, IdenticalCodeError, PatchError, QwenWorker,
-    apply_patches, build_file_index, extract_code, format_contract_compact,
+    AgentError, GeminiArchitect, IdenticalCodeError, ModelRefusalError, PatchError, QwenWorker,
+    apply_patches, build_file_index, empty_function_bodies, extract_code, format_contract_compact,
     collapsed_candidate_problem, inject_android_constraints, list_ollama_models,
     escalation_json_content, normalize_android_spec, parse_escalation_response,
     diff_marker_problem, layout_overlap_problems, resolve_need_request,
@@ -48,6 +48,7 @@ from agents import (
 )
 from agents import ANDROID_STAGE_NAMES, classify_android_stages, order_steps_by_stage
 from agents import dishonest_download_problem
+from agents import _function_bodies, dedupe_requirements
 from config import (
     CONTEXT_CHAR_BUDGET, GEMINI_MODELS, IGNORED_DIRS, MAX_ATTEMPTS, PROJECT_TYPES,
     Cancelled, Settings, list_project_files, safe_join,
@@ -445,14 +446,119 @@ def _plan_increment_batches(contract: Optional[dict]) -> list[list[str]]:
 _DEF_START_RE = re.compile(r"^\s*(?:async\s+)?(?:def|class|fun|function|interface|struct)\s+(\w+)")
 
 
+def _stub_symbol_names(rel: str, code: str) -> set[str]:
+    """Numele simbolurilor cu corp gol sau placeholder, judecate pe corpul întreg.
+
+    Două semne: corpul gol (fără instrucțiuni după curățarea comentariilor —
+    cazul MainActivity 2026-12-21, unde metodele goale au trecut validarea)
+    și marcajele placeholder (TODO/pass/...) în fereastra corpului. Fereastra
+    se oprește la următoarea definiție, ca markerul vecinului să nu marcheze
+    fals simbolul curent."""
+    names = {name for name, _line in empty_function_bodies(code, rel)}
+    lines = code.splitlines()
+    for idx, line in enumerate(lines):
+        m = _DEF_START_RE.match(line)
+        if not m:
+            continue
+        symbol = m.group(1)
+        window_lines = [line]
+        for follow in lines[idx + 1:idx + 6]:
+            fm = _DEF_START_RE.match(follow)
+            if fm and fm.group(1) != symbol:
+                break
+            window_lines.append(follow)
+        window = "\n".join(window_lines)
+        if (any(marker in window for marker in _STUB_MARKERS)
+                or re.search(r"^\s*pass\s*$", window, re.M)
+                or re.search(r"^\s*\.\.\.\s*$", window, re.M)):
+            names.add(symbol)
+    return names
+
+
+def _class_spans(rel: str, code: str) -> list[tuple[str, int, int]]:
+    """Intervalele (nume, linie_start, linie_final) ale claselor definite în fișier.
+
+    Folosit ca metodele stub să fie atribuite clasei lor, nu întregului
+    fișier: o funcție stub de nivel superior nu face stub o clasă vecină
+    deja implementată (cazul models.py din PR #4)."""
+    lines = (code or "").splitlines()
+    spans: list[tuple[str, int, int]] = []
+    if Path(rel).suffix.lower() == ".py":
+        for idx, line in enumerate(lines):
+            m = re.match(r"^(\s*)class\s+(\w+)", line)
+            if not m:
+                continue
+            base_indent = len(m.group(1))
+            end = len(lines)
+            for j in range(idx + 1, len(lines)):
+                if lines[j].strip() and (len(lines[j]) - len(lines[j].lstrip(" "))) <= base_indent:
+                    end = j
+                    break
+            spans.append((m.group(2), idx + 1, end))
+        return spans
+    for idx, line in enumerate(lines):
+        m = re.search(r"\b(?:class|interface|object|struct|enum)\s+(\w+)", line)
+        if not m:
+            continue
+        brace_at = None
+        for k in range(idx, min(idx + 6, len(lines))):
+            if "{" in lines[k]:
+                brace_at = k
+                break
+        if brace_at is None:
+            spans.append((m.group(1), idx + 1, idx + 1))
+            continue
+        depth = 0
+        end = len(lines)
+        for j in range(brace_at, len(lines)):
+            depth += lines[j].count("{") - lines[j].count("}")
+            if depth <= 0:
+                end = j + 1
+                break
+        spans.append((m.group(1), idx + 1, end))
+    return spans
+
+
+def _member_stubs_in_class(rel: str, code: str, class_name: str) -> list[str]:
+    """Metodele stub definite în interiorul clasei numite (nu oriunde în fișier)."""
+    spans = [(s, e) for name, s, e in _class_spans(rel, code) if name == class_name]
+    if not spans:
+        return []
+    stubs = _stub_symbol_names(rel, code)
+    members: list[str] = []
+    for name, _body, line_no in _function_bodies(code, rel):
+        if name == class_name or name not in stubs:
+            continue
+        if any(s <= line_no <= e for s, e in spans) and name not in members:
+            members.append(name)
+    return members
+
+
+def _remaining_member_stubs(rel: str, code: str, contract: Optional[dict]) -> list[str]:
+    """Metodele definite în fișier dar încă stub (corp gol/placeholder), în ordinea din fișier.
+
+    Exporturile de clasă (ex. `class MainActivity`) ascund metodele: clasa
+    există, dar metodele ei pot fi goale. Sweep-ul de completitudine le
+    țintește pe nume, ca fiecare să primească incrementul ei."""
+    if _is_android_layout(rel):
+        return []
+    stubs = _stub_symbol_names(rel, code)
+    members: list[str] = []
+    for name, _body, _line in _function_bodies(code, rel):
+        if name in stubs and name not in members:
+            members.append(name)
+    return members
+
+
 def _find_remaining_stubs(rel: str, code: str, contract: Optional[dict],
                           step: Optional[dict] = None) -> list[str]:
     """Exporturile încă neimplementate: simbol lipsă sau corp placeholder (TODO/pass gol).
 
     Pentru layout-uri XML: ID-urile cerute al căror marcaj <!-- SECTION: id --> e
-    încă prezent sau care lipsesc din cod. Pentru cod: fereastra de inspecție se
-    oprește la următoarea definiție, ca markerul placeholder al funcției vecine să
-    nu marcheze fals simbolul curent ca stub."""
+    încă prezent sau care lipsesc din cod. Pentru cod: corpul se judecă întreg
+    (gol = stub, PR #32), iar un export de clasă e stub dacă oricare dintre
+    metodele definite în interiorul clasei respective are corpul gol — clasa
+    există, dar e un schelet. O funcție stub din afara clasei nu o marchează."""
     if _is_android_layout(rel):
         remaining_xml: list[str] = []
         for view_id in _xml_required_ids(step, contract):
@@ -462,27 +568,183 @@ def _find_remaining_stubs(rel: str, code: str, contract: Optional[dict],
                 remaining_xml.append(view_id)
         return remaining_xml
     remaining: list[str] = []
-    lines = code.splitlines()
+    stub_names = _stub_symbol_names(rel, code)
+    defined = _defined_symbol_names(rel, code)
     exports = list((contract or {}).get("exports") or [])
     for export in exports:
         symbol = _symbol_name_from_export(str(export))
-        for idx, line in enumerate(lines):
-            if re.search(rf"\b{re.escape(symbol)}\b", line):
-                window_lines = [line]
-                for follow in lines[idx + 1:idx + 6]:
-                    m = _DEF_START_RE.match(follow)
-                    if m and m.group(1) != symbol:
-                        break
-                    window_lines.append(follow)
-                window = "\n".join(window_lines)
-                if (any(marker in window for marker in _STUB_MARKERS)
-                        or re.search(r"^\s*pass\s*$", window, re.M)
-                        or re.search(r"^\s*\.\.\.\s*$", window, re.M)):
-                    remaining.append(str(export))
-                break
-        else:
+        if symbol not in defined:
+            remaining.append(str(export))
+        elif symbol in stub_names:
+            remaining.append(str(export))
+        elif re.search(r"\b(?:class|interface|object|struct)\b", str(export)) \
+                and _member_stubs_in_class(rel, code, symbol):
+            # Export de clasă cu metode goale în interiorul ei: clasa e un schelet.
             remaining.append(str(export))
     return remaining
+
+
+def _dedupe_requirement_text(text: str) -> tuple[str, int]:
+    """Scoate liniile R# duplicate dintr-un text de sarcină; restul rămâne intact.
+
+    Sarcina unui fișier de legătură adună cerințe din contract + audit +
+    plase, iar aceleași cerințe apar de două ori cu formulări ușor diferite
+    (R1≈R10, R2≈R11...). Liniile non-R (blocuri de reparație, precizări)
+    nu se ating. Întoarce (text_curățat, câte_duplicate_scoase)."""
+    lines = str(text or "").splitlines()
+    req_items: list[dict] = []
+    positions: list[int] = []
+    for i, line in enumerate(lines):
+        m = re.match(r"\s*(R\d+)\s*[:.\-]\s*(.+)$", line)
+        if m:
+            req_items.append({"id": m.group(1), "desc": m.group(2).strip()})
+            positions.append(i)
+    if len(req_items) < 2:
+        return text, 0
+    kept, removed = dedupe_requirements(req_items)
+    if not removed:
+        return text, 0
+    kept_descs = [k["desc"] for k in kept]
+    out: list[str] = []
+    kept_idx = 0
+    seen_positions = set(positions)
+    for i, line in enumerate(lines):
+        if i not in seen_positions:
+            out.append(line)
+            continue
+        desc = req_items[positions.index(i)]["desc"]
+        if kept_idx < len(kept_descs) and desc == kept_descs[kept_idx]:
+            out.append(f"R{kept_idx + 1}: {desc}")
+            kept_idx += 1
+        # linia duplicat dispare
+    return "\n".join(out), removed
+
+
+_REQ_CLUSTERS = (
+    ("cautare", ("search", "caut", "performsearch", "filter", "magnifier", "lupă", "lupa", "query")),
+    ("player", ("play", "pause", "resume", "next", "prev", "seek", "player", "playlist", "rewind", "forward", "redare")),
+    ("descarcare", ("download", "descărc", "descarc")),
+    ("taburi", ("tab", "section", "visibility", "naviga", "secțiun", "sectiun")),
+    ("biblioteca", ("library", "delete", "remove", "bibliotec", "șterg", "sterg")),
+    ("motor", ("update", "engine", "motor", "actualiz")),
+)
+
+
+def _requirement_groups(reqs: list[dict], max_group: int = 3) -> list[list[dict]]:
+    """Grupează cerințele în grupuri mici înrudite (căutare/player/descărcare/...).
+
+    Ordinea primei apariții se păstrează; un grup are maxim `max_group`
+    cerințe. Cerințele fără cluster cunoscut formează grupuri proprii."""
+    groups: list[list[dict]] = []
+    by_cluster: dict[str, list[dict]] = {}
+    for req in reqs or []:
+        desc = str((req or {}).get("desc", "")).lower()
+        cluster = None
+        for name, keys in _REQ_CLUSTERS:
+            if any(k in desc for k in keys):
+                cluster = name
+                break
+        if cluster is None:
+            groups.append([req])
+            continue
+        bucket = by_cluster.get(cluster)
+        if bucket is None or len(bucket) >= max_group:
+            bucket = []
+            by_cluster[cluster] = bucket
+            groups.append(bucket)
+        bucket.append(req)
+    return [g for g in groups if g]
+
+
+def _requirement_satisfied(rel: str, desc: str, code: str) -> tuple[bool, str]:
+    """Cerința e îndeplinită în cod? (verificare locală, deterministă)
+
+    Semne verificate, în ordine: apelul capacității cerute există
+    (`Owner.method(...)` sau `method(` din „Capability: `fun method`"),
+    declanșatorul explicit de căutare (buton/lupă/IME) când cerința îl
+    cere, altfel apelurile numite în cerință apar ca apeluri în cod.
+    Fără semn extractabil: (False, motiv) — apelantul decide pe baza
+    patch-ului aplicat + sintaxei, jurnalizat cinstit."""
+    text = str(desc or "")
+    scrubbed = re.sub(r"//[^\n]*|/\*[\s\S]*?\*/", "", code or "")
+    cap = re.search(r"Capability:\s*`[^`]*?\b(\w+)\s*\(", text)
+    if cap:
+        method = cap.group(1)
+        # Apelul trebuie să existe în afara definiției metodei însăși.
+        calls = [m for m in re.finditer(rf"\b{re.escape(method)}\s*\(", scrubbed)
+                 if not re.search(rf"\bfun\s+{re.escape(method)}\s*\($", scrubbed[max(0, m.start() - 12):m.start() + len(method) + 1])]
+        if calls:
+            return True, f"{method} legat"
+        return False, f"apelul {method}(...) lipsește încă"
+    owner_call = re.search(r"\b([A-Z]\w*)\.(\w+)\s*\(", text)
+    if owner_call:
+        owner, method = owner_call.group(1), owner_call.group(2)
+        if re.search(rf"\b{re.escape(owner)}\.{re.escape(method)}\s*\(", scrubbed) or \
+                re.search(rf"\b{re.escape(method)}\s*\(", scrubbed):
+            return True, f"{owner}.{method} chemat"
+        return False, f"apelul {owner}.{method}(...) lipsește încă"
+    low = text.lower()
+    if any(k in low for k in ("magnifier", "lupă", "lupa", "search button", "buton de căutare", "ime")):
+        if re.search(r"search_button|btn_search|searchButton|IME_ACTION_SEARCH|imeOptions|ic_menu_search|ic_search", scrubbed):
+            return True, "declanșator explicit de căutare prezent"
+        return False, "declanșatorul explicit de căutare (lupă/IME) lipsește încă"
+    named_calls = re.findall(r"\b([a-z]\w{3,})\s*\(", text)
+    for name in named_calls:
+        if re.search(rf"\b{re.escape(name)}\s*\(", scrubbed):
+            return True, f"{name}(...) prezent"
+    if named_calls:
+        return False, f"apelurile numite în cerință ({', '.join(named_calls[:3])}) lipsesc încă"
+    return False, "niciun semn verificabil local în cerință"
+
+
+def _req_mode_applicable(step: dict, contract: Optional[dict], previously_refused: bool) -> bool:
+    """Modul cerință cu cerință: fișiere de legătură, sarcini mari sau refuz anterior."""
+    if previously_refused:
+        return True
+    if step.get("stage") == 5:
+        return True
+    reqs = (contract or {}).get("requirements") or []
+    if len(reqs) > 8:
+        return True
+    r_lines = re.findall(r"(?m)^\s*R\d+\s*[:.\-]", str(step.get("requirements") or ""))
+    return len(r_lines) > 8
+
+
+def _plan_member_batches(rel: str, skeleton_code: str, contract: Optional[dict],
+                         stage: Optional[int] = None) -> list[list[str]]:
+    """Loturi de increment din metodele scheletului, nu doar din exporturile contractului.
+
+    Cazul real (MainActivity, etapa 5): contractul exportă o singură clasă,
+    deci planul vechi dădea UN increment pentru toată clasa — o piesă prea
+    mare pentru un apel. Scheletul numește metodele; fiecare metodă stub
+    din interiorul unei clase exportate (și care nu e ea însăși export)
+    devine simbol de increment, în ordinea din schelet. Funcțiile de nivel
+    superior care sunt exporturi rămân pe planul din contract (PR #4:
+    un simbol per increment, în ordinea contractului). La fișierele de
+    legătură (etapa 5) loturile au maxim 3 simboluri; în rest, câte unul
+    (designul lui Liviu: o funcție, terminată, recitită, următoarea)."""
+    if _is_android_layout(rel):
+        return []
+    exports = [str(e) for e in ((contract or {}).get("exports") or [])]
+    export_symbols = {_symbol_name_from_export(e) for e in exports}
+    class_export_symbols = {
+        _symbol_name_from_export(e) for e in exports
+        if re.search(r"\b(?:class|interface|object|struct)\b", e)
+    }
+    class_spans = [(s, e) for name, s, e in _class_spans(rel, skeleton_code)
+                   if name in class_export_symbols]
+    stubs = _stub_symbol_names(rel, skeleton_code)
+    todo: list[str] = []
+    for name, _body, line_no in _function_bodies(skeleton_code, rel):
+        if name in todo or name not in stubs or name in export_symbols:
+            continue
+        if class_export_symbols and not any(s <= line_no <= e for s, e in class_spans):
+            continue
+        todo.append(name)
+    if not todo:
+        return []
+    size = 3 if stage == 5 else 1
+    return [todo[i:i + size] for i in range(0, len(todo), size)]
 
 
 def _defined_symbol_names(rel: str, code: str) -> set[str]:
@@ -1040,18 +1302,11 @@ def _net_task_contract(project_dir: str, rel: str, description: str,
     if isinstance(existing, dict) and existing:
         contract = dict(existing)
         reqs = [dict(r) for r in contract.get("requirements") or [] if isinstance(r, dict)]
-        seen_descs = {str(r.get("desc", "")).strip() for r in reqs}
-        max_r = 0
-        for r in reqs:
-            m = re.fullmatch(r"R(\d+)", str(r.get("id", "")).strip().upper())
-            if m:
-                max_r = max(max_r, int(m.group(1)))
         for desc in req_descs:
-            if desc.strip() in seen_descs:
-                continue
-            max_r += 1
-            reqs.append({"id": f"R{max_r}", "desc": desc})
-            seen_descs.add(desc.strip())
+            reqs.append({"id": "", "desc": desc})
+        # Deduplicare pe similaritate (PR #32): cerințele de legare aproape
+        # identice cu cele din contract nu umflă sarcina a doua oară.
+        reqs, _removed = dedupe_requirements(reqs)
         contract["requirements"] = reqs
         deps = list(contract.get("depends_on") or [])
         for d in depends_on:
@@ -1289,17 +1544,36 @@ def _functional_net_tasks(project_dir: str, project_type: str,
 
 def _increment_progress(rel: str, code: str, contract: Optional[dict],
                         current_export: str) -> tuple[list[str], list[str]]:
-    """(gata, rămas) din contract, pe starea reală a fișierului curent.
+    """(gata, rămas) din contract + metodele fișierului, pe starea reală a codului.
 
-    „Gata" = export definit și fără corp placeholder; „rămas" = lipsă sau stub,
-    în ordinea contractului. Simbolul curent e mereu în „rămas" (se scrie acum)."""
+    „Gata" = export definit și fără corp placeholder, plus metodele deja
+    implementate; „rămas" = exporturi lipsă/stub și metodele cu corp gol,
+    în ordinea contractului, apoi ordinea din fișier. Simbolul curent e
+    mereu în „rămas" (se scrie acum). Metodele contează pentru că un
+    export de clasă poate fi „prezent" cu toate metodele goale (PR #32)."""
     exports = [str(e) for e in ((contract or {}).get("exports") or [])]
+    member_stubs = _remaining_member_stubs(rel, code, contract)
+    implemented_members = [
+        name for name, _body, _line in _function_bodies(code, rel)
+        if name not in member_stubs
+    ]
     if not exports:
-        return [], [str(current_export)] if current_export else []
+        remaining = list(member_stubs)
+        if current_export and str(current_export) not in remaining:
+            remaining = [str(current_export)] + remaining
+        done = [m for m in implemented_members if m != str(current_export)]
+        return done, remaining
     stubs = set(_find_remaining_stubs(rel, code, contract))
     missing = set(_missing_exports(rel, code, contract))
     done = [e for e in exports if e not in stubs and e not in missing]
     remaining = [e for e in exports if e in stubs or e in missing]
+    export_symbols = {_symbol_name_from_export(e) for e in exports}
+    for member in member_stubs:
+        if member not in export_symbols and member not in remaining:
+            remaining.append(member)
+    for member in implemented_members:
+        if member not in export_symbols and member not in done and member != str(current_export):
+            done.append(member)
     if current_export and str(current_export) not in remaining:
         remaining = [str(current_export)] + remaining
         done = [e for e in done if e != str(current_export)]
@@ -1558,6 +1832,26 @@ def _extract_signatures(rel: str, text: str) -> list[str]:
         ids = _SIG_XML_ID_RE.findall(text) or _SIG_XML_ANY_ID_RE.findall(text)
         return [f"ids: {', '.join(ids[:30])}"] if ids else []
     return []
+
+
+def _summarize_signatures(rel: str, text: str, max_sigs: int = 20) -> str:
+    """Semnăturile reale rezumate ale unui vecin: clase + metode publice, fără corpuri.
+
+    Pentru contextul fișierului de legătură (PR #32): modelul local citește
+    semnăturile adevărate (nume, parametri, tipuri de întoarcere) în câteva
+    linii, nu fișierul întreg. Metodele private sunt omise — legătura nu le
+    poate chema oricum."""
+    sigs = _extract_signatures(rel, text)
+    kept: list[str] = []
+    for sig in sigs:
+        if re.search(r"\bprivate\b", sig):
+            continue
+        kept.append(sig)
+        if len(kept) >= max_sigs:
+            break
+    if not kept:
+        return ""
+    return "[signatures]\n" + "\n".join(kept)
 
 
 def build_project_map(project_dir: str, exclude: Optional[set[str]] = None, budget: int = 5000) -> str:
@@ -1863,6 +2157,10 @@ class PipelineWorker(QThread):
         )
         self._buffer: list[str] = []
         self._last_flush = 0.0
+        # PR #32 — fișierele refuzate de modelul local în rularea curentă:
+        # runda următoare nu le mai dă sarcina întreagă identică, ci o
+        # ușurează (cerință cu cerință) sau escaladează direct.
+        self._refused_files: set[str] = set()
         # PR #27 — starea live pentru telecomandă: o singură sursă de adevăr,
         # citită de interfață la fiecare sincronizare API. Telefonul distinge
         # generarea de audit și verificarea finală de Gradle, cu etapă, pas,
@@ -2089,6 +2387,100 @@ class PipelineWorker(QThread):
                 break
         return context
 
+    def _refused_file_set(self) -> set[str]:
+        """Setul fișierelor refuzate în rularea curentă, din starea workerului.
+
+        Citește din __dict__ (nu prin getattr): workerii creați fără
+        __init__ în teste nu au atributul, iar setul se creează la nevoie."""
+        refused = self.__dict__.get("_refused_files")
+        if isinstance(refused, set):
+            return refused
+        refused = set(refused) if isinstance(refused, (list, tuple)) else set()
+        self._refused_files = refused
+        return refused
+
+    def _scaffold_was_refused(self) -> bool:
+        """Asamblarea incrementală curentă s-a oprit la un refuz al modelului?"""
+        return self.__dict__.get("_scaffold_refused", False) is True
+
+    def _call_incremental_scaffold(self, step: dict, contract: Optional[dict],
+                                   pmap: str,
+                                   context_override: Optional[dict[str, str]] = None) -> Optional[str]:
+        """Apelează asamblarea incrementală; contextul de legătură e opțional."""
+        if context_override is None:
+            return self._run_incremental_scaffold(step, contract, pmap)
+        try:
+            return self._run_incremental_scaffold(
+                step, contract, pmap, context_override=context_override)
+        except TypeError:
+            return self._run_incremental_scaffold(step, contract, pmap)
+
+    def _note_refusal(self, rel: str) -> None:
+        """Notează refuzul modelului local pentru fișier, în starea rulării (PR #32).
+
+        Runda următoare de reparație pentru același fișier nu mai primește
+        sarcina întreagă identică: pornește ușurată (cerință cu cerință)
+        sau direct cu escaladare."""
+        self._refused_file_set().add(rel)
+
+    def _glue_context_for(self, rel: str, neighbors: list[str], probe_text: str = "",
+                          requirements_text: str = "") -> dict[str, str]:
+        """Context ușor de citit pentru fișierul de legătură (etapa 5, PR #32).
+
+        Vecinii numiți de cerințe/contract (direct) intră întregi, dacă încap;
+        vecinii folosiți în codul curent intră cu semnăturile reale rezumate
+        (clase + metode publice, fără corpuri); vecinii nefolosiți sunt omiși
+        (rămân disponibili prin NEED_FILE). Promptul rămâne scurt și lizibil
+        pentru modelul local, fără pierderea adevărului între fișiere:
+        semnăturile reale bat contractul (PR #18). Jurnalul numește fiecare
+        vecin și motivul pentru care a intrat sau a fost omis."""
+        req_text = requirements_text or ""
+        context: dict[str, str] = {}
+        budget_left = CONTEXT_CHAR_BUDGET
+        included_full: list[str] = []
+        included_sigs: list[str] = []
+        omitted: list[str] = []
+        for dep in neighbors or []:
+            if not dep or dep == rel or Path(dep).suffix.lower() not in TEXT_SUFFIXES:
+                continue
+            try:
+                path = safe_join(self.project_dir, dep)
+                if not path.is_file():
+                    continue
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                continue
+            names = {Path(dep).stem}
+            for sig in _extract_signatures(dep, text):
+                m = re.search(r"(?:class|interface|object|struct|enum)\s+(\w+)", sig)
+                if m:
+                    names.add(m.group(1))
+            direct = any(re.search(rf"\b{re.escape(n)}\b", req_text) for n in names if n)
+            used = any(re.search(rf"\b{re.escape(n)}\b", probe_text or "") for n in names if n)
+            if direct and len(text) <= 6000 and len(text) <= budget_left:
+                context[dep] = text
+                budget_left -= len(text)
+                included_full.append(dep)
+            elif direct or used:
+                block = _summarize_signatures(dep, text)
+                if block:
+                    context[dep] = block[: max(400, min(2500, budget_left))]
+                    budget_left -= len(context[dep])
+                    included_sigs.append(dep)
+                else:
+                    omitted.append(dep)
+            else:
+                omitted.append(dep)
+            if budget_left <= 400:
+                break
+        self.agent_log.emit(
+            f"🧩 Context de legătură pentru {rel}: "
+            f"{len(included_full)} vecini întregi (ceruți de cerințe: {', '.join(included_full) or '—'}), "
+            f"{len(included_sigs)} cu semnături rezumate ({', '.join(included_sigs) or '—'}), "
+            f"{len(omitted)} omiși (nefolosiți; disponibili prin NEED_FILE: {', '.join(omitted) or '—'}).",
+            "info")
+        return context
+
     def _read_requested_file(self, request: str) -> Optional[str]:
         """NEED_FILE: cifră (`3`), cifră:Simbol, cale sau cale:Simbol — rezolvate prin harta numerotată."""
         resolved = resolve_need_request(request, self._index_paths())
@@ -2139,7 +2531,8 @@ class PipelineWorker(QThread):
 
     # ----- generare incrementală (Faza 3): schelet -> loturi -> asamblare -- #
     def _run_incremental_scaffold(self, step: dict, contract: Optional[dict],
-                                  pmap: str) -> Optional[str]:
+                                  pmap: str,
+                                  context_override: Optional[dict[str, str]] = None) -> Optional[str]:
         """Asamblează un fișier mare în pași mici: schelet verificat, apoi câte un simbol.
 
         Cod: fiecare increment recitește fișierul, scrie o singură piesă și e verificat
@@ -2152,6 +2545,7 @@ class PipelineWorker(QThread):
         target = safe_join(self.project_dir, rel)
         deps = step.get("depends_on", [])
         is_xml = _is_android_layout(rel)
+        self._scaffold_refused = False
         self.agent_log.emit(
             f"🧩 Generare incrementală pentru {rel}: schelet + "
             f"{'secțiuni XML' if is_xml else 'loturi de simboluri'}…", "task")
@@ -2172,11 +2566,20 @@ class PipelineWorker(QThread):
             code = self.qwen.write_skeleton(
                 rel, step["description"], skeleton_requirements, self.project_type,
                 project_files=self._index_paths(),
-                context=self._context_for(rel, deps, probe_text=""),
+                context=context_override if context_override is not None else self._context_for(rel, deps, probe_text=""),
                 project_map=pmap, contract=contract,
                 on_need_file=self._read_requested_file, on_ask_gemini=_ask,
                 on_token=self._on_token, cancel=self.cancel,
             )
+        except ModelRefusalError as exc:
+            self._flush()
+            self._scaffold_refused = True
+            self._note_refusal(rel)
+            self.agent_log.emit(
+                f"⛔ Modelul local a refuzat scheletul pentru {rel} — escaladez direct "
+                "la Gemini, fără arderea încercărilor.", "warn")
+            self.console.emit(f"⛔ Refuz al modelului local la scheletul {rel}: {exc}")
+            return None
         except AgentError as exc:
             self._flush()
             self.console.emit(f"⚠ Scheletul pentru {rel} a eșuat ({exc}); trec la generarea normală.")
@@ -2184,7 +2587,9 @@ class PipelineWorker(QThread):
         self._flush()
         self.code_set.emit(f"{rel} — schelet", code)
 
-        prob = sanity_problem(code, rel)
+        # Scheletul are voie să aibă placeholder-e (le înlocuiesc incrementurile);
+        # verificarea normală, fără scutire, judecă asamblarea finală.
+        prob = sanity_problem(code, rel, allow_placeholders=True)
         if prob:
             self.console.emit(f"⚠ Schelet respins la sanity check: {prob}")
             return None
@@ -2205,7 +2610,7 @@ class PipelineWorker(QThread):
                 code = self.qwen.write_file(
                     rel, step["description"], step["requirements"], self.project_type,
                     project_files=self._index_paths(),
-                    context=self._context_for(rel, deps, probe_text=code),
+                    context=context_override if context_override is not None else self._context_for(rel, deps, probe_text=code),
                     project_map=pmap,
                     on_need_file=self._read_requested_file, on_ask_gemini=_ask,
                     previous_code=code,
@@ -2218,12 +2623,21 @@ class PipelineWorker(QThread):
                     attempt=2,  # reparare → modelul principal, nu cel rapid
                     force_full=is_xml,  # scheletul XML se rescrie complet, nu prin patch
                 )
+            except ModelRefusalError as exc:
+                self._flush()
+                self._scaffold_refused = True
+                self._note_refusal(rel)
+                self.agent_log.emit(
+                    f"⛔ Modelul local a refuzat repararea scheletului {rel} — escaladez "
+                    "direct la Gemini, fără arderea încercărilor.", "warn")
+                self.console.emit(f"⛔ Refuz al modelului local la scheletul {rel}: {exc}")
+                return None
             except AgentError as exc:
                 self._flush()
                 self.console.emit(f"⚠ Repararea scheletului {rel} a eșuat ({exc}); trec la generarea normală.")
                 return None
             self._flush()
-            prob = sanity_problem(code, rel)
+            prob = sanity_problem(code, rel, allow_placeholders=True)
             if prob:
                 self.console.emit(f"⚠ Schelet reparat respins la sanity check: {prob}")
                 return None
@@ -2235,9 +2649,21 @@ class PipelineWorker(QThread):
                 self.console.emit(f"⚠ Scheletul {rel} tot nu trece verificarea; trec la generarea normală.")
                 return None
 
-        # Incrementuri: cod = câte UN simbol, cu recitire + verificare de sintaxă după
-        # fiecare (design Liviu); XML = secțiuni de câte 2 ID-uri, verificate ca în PR #3.
-        batches = _plan_xml_batches(step, contract) if is_xml else _plan_increment_batches(contract)
+        # Incrementuri: cod = simboluri din schelet (metodele stub, în ordinea
+        # din schelet; la etapa 5 loturi de maxim 3, altfel câte unul), cu
+        # recitire + verificare de sintaxă după fiecare; XML = secțiuni de
+        # câte 2 ID-uri, verificate ca în PR #3. Planul din exporturile
+        # contractului rămâne rezervă când scheletul nu numește metode.
+        if is_xml:
+            batches = _plan_xml_batches(step, contract)
+        else:
+            batches = _plan_member_batches(rel, code, contract, stage=step.get("stage"))
+            if not batches:
+                batches = _plan_increment_batches(contract)
+            elif step.get("stage") == 5:
+                self.agent_log.emit(
+                    f"🧩 {rel}: fișier de legătură — {sum(len(b) for b in batches)} metode "
+                    f"din schelet, în {len(batches)} loturi de maxim 3 simboluri.", "info")
         steps_done = 0
 
         def _accept_increment(batch: list[str], batch_no: int, new_code: str) -> None:
@@ -2264,12 +2690,21 @@ class PipelineWorker(QThread):
                     new_code = self.qwen.implement_xml_section(
                         rel, batch, code, self.project_type,
                         project_files=self._index_paths(),
-                        context=self._context_for(rel, deps, probe_text=code),
+                        context=context_override if context_override is not None else self._context_for(rel, deps, probe_text=code),
                         project_map=pmap, contract=contract,
                         feedback=batch_feedback,
                         on_token=self._on_token, cancel=self.cancel,
                         attempt=_retry + 1,
                     )
+                except ModelRefusalError as exc:
+                    self._flush()
+                    self._scaffold_refused = True
+                    self._note_refusal(rel)
+                    self.agent_log.emit(
+                        f"⛔ Modelul local a refuzat lotul XML {batch_no} pentru {rel} — "
+                        "escaladez direct la Gemini, fără arderea încercărilor.", "warn")
+                    self.console.emit(f"⛔ Refuz al modelului local la lotul XML {batch_no}: {exc}")
+                    return False
                 except (AgentError, PatchError) as exc:
                     self._flush()
                     self.console.emit(f"⚠ Lotul {batch_no} pentru {rel} a eșuat: {exc}")
@@ -2299,13 +2734,16 @@ class PipelineWorker(QThread):
 
         def _run_code_increment(batch: list[str], batch_no: int,
                                 extra_feedback: Optional[str] = None) -> bool:
-            """Un simbol: recitește fișierul, scrie piesa, verifică sintaxa, restaurează la eșec.
+            """Simbolurile lotului (1–3): recitește fișierul, scrie piesa, verifică, restaurează la eșec.
 
-            Max 3 reîncercări per simbol, fiecare cu feedback punctual (eroarea exactă).
-            Niciodată nu se continuă pe cod stricat: candidatul respins nu rămâne pe disc."""
+            Max 3 reîncercări per lot, fiecare cu feedback punctual (eroarea exactă).
+            Niciodată nu se continuă pe cod stricat: candidatul respins nu rămâne pe disc.
+            După increment, FIECARE simbol al lotului trebuie să existe și să aibă
+            corpul implementat (nu gol, nu placeholder) — altfel lotul e respins."""
             nonlocal code
-            export = str(batch[0]) if batch else ""
-            symbol = _symbol_name_from_export(export) if export else "?"
+            batch_items = [str(b) for b in (batch or []) if str(b).strip()]
+            symbols = [_symbol_name_from_export(b) for b in batch_items]
+            symbol_label = ", ".join(symbols) if symbols else "?"
             batch_feedback = extra_feedback
             for retry in range(3):
                 self._check()
@@ -2317,49 +2755,58 @@ class PipelineWorker(QThread):
                 except OSError:
                     pass
                 code_before = code
-                done, remaining = _increment_progress(rel, code, contract, export)
+                done, remaining = _increment_progress(rel, code, contract, batch_items[0] if batch_items else "")
                 try:
                     new_code = self.qwen.implement_increment(
                         rel, batch, code, self.project_type,
                         project_files=self._index_paths(),
-                        context=self._context_for(rel, deps, probe_text=code),
+                        context=context_override if context_override is not None else self._context_for(rel, deps, probe_text=code),
                         project_map=pmap, contract=contract,
                         feedback=batch_feedback,
                         on_token=self._on_token, cancel=self.cancel,
                         attempt=retry + 1,
                         done_symbols=done, remaining_symbols=remaining,
                     )
+                except ModelRefusalError as exc:
+                    self._flush()
+                    self._scaffold_refused = True
+                    self._note_refusal(rel)
+                    self.agent_log.emit(
+                        f"⛔ Modelul local a refuzat incrementul pentru {symbol_label} ({rel}) — "
+                        "escaladez direct la Gemini, fără arderea încercărilor.", "warn")
+                    self.console.emit(f"⛔ Refuz al modelului local la incrementul {symbol_label}: {exc}")
+                    return False
                 except IdenticalCodeError:
                     self._flush()
                     self.console.emit(
-                        f"⚠ Incrementul pentru {symbol} nu a modificat nimic "
+                        f"⚠ Incrementul pentru {symbol_label} nu a modificat nimic "
                         f"(reîncercare {retry + 1}/3).")
                     batch_feedback = (
-                        f"You did not modify anything. Replace the stub of `{symbol}` "
+                        f"You did not modify anything. Replace the stub of `{symbol_label}` "
                         "with its complete implementation now, using SEARCH/REPLACE blocks."
                     )
                     continue
                 except (AgentError, PatchError) as exc:
                     self._flush()
-                    self.console.emit(f"⚠ Incrementul pentru {symbol} a eșuat: {exc}")
+                    self.console.emit(f"⚠ Incrementul pentru {symbol_label} a eșuat: {exc}")
                     batch_feedback = (
                         f"Previous increment attempt failed: {exc}. "
-                        f"Implement ONLY `{symbol}` now with SEARCH/REPLACE blocks."
+                        f"Implement ONLY `{symbol_label}` now with SEARCH/REPLACE blocks."
                     )
                     continue
                 self._flush()
                 if sanitize_code_output(new_code, rel) == sanitize_code_output(code_before, rel):
                     self.console.emit(
-                        f"⚠ Incrementul pentru {symbol} nu a modificat nimic "
+                        f"⚠ Incrementul pentru {symbol_label} nu a modificat nimic "
                         f"(reîncercare {retry + 1}/3).")
                     batch_feedback = (
-                        f"You did not modify anything. Replace the stub of `{symbol}` "
+                        f"You did not modify anything. Replace the stub of `{symbol_label}` "
                         "with its complete implementation now, using SEARCH/REPLACE blocks."
                     )
                     continue
                 prob = sanity_problem(new_code, rel)
                 if prob:
-                    self.console.emit(f"⚠ Increment respins pentru {symbol}: {prob}")
+                    self.console.emit(f"⚠ Increment respins pentru {symbol_label}: {prob}")
                     batch_feedback = f"Sanity check failed: {prob}"
                     continue
                 # Verificare de sintaxă după fiecare increment: candidatul se scrie,
@@ -2369,37 +2816,34 @@ class PipelineWorker(QThread):
                 if not result.ok:
                     atomic_write_verified(target, code_before)
                     self.console.emit(
-                        f"⚠ Increment respins pentru {symbol}: sintaxă invalidă; "
+                        f"⚠ Increment respins pentru {symbol_label}: sintaxă invalidă; "
                         "am restaurat versiunea anterioară.")
                     batch_feedback = (
                         f"Your increment broke the file syntax:\n{result.as_log(1500)}\n"
-                        f"Fix ONLY `{symbol}`; keep the rest of the file untouched."
+                        f"Fix ONLY `{symbol_label}`; keep the rest of the file untouched."
                     )
                     continue
-                # Simbolul curent trebuie să existe și să nu mai fie stub după increment.
-                still_stub = export in _find_remaining_stubs(rel, new_code, contract, step)
-                still_missing = export in _missing_exports(rel, new_code, contract)
-                if still_stub or still_missing:
+                # Fiecare simbol al lotului trebuie să existe și să nu mai fie stub.
+                defined_after = _defined_symbol_names(rel, new_code)
+                stub_after = _stub_symbol_names(rel, new_code)
+                failing = [s for s in symbols if s not in defined_after or s in stub_after]
+                if failing:
                     atomic_write_verified(target, code_before)
-                    if still_missing:
-                        batch_feedback = (
-                            f"The symbol `{symbol}` is still MISSING from the file. "
-                            "Add it now with a SEARCH/REPLACE patch anchored on a neighboring line."
-                        )
-                    else:
-                        batch_feedback = (
-                            f"The placeholder of `{symbol}` is still there. "
-                            "Replace its stub body with the complete implementation."
-                        )
+                    failing_label = ", ".join(f"`{s}`" for s in failing)
+                    batch_feedback = (
+                        f"The symbol(s) {failing_label} are still missing or still have an "
+                        "empty/placeholder body. Implement the COMPLETE working body now "
+                        "with SEARCH/REPLACE blocks (no empty bodies, no stubs)."
+                    )
                     self.console.emit(
-                        f"⚠ Increment respins pentru {symbol}: "
-                        f"{'simbolul lipsește încă' if still_missing else 'stub-ul a rămas'}; "
+                        f"⚠ Increment respins pentru {symbol_label}: "
+                        f"{failing_label} încă neimplementat(e) (corp gol sau lipsă); "
                         "am restaurat versiunea anterioară.")
                     continue
                 _accept_increment(batch, batch_no, new_code)
                 return True
             self.console.emit(
-                f"⚠ Simbolul {symbol} a eșuat după 3 reîncercări; trec mai departe "
+                f"⚠ Simbolul {symbol_label} a eșuat după 3 reîncercări; trec mai departe "
                 "(sweep-ul de completitudine + review decid).")
             return False
 
@@ -2422,20 +2866,31 @@ class PipelineWorker(QThread):
             self.agent_log.emit(f"🧩 {rel}: asamblare incrementală terminată ({len(code.splitlines())} linii).", "ok")
             return code
 
-        # Cod: câte un simbol pe rând, în ordinea contractului. Un simbol eșuat nu
-        # oprește asamblarea — sweep-ul de completitudine îl reîncearcă țintit.
+        # Cod: loturile din schelet (metode stub, maxim 3 la etapa 5), în
+        # ordinea din schelet. Un lot eșuat nu oprește asamblarea — sweep-ul
+        # de completitudine îl reîncearcă țintit. Un refuz al modelului o
+        # oprește: aceeași sarcină ar primi același refuz (PR #32).
         for batch_no, batch in enumerate(batches, 1):
             steps_done += 1
             self.agent_log.emit(f"🧩 {rel}: simbolul {batch_no}/{len(batches)} ({', '.join(batch)})", "task")
             _run_code_increment(batch, batch_no)
+            if self._scaffold_was_refused():
+                self.agent_log.emit(
+                    f"⚠ {rel}: asamblare oprită la refuzul modelului local; "
+                    "codul parțial merge la escaladarea Gemini.", "warn")
+                return code
 
         # Verificare de completitudine: fiecare export din contract trebuie să existe
-        # efectiv în fișier și să nu fie stub. Lipsurile primesc incrementuri țintite.
+        # efectiv în fișier și să nu fie stub, iar fiecare metodă definită trebuie
+        # să aibă corpul implementat. Lipsurile primesc incrementuri țintite.
         exports_order = [str(e) for e in ((contract or {}).get("exports") or [])]
         for sweep_round in range(3):
             missing = _missing_exports(rel, code, contract)
             stubs = _find_remaining_stubs(rel, code, contract, step)
+            member_stubs = _remaining_member_stubs(rel, code, contract)
+            export_symbols = {_symbol_name_from_export(e) for e in exports_order}
             todo = [e for e in exports_order if e in missing or e in stubs]
+            todo += [m for m in member_stubs if m not in export_symbols]
             if not todo:
                 break
             self.agent_log.emit(
@@ -2451,13 +2906,22 @@ class PipelineWorker(QThread):
                     )
                 if _run_code_increment([export], steps_done, extra_feedback=extra):
                     progressed = True
+                if self._scaffold_was_refused():
+                    self.agent_log.emit(
+                        f"⚠ {rel}: completare oprită la refuzul modelului local; "
+                        "codul parțial merge la escaladarea Gemini.", "warn")
+                    return code
             if not progressed:
                 break
 
         missing = _missing_exports(rel, code, contract)
         stubs = _find_remaining_stubs(rel, code, contract, step)
-        if missing or stubs:
-            incomplete = ", ".join([*missing, *[s for s in stubs if s not in missing]])
+        member_stubs = _remaining_member_stubs(rel, code, contract)
+        if missing or stubs or member_stubs:
+            incomplete_parts = [*missing, *[s for s in stubs if s not in missing]]
+            export_symbols = {_symbol_name_from_export(e) for e in exports_order}
+            incomplete_parts += [m for m in member_stubs if m not in export_symbols]
+            incomplete = ", ".join(incomplete_parts)
             self.agent_log.emit(
                 f"⚠ {rel}: asamblare terminată cu exporturi incomplete ({incomplete}); "
                 "review-ul decide.", "warn")
@@ -2466,6 +2930,183 @@ class PipelineWorker(QThread):
                 f"🧩 {rel}: asamblare incrementală terminată ({len(code.splitlines())} linii), "
                 "toate exporturile prezente.", "ok")
         return code
+
+    # ----- generare/reparație cerință cu cerință (PR #32) ---------------- #
+    def _run_requirement_mode(self, step: dict, contract: Optional[dict], pmap: str,
+                              peer_sigs: str, base_code: str,
+                              glue_context: Optional[dict[str, str]] = None,
+                              previously_refused: bool = False) -> tuple[bool, str, list[str]]:
+        """Lucrează cerință cu cerință pe fișierele grele (etapa 5 / >8 cerințe).
+
+        În loc de o sarcină cu R1–R26 deodată, fiecare grup mic de cerințe
+        înrudite primește doar cerințele lui + vecinii relevanți + starea
+        curentă a fișierului; patch-ul se verifică local (sintaxă + semnul
+        cerinței în cod), progresul se salvează, apoi grupul următor.
+        Bugetul de tokeni se resetează la fiecare grup. O cerință eșuată
+        escaladează singură la Gemini, fără pierderea celor îndeplinite.
+        Întoarce (toate_îndeplinite, cod_final, cerințe_neîndeplinite)."""
+        rel = step["path"]
+        target = safe_join(self.project_dir, rel)
+        architect = self.session.architect
+        reqs = [dict(r) for r in ((contract or {}).get("requirements") or [])
+                if isinstance(r, dict) and str(r.get("desc", "")).strip()]
+        if not reqs:
+            for m in re.finditer(r"(?m)^\s*(R\d+)\s*[:.\-]\s*(.+)$", str(step.get("requirements") or "")):
+                reqs.append({"id": m.group(1), "desc": m.group(2).strip()})
+        if not reqs:
+            return False, base_code, []
+        groups = _requirement_groups(reqs)
+        self.agent_log.emit(
+            f"🧩 {rel}: lucru cerință cu cerință — {len(reqs)} cerințe în {len(groups)} grupuri"
+            + (" (fișier refuzat anterior de modelul local: sarcina întreagă nu se repetă)" if previously_refused else "")
+            + ".", "task")
+        code = base_code
+        atomic_write_verified(target, code)
+        unmet: list[str] = []
+
+        def _group_context(group_text: str) -> dict[str, str]:
+            if glue_context:
+                picked = {k: v for k, v in glue_context.items()
+                          if re.search(rf"\b{re.escape(Path(k).stem)}\b", group_text)}
+                return picked or dict(glue_context)
+            return self._context_for(rel, list(step.get("depends_on") or []), probe_text=code)
+
+        def _verify_group(candidate: str, group: list[dict]) -> tuple[bool, list[str], list[str]]:
+            """(ok, dovezi_per_cerință, motive_neîndeplinite) pentru un candidat."""
+            prob = sanity_problem(candidate, rel)
+            if prob:
+                return False, [], [f"Sanity check failed: {prob}"]
+            atomic_write_verified(target, candidate)
+            result = check_syntax_only(self.project_dir, rel, self.console.emit, self.cancel)
+            if not result.ok:
+                atomic_write_verified(target, code)
+                return False, [], [f"Sintaxă invalidă după patch: {result.as_log(800)}"]
+            changed = sanitize_code_output(candidate, rel) != sanitize_code_output(code, rel)
+            evidences: list[str] = []
+            reasons: list[str] = []
+            for req in group:
+                ok_req, evidence = _requirement_satisfied(rel, str(req.get("desc", "")), candidate)
+                if ok_req:
+                    evidences.append(f"{req.get('id')}: {evidence}")
+                elif evidence.startswith("niciun semn") and changed:
+                    # Fără semn extractabil: patch aplicat + sintaxă OK e
+                    # dovada locală disponibilă, numită cinstit în jurnal.
+                    evidences.append(f"{req.get('id')}: patch aplicat, sintaxă OK")
+                else:
+                    reasons.append(f"{req.get('id')}: {evidence}")
+            if reasons:
+                atomic_write_verified(target, code)
+                return False, evidences, reasons
+            return True, evidences, []
+
+        for group_idx, group in enumerate(groups, 1):
+            self._check()
+            group_text = "\n".join(f"{r['id']}: {r['desc']}" for r in group)
+            group_ids = ", ".join(str(r["id"]) for r in group)
+            self.agent_log.emit(
+                f"🧩 {rel}: grupul {group_idx}/{len(groups)} — cerințele {group_ids}.", "task")
+            group_done = False
+            group_reasons: list[str] = []
+            for try_no in (1, 2):
+                self._check()
+                feedback = (
+                    f"Implement ONLY these requirements in the current file: {group_ids}. "
+                    "Keep everything else unchanged. Write complete working bodies (no empty "
+                    "bodies, no stubs) and call the real neighbor methods named in the "
+                    "requirements.\n" + group_text
+                )
+                if group_reasons:
+                    feedback += "\nPrevious try left these unmet:\n" + "\n".join(f"- {r}" for r in group_reasons)
+                try:
+                    candidate = self.qwen.write_file(
+                        rel, step["description"], group_text, self.project_type,
+                        project_files=self._index_paths(),
+                        context=_group_context(group_text),
+                        project_map=pmap,
+                        on_need_file=self._read_requested_file,
+                        on_ask_gemini=lambda q: self._ask_gemini_hint(rel, q, group_text),
+                        previous_code=code,
+                        feedback=feedback,
+                        on_token=self._on_token, cancel=self.cancel,
+                        contract=contract, attempt=try_no,
+                    )
+                except ModelRefusalError as exc:
+                    self._flush()
+                    self._note_refusal(rel)
+                    self.agent_log.emit(
+                        f"⛔ Modelul local a refuzat cerințele {group_ids} ({rel}) — "
+                        "escaladez doar acest grup la Gemini.", "warn")
+                    self.console.emit(f"⛔ Refuz al modelului local la {group_ids}: {exc}")
+                    group_reasons = ["Modelul local a refuzat acest grup de cerințe."]
+                    break
+                except (AgentError, PatchError, IdenticalCodeError) as exc:
+                    self._flush()
+                    group_reasons = [f"Generare eșuată: {exc}"]
+                    self.agent_log.emit(
+                        f"⚠ Cerințele {group_ids} încă neîndeplinite — reîncerc ({exc}).", "warn")
+                    continue
+                self._flush()
+                ok_group, evidences, reasons = _verify_group(candidate, group)
+                if ok_group:
+                    code = candidate
+                    group_done = True
+                    for ev in evidences:
+                        rid, _, ev_text = ev.partition(": ")
+                        self.agent_log.emit(f"✔ Cerința {rid} îndeplinită ({ev_text})", "ok")
+                    _record_attempt_artifact(
+                        self.project_dir, rel, 300 + group_idx, code, "requirement_group",
+                        f"Cerințe îndeplinite: {group_ids}", 80)
+                    break
+                group_reasons = reasons
+                self.agent_log.emit(
+                    f"⚠ Cerințele {group_ids} încă neîndeplinite — "
+                    + ("reîncerc." if try_no == 1 else "escaladez grupul la Gemini."), "warn")
+            if group_done:
+                continue
+            # Escaladare doar pentru grupul acesta, nu pentru tot fișierul.
+            if architect is None:
+                unmet.extend(group_reasons or [f"{group_ids}: neîndeplinite"])
+                continue
+            self.agent_log.emit(
+                f"🆘 Escaladare la Gemini doar pentru cerințele {group_ids} ({rel})…", "warn")
+            try:
+                ref_fix = architect.escalate_fix(
+                    rel, step["description"],
+                    group_text + "\n\n" + format_contract_compact(contract),
+                    code, "\n".join(group_reasons) or "Cerințele grupului nu sunt îndeplinite.",
+                    self.project_type, self.cancel, peer_signatures=peer_sigs)
+                candidate = parse_escalation_response(ref_fix, rel=rel, base_code=code)
+            except (AgentError, PatchError) as exc:
+                self.console.emit(f"⚠ Escaladarea pentru {group_ids} a eșuat: {exc}")
+                unmet.extend(group_reasons or [f"{group_ids}: escaladare eșuată"])
+                continue
+            if not candidate.strip() or candidate == code:
+                unmet.extend(group_reasons or [f"{group_ids}: corecția Gemini nu a schimbat nimic"])
+                continue
+            ok_group, evidences, reasons = _verify_group(candidate, group)
+            if ok_group:
+                code = candidate
+                for ev in evidences:
+                    rid, _, ev_text = ev.partition(": ")
+                    self.agent_log.emit(f"✔ Cerința {rid} îndeplinită după escaladare ({ev_text})", "ok")
+                _record_attempt_artifact(
+                    self.project_dir, rel, 300 + group_idx, code, "requirement_group_escalated",
+                    f"Cerințe îndeplinite prin escaladare: {group_ids}", 80)
+            else:
+                unmet.extend(reasons or group_reasons)
+                self.agent_log.emit(
+                    f"⚠ Cerințele {group_ids} rămân neîndeplinite și după escaladare; "
+                    "progresul celorlalte grupuri rămâne salvat.", "warn")
+        cross_problems, _peers = _cross_file_call_problems(self.project_dir, rel, code)
+        if cross_problems:
+            unmet.extend(cross_problems)
+            self.agent_log.emit(
+                f"⚠ {rel}: verificarea între fișiere mai semnalează {len(cross_problems)} "
+                "chemare(i) către metode vecine inexistente.", "warn")
+        member_stubs = _remaining_member_stubs(rel, code, contract)
+        if member_stubs:
+            unmet.append(f"Metode încă stub după lucrul cerință cu cerință: {', '.join(member_stubs)}")
+        return (not unmet), code, unmet
 
     # ----- un fișier: modelul local scrie -> salvare -> validare -> Gemini verifică -- #
     def _produce_file(self, step: dict) -> bool:
@@ -2522,6 +3163,9 @@ class PipelineWorker(QThread):
         # Vecini descoperiți de verificarea între fișiere: intră forțat în
         # context la încercarea următoare, cu semnăturile lor reale.
         extra_deps: list[str] = []
+        glue_context: Optional[dict[str, str]] = None
+        glue_omitted: list[str] = []
+        glue_requirements = ""
         # Fișierul de legătură (etapa 5, schema PR #24) se generează ultimul,
         # cu realitatea în față: contractele vecinilor se reîmprospătează din
         # codul de pe disc, toți vecinii relevanți intră forțat în context cu
@@ -2548,6 +3192,16 @@ class PipelineWorker(QThread):
             if isinstance(contract, dict):
                 contract = dict(contract)
                 contract["depends_on"] = list(neighbor_set)
+            # Context ușor de citit (PR #32): vecinii ceruți de cerințe intră
+            # întregi, ceilalți folosiți cu semnături rezumate, restul omiși.
+            glue_requirements = (
+                f"{step.get('requirements', '')}\n{step.get('description', '')}\n"
+                f"{format_contract_compact(contract)}"
+            )
+            glue_context = self._glue_context_for(
+                rel, neighbor_set, probe_text=initial_code or "",
+                requirements_text=glue_requirements)
+            glue_omitted = [n for n in neighbor_set if n not in glue_context]
             self.agent_log.emit(
                 f"🧩 {rel} e fișier de legătură (etapa 5): primește semnăturile reale ale vecinilor "
                 f"({', '.join(neighbor_set) or 'niciun vecin pe disc încă'})"
@@ -2559,6 +3213,26 @@ class PipelineWorker(QThread):
         # Harta numerotată (PR #6) se fixează tot aici: aceeași numerotare la
         # schelet, la toate încercările și la cererile NEED_FILE ale acestui fișier.
         self._refresh_file_index()
+
+        # Deduplicarea cerințelor (PR #32): contractul + auditul + plasele
+        # repetă aceleași cerințe cu formulări ușor diferite (R1≈R10...).
+        # Sarcina dată modelului rămâne fără duplicate; cerințele distincte
+        # (inclusiv precizările de legare a capacităților) rămân toate.
+        if isinstance(contract, dict) and contract.get("requirements"):
+            deduped_reqs, removed_reqs = dedupe_requirements(
+                [dict(r) for r in contract["requirements"] if isinstance(r, dict)])
+            if removed_reqs:
+                contract = dict(contract)
+                contract["requirements"] = deduped_reqs
+                self.agent_log.emit(
+                    f"🧹 {rel}: {removed_reqs} cerință(e) duplicate scoase din contract "
+                    f"({len(deduped_reqs)} cerințe distincte rămân).", "info")
+        deduped_text, removed_text = _dedupe_requirement_text(str(step.get("requirements") or ""))
+        if removed_text:
+            step = dict(step)
+            step["requirements"] = deduped_text
+            self.agent_log.emit(
+                f"🧹 {rel}: {removed_text} cerință(e) duplicate scoase din sarcină.", "info")
 
         # Reluare (PR #7): în modul resume, bugetul de încercări continuă din
         # jurnal (2/5, 3/5...), cu feedback-ul ultimei încercări — nu se
@@ -2603,21 +3277,75 @@ class PipelineWorker(QThread):
         # apoi intră în bucla standard de validare + review ca versiune de pornire (scor 70).
         pending_scaffold_code: Optional[str] = None
         incremental_tried = False
+        local_refused = False
         if start_attempt <= MAX_ATTEMPTS and _should_use_incremental(step, contract, initial_code, base_invalid=base_invalid):
             incremental_tried = True
-            scaffold_code = self._run_incremental_scaffold(step, contract, pmap)
+            scaffold_code = self._call_incremental_scaffold(step, contract, pmap, context_override=glue_context)
             if scaffold_code:
                 best_record = AttemptRecord(
                     attempt=0, code=scaffold_code, sanity_ok=True, syntax_ok=True,
                     verdict="SCAFFOLD", score=70,
                 )
                 pending_scaffold_code = scaffold_code
+            if self._scaffold_was_refused():
+                # Refuz la asamblare: încercările locale nu se ard pe aceeași
+                # sarcină — escaladarea Gemini primește codul parțial ca bază.
+                local_refused = True
+                rejection_reasons.append(
+                    "Modelul local a refuzat sarcina în timpul asamblării incrementale "
+                    "(refuz de siguranță al modelului); escaladare directă la Gemini."
+                )
+                self.agent_log.emit(
+                    f"⛔ {rel}: refuz al modelului local — trec direct la escaladarea Gemini, "
+                    "fără arderea încercărilor.", "warn")
+
+        # Lucru cerință cu cerință (PR #32): fișierele de legătură, sarcinile
+        # cu multe cerințe și fișierele refuzate anterior nu mai primesc
+        # sarcina întreagă deodată — fiecare grup de cerințe e scris,
+        # verificat local și salvat separat; escaladarea e per grup.
+        previously_refused = rel in self._refused_file_set()
+        if not local_refused:
+            base_for_req = (best_record.code if best_record else (initial_code or "")) or ""
+            if base_for_req.strip() and _req_mode_applicable(step, contract, previously_refused):
+                req_done, req_code, req_unmet = self._run_requirement_mode(
+                    step, contract, pmap, peer_sigs, base_for_req,
+                    glue_context=glue_context, previously_refused=previously_refused)
+                if req_code and req_code.strip():
+                    best_record = AttemptRecord(
+                        attempt=0, code=req_code, sanity_ok=True, syntax_ok=True,
+                        verdict="REQMODE", score=80 if req_done else 70,
+                    )
+                    pending_scaffold_code = None
+                if req_done:
+                    self.agent_log.emit(
+                        f"✔ {rel}: toate cerințele îndeplinite cerință cu cerință.", "ok")
+                    self._refresh_contract(rel)
+                    return True
+                if req_unmet:
+                    rejection_reasons.extend(req_unmet)
+                    feedback = _build_clean_retry_feedback(req_unmet[-5:], "")
+                    self.agent_log.emit(
+                        f"⚠ {rel}: cerință cu cerință a lăsat {len(req_unmet)} punct(e) "
+                        "neîndeplinite; bucla standard continuă de la progresul salvat.", "warn")
+            elif previously_refused and not base_for_req.strip():
+                # Refuzat anterior și fără cod de pornire: direct escaladare,
+                # fără repetarea sarcinii întregi la modelul local.
+                local_refused = True
+                rejection_reasons.append(
+                    "Fișierul a fost refuzat de modelul local într-o rundă anterioară "
+                    "a acestei rulări; escaladare directă la Gemini."
+                )
+                self.agent_log.emit(
+                    f"⛔ {rel}: refuzat anterior în această rulare — escaladare directă "
+                    "la Gemini, fără repetarea sarcinii întregi.", "warn")
 
         # Feedbackul de pe telefon (PR #27) se acumulează per fișier: odată
         # primit, rămâne în promptul încercărilor acestui fișier, chiar dacă
         # feedbackul de review se rescrie între încercări.
         remote_feedback_block = ""
         for attempt in range(start_attempt, MAX_ATTEMPTS + 1):
+            if local_refused:
+                break
             self._check()
             self._set_live(current_file=rel, attempt=attempt)
             remote_feedback_block += self._drain_remote_feedback()
@@ -2645,12 +3373,26 @@ class PipelineWorker(QThread):
             attempt_patch_mode = use_patch_mode(current_base) and not force_full
             if code is None:
                 try:
+                    if glue_context is not None:
+                        # Vecini noi descoperiți de verificarea între fișiere:
+                        # contextul de legătură se recalculează o dată cu ei.
+                        glue_neighbors = list(dict.fromkeys(list(deps) + extra_deps))
+                        if set(glue_neighbors) != set(glue_context) | set(glue_omitted):
+                            glue_context = self._glue_context_for(
+                                rel, glue_neighbors, probe_text=current_base or "",
+                                requirements_text=glue_requirements)
+                            glue_omitted = [n for n in glue_neighbors if n not in glue_context]
+                        attempt_context = glue_context
+                    else:
+                        attempt_context = self._context_for(
+                            rel, list(deps) + extra_deps,
+                            probe_text=current_base or (initial_code or ""))
                     code = self.qwen.write_file(
                         rel, step["description"], step["requirements"], self.project_type,
                         project_files=self._index_paths(),
                         # Sonda de dependențe folosește și baza invalidă (referințele @color etc.),
                         # chiar dacă generarea pornește de la zero.
-                        context=self._context_for(rel, list(deps) + extra_deps, probe_text=current_base or (initial_code or "")),
+                        context=attempt_context,
                         project_map=pmap,
                         on_need_file=self._read_requested_file,
                         on_ask_gemini=lambda q: self._ask_gemini_hint(rel, q, step["requirements"]),
@@ -2659,6 +3401,24 @@ class PipelineWorker(QThread):
                         on_token=self._on_token, cancel=self.cancel,
                         contract=contract, attempt=attempt, force_full=force_full,
                     )
+                except ModelRefusalError as exc:
+                    # Refuzul modelului nu arde încercarea: aceeași sarcină ar
+                    # primi același refuz. Jurnalizăm, păstrăm cea mai bună
+                    # versiune și escaladăm direct la Gemini (PR #32).
+                    self._flush()
+                    local_refused = True
+                    self._note_refusal(rel)
+                    self.agent_log.emit(
+                        f"⛔ Modelul local a refuzat sarcina pentru {rel} — escaladez direct "
+                        "la Gemini, fără arderea încercărilor.", "warn")
+                    self.console.emit(f"⛔ Refuz al modelului local (încercarea {attempt}/{MAX_ATTEMPTS} nearsă): {exc}")
+                    rejection_reasons.append(
+                        "Modelul local a refuzat sarcina (refuz de siguranță al modelului); "
+                        "escaladare directă la Gemini, fără arderea încercărilor."
+                    )
+                    _record_attempt_artifact(
+                        self.project_dir, rel, 0, current_base or "", "model_refusal", str(exc), -1000)
+                    break
                 except IdenticalCodeError as exc:
                     self._flush()
                     self.console.emit(f"⚠ {exc}")
@@ -2760,7 +3520,7 @@ class PipelineWorker(QThread):
                         self.console.emit(
                             "⚠ Scriere completă trunchiată — trec la generare "
                             "incrementală pentru acest fișier.")
-                        scaffold_code = self._run_incremental_scaffold(step, contract, pmap)
+                        scaffold_code = self._call_incremental_scaffold(step, contract, pmap, context_override=glue_context)
                         if scaffold_code:
                             # O versiune mai bună deja existentă rămâne protejată:
                             # scaffold-ul (scor 70) o înlocuiește doar dacă nu e
@@ -2772,6 +3532,16 @@ class PipelineWorker(QThread):
                                     syntax_ok=True, verdict="SCAFFOLD", score=70,
                                 )
                             pending_scaffold_code = scaffold_code
+                        if self._scaffold_was_refused():
+                            local_refused = True
+                            rejection_reasons.append(
+                                "Modelul local a refuzat sarcina în timpul asamblării "
+                                "incrementale de rezervă; escaladare directă la Gemini."
+                            )
+                            self.agent_log.emit(
+                                f"⛔ {rel}: refuz al modelului local — trec direct la "
+                                "escaladarea Gemini, fără arderea încercărilor rămase.", "warn")
+                            break
                     continue
 
             self._flush()
@@ -3604,19 +4374,17 @@ class PipelineWorker(QThread):
                 continue
             reqs = [dict(r) for r in contract.get("requirements") or []
                     if isinstance(r, dict)]
-            seen_descs = {str(r.get("desc", "")).strip() for r in reqs}
-            max_r = 0
-            for r in reqs:
-                m = re.fullmatch(r"R(\d+)", str(r.get("id", "")).strip().upper())
-                if m:
-                    max_r = max(max_r, int(m.group(1)))
             for r in net_task["contract"].get("requirements") or []:
                 desc = str(r.get("desc", "")).strip()
-                if not desc or desc in seen_descs:
-                    continue
-                max_r += 1
-                reqs.append({"id": f"R{max_r}", "desc": desc})
-                seen_descs.add(desc)
+                if desc:
+                    reqs.append({"id": "", "desc": desc})
+            # Deduplicare pe similaritate (PR #32): auditul + plasele nu mai
+            # repetă aceleași cerințe cu formulări ușor diferite.
+            reqs, removed = dedupe_requirements(reqs)
+            if removed:
+                self.agent_log.emit(
+                    f"🧹 {net_task['path']}: {removed} cerință(e) duplicate scoase "
+                    "la îmbinarea audit + plase.", "info")
             contract["requirements"] = reqs
             deps = list(contract.get("depends_on") or [])
             for d in net_task["contract"].get("depends_on") or []:

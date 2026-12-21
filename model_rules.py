@@ -171,6 +171,16 @@ RULE_PROGRESS_ONCE = (
     "place, at display time."
 )
 
+RULE_COMPLETE_BODIES = (
+    "- Every function/method you write must have a COMPLETE working body "
+    "that does its job. Never leave an empty body, a pass-only body, or a "
+    "placeholder stub in finished code — an empty body is rejected locally "
+    "before review. In incremental generation, the skeleton placeholder of "
+    "the assigned symbol is replaced with its full implementation in that "
+    "symbol's increment; a class is finished only when every one of its "
+    "methods is implemented."
+)
+
 
 #: Toate regulile universale, pentru documentare și teste.
 FACTORY_RULES: dict[str, str] = {
@@ -185,6 +195,7 @@ FACTORY_RULES: dict[str, str] = {
     "wire_capabilities": RULE_WIRE_CAPABILITIES,
     "honest_download": RULE_HONEST_DOWNLOAD,
     "progress_once": RULE_PROGRESS_ONCE,
+    "complete_bodies": RULE_COMPLETE_BODIES,
 }
 
 
