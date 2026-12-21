@@ -49,6 +49,10 @@ from agents import (
 from agents import ANDROID_STAGE_NAMES, classify_android_stages, order_steps_by_stage
 from agents import dishonest_download_problem
 from agents import _function_bodies, dedupe_requirements
+from agents import (
+    decisions_from_code, merge_thinking_plan, plan_contradicted_identifiers,
+    render_thinking_plan,
+)
 from config import (
     CONTEXT_CHAR_BUDGET, GEMINI_MODELS, IGNORED_DIRS, MAX_ATTEMPTS, PROJECT_TYPES,
     Cancelled, Settings, list_project_files, safe_join,
@@ -1786,6 +1790,48 @@ def save_plan_contracts(project_dir: str, steps: list[dict]) -> None:
             continue
 
 
+# --------------------------------------------------------------------------- #
+# Memoria gândirii distilate (PR #34): planuri per fișier în .autodev/thinking/
+# --------------------------------------------------------------------------- #
+THINKING_DIRNAME = ".autodev/thinking"
+
+
+def _thinking_plan_path(project_dir: str, rel: str) -> Path:
+    base = Path(project_dir).resolve()
+    thinking_root = (base / THINKING_DIRNAME).resolve()
+    path = (thinking_root / f"{rel}.json").resolve()
+    if thinking_root not in path.parents:
+        raise ValueError(f"Cale plan de gândire nesigură: {rel}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def load_thinking_plan(project_dir: str, rel: str) -> Optional[dict]:
+    """Planul de gândire salvat al fișierului (decizii distilate), dacă există."""
+    try:
+        path = _thinking_plan_path(project_dir, rel)
+    except ValueError:
+        return None
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def save_thinking_plan(project_dir: str, rel: str, plan: dict) -> None:
+    """Salvează planul de gândire al fișierului; o eroare de scriere nu oprește fabrica."""
+    try:
+        atomic_write_verified(
+            _thinking_plan_path(project_dir, rel),
+            json.dumps(plan, ensure_ascii=False, indent=2),
+        )
+    except (OSError, ValueError, RuntimeError):
+        return
+
+
 def load_step_contract(project_dir: str, rel: str) -> Optional[dict]:
     try:
         path = _contract_path_for(project_dir, rel)
@@ -2352,6 +2398,11 @@ class PipelineWorker(QThread):
             hybrid_enabled=settings.hybrid_fast_model,
             model_overrides=settings.model_overrides,
         )
+        # PR #34 — planurile de gândire distilate trăiesc per fișier în
+        # .autodev/thinking/ (lângă contracte), ca reluarea să pornească de
+        # la deciziile deja luate, nu de la zero.
+        self.qwen.plan_load = lambda rel: load_thinking_plan(self.project_dir, rel)
+        self.qwen.plan_save = lambda rel, plan: save_thinking_plan(self.project_dir, rel, plan)
         self._buffer: list[str] = []
         self._last_flush = 0.0
         # PR #32 — fișierele refuzate de modelul local în rularea curentă:
@@ -3960,6 +4011,16 @@ class PipelineWorker(QThread):
         contract_text = format_contract_compact(contract)
         if contract_text:
             requirements = f"{requirements}\n\n{contract_text}"
+        # PR #34: escaladarea primește și planul de gândire salvat al
+        # modelului local — deciziile deja luate sunt context, nu se pierd.
+        saved_plan = load_thinking_plan(self.project_dir, rel) or {}
+        plan_text = render_thinking_plan(saved_plan, focus_text=requirements)
+        if plan_text:
+            requirements += (
+                "\n\nLocal model's saved thinking plan (decisions already made; "
+                "keep the sound ones, real signatures override the plan):\n"
+                f"{plan_text}"
+            )
 
         self.agent_log.emit(
             f"🆘 Escaladare la Gemini pentru {rel} (încercările locale nu au produs o versiune OK)…",
@@ -4034,9 +4095,22 @@ class PipelineWorker(QThread):
 
         if verdict == "OK":
             _update_attempt_journal(self.project_dir, rel, rec, rec)
+            # PR #34: deciziile din reparația Gemini acceptată intră în plan,
+            # ca încercările viitoare să pornească de la ele.
+            plan = merge_thinking_plan(
+                saved_plan, decisions_from_code(code),
+                source="gemini", attempt=esc_attempt, rel=rel)
+            save_thinking_plan(self.project_dir, rel, plan)
             self.agent_log.emit(
                 f"✔ {rel}: versiune validă obținută prin escaladare la Gemini (scor {score}).", "ok")
             return True
+
+        # PR #34: deciziile contrazise de review-ul escaladării se marchează
+        # respinse în plan — nu se mai reinjectează la încercările următoare.
+        contradicted = plan_contradicted_identifiers(review_feedback)
+        if contradicted:
+            save_thinking_plan(self.project_dir, rel, merge_thinking_plan(
+                saved_plan, [], contradicted=contradicted, rel=rel))
 
         # Escaladarea nu a convins review-ul: restaurăm cea mai bună versiune
         # locală (sau starea inițială, dacă nu există niciuna), fără gunoi pe disc.
