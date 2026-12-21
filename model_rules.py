@@ -76,6 +76,17 @@ RULE_PATCH_EXACT = (
     "each SEARCH block as small as possible while staying unique."
 )
 
+RULE_PATCH_EXCERPT = (
+    "- Copy SEARCH text ONLY from the exact excerpt of the current file "
+    "shown in the prompt (the verbatim blocks with their line ranges). "
+    "Never guess or reconstruct file content you cannot see: if the zone "
+    "you must edit is not shown verbatim, request it with "
+    "NEED_FILE: <n>:<Symbol> instead of guessing its current text. "
+    "Peer signatures state each type's kind (object/class/interface/...): "
+    "a Kotlin `object` is a singleton — use it directly "
+    "(Name.method()), NEVER instantiate it with Name()."
+)
+
 RULE_NO_EXPLANATIONS = "- No explanations, no markdown prose outside the code block."
 
 RULE_RUNTIME_SAFETY = (
@@ -189,6 +200,7 @@ FACTORY_RULES: dict[str, str] = {
     "ask_gemini": RULE_ASK_GEMINI,
     "patch_format": RULE_PATCH_FORMAT,
     "patch_exact": RULE_PATCH_EXACT,
+    "patch_excerpt": RULE_PATCH_EXCERPT,
     "no_explanations": RULE_NO_EXPLANATIONS,
     "runtime_safety": RULE_RUNTIME_SAFETY,
     "need_file": rule_need_file("code"),
