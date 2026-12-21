@@ -24,6 +24,7 @@ from model_rules import (
     RULE_NO_EXPLANATIONS,
     RULE_NO_INVENTED_APIS,
     RULE_PATCH_EXACT,
+    RULE_PATCH_EXCERPT,
     RULE_PATCH_FORMAT,
     RULE_ROMANIAN_COMMENTS,
     RULE_RUNTIME_SAFETY,
@@ -1568,6 +1569,7 @@ Rules:
 - First re-read the CURRENT FILE content in the prompt: see exactly what is already there, then write only the missing piece.
 - Output ONLY SEARCH/REPLACE blocks that replace the placeholder body of the CURRENT SYMBOL. If the symbol is missing entirely, insert it with a patch anchored on a neighboring line.
 - SEARCH blocks must copy the existing placeholder lines exactly, starting at line start, preserving indentation.
+{RULE_PATCH_EXCERPT}
 - Do NOT change signatures, imports, or unrelated code. Do NOT output the full file.
 {RULE_NO_INVENTED_APIS}
 - Keep every requirement R1, R2, ... for the current symbol satisfied.
@@ -1605,6 +1607,7 @@ Rules:
 - Fix ONLY the listed Gradle/Kotlin/XML errors in this file.
 {RULE_PATCH_FORMAT}
 {RULE_PATCH_EXACT}
+{RULE_PATCH_EXCERPT}
 - Respect the Android spec exactly: package_name/namespace/applicationId, UI_MODE (COMPOSE vs XML are mutually exclusive), SDK and pinned versions. Never change the package name.
 - Use ONLY symbols from the FILE CONTRACT, context, peer signatures, and Android spec.
 - No explanations, no full-file rewrite."""
@@ -1700,6 +1703,7 @@ Rules (mandatory):
 {RULE_HONEST_DOWNLOAD}
 {RULE_PROGRESS_ONCE}
 {RULE_PATCH_EXACT}
+{RULE_PATCH_EXCERPT}
 {rule_need_file("SEARCH/REPLACE blocks")}
 {RULE_ASK_GEMINI}
 - No explanations, no full-file rewrite, no markdown prose outside SEARCH/REPLACE blocks.
@@ -1714,6 +1718,24 @@ EDIT_MODE_MIN_LINES = 40  # patch ca regulă pentru orice fișier non-trivial; s
 
 class PatchError(Exception):
     """Patch SEARCH/REPLACE invalid sau periculos."""
+
+
+class PatchMismatchError(PatchError):
+    """SEARCH-ul nu se potrivește (unic) cu fișierul curent — modelul a ghicit textul.
+
+    Cazul real (WizMusic, 2026-12-21): gpt-oss a scris în gândire „We don't
+    have full file. But we can guess onCreate..." și a produs blocuri SEARCH
+    ghicite. Nepotrivirea nu e o eroare de format: se repară arătându-i
+    modelului excerptul exact al zonei vizate și cerându-i o singură
+    reîncercare, înainte ca încercarea să conteze ca eșuată (PR #33).
+    `kind` e "mismatch" (negăsit) sau "ambiguous" (găsit de mai multe ori);
+    `search_block` e textul SEARCH eșuat, pentru găsirea zonei celei mai
+    apropiate din fișier."""
+
+    def __init__(self, message: str, search_block: str = "", kind: str = "mismatch"):
+        super().__init__(message)
+        self.search_block = search_block
+        self.kind = kind
 
 
 class IdenticalCodeError(AgentError):
@@ -1834,7 +1856,9 @@ def apply_patches(original: str, raw: str, rel: str = "") -> str:
             if updated.startswith(search_block, i) and (i == 0 or updated[i - 1] == "\n")
         ]
         if len(exact_starts) > 1:
-            raise PatchError(f"blocul {i}: SEARCH ambiguu (apare de mai multe ori)")
+            raise PatchMismatchError(
+                f"blocul {i}: SEARCH ambiguu (apare de mai multe ori)",
+                search_block=search_block, kind="ambiguous")
         if len(exact_starts) == 1:
             start = exact_starts[0]
             updated = updated[:start] + replace_block + updated[start + len(search_block):]
@@ -1850,7 +1874,9 @@ def apply_patches(original: str, raw: str, rel: str = "") -> str:
             updated = "\n".join(orig_lines)
             continue
 
-        raise PatchError(f"blocul {i} nu se potrivește unic cu fișierul")
+        raise PatchMismatchError(
+            f"blocul {i} nu se potrivește unic cu fișierul",
+            search_block=search_block, kind="mismatch")
 
     if len(original) > 400 and len(updated.strip()) < 0.5 * len(original.strip()):
         raise PatchError("patch-ul șterge peste jumătate din fișier")
@@ -3313,6 +3339,250 @@ _INCREMENT_DEF_RE = re.compile(
     r"^\s*(?:async\s+)?(?:def|class|fun|function|interface|struct|enum)\s+(\w+)")
 
 
+# --------------------------------------------------------------------------- #
+# Excerpt exact al fișierului curent pentru sarcinile de patch (PR #33).
+# Cazul real (WizMusic, 2026-12-21): fișierul curent era tăiat din mijloc
+# (_clip_middle) când promptul era mare, modelul nu vedea onCreate și îl
+# ghicea („We don't have full file. But we can guess onCreate..."), producând
+# SEARCH-uri inventate. Excerptul arată harta fișierului + antetul + corpurile
+# verbatim ale funcțiilor atinse de sarcină; nicio funcție nu e tăiată la
+# jumătate — cele care nu încap sunt numite, nu prescurtate.
+# --------------------------------------------------------------------------- #
+
+_CLASS_DECL_LINE_RE = re.compile(
+    r"\b(class|interface|object|struct|enum(?:\s+class)?)\s+([A-Za-z_]\w*)")
+_PY_CLASS_LINE_RE = re.compile(r"^(\s*)class\s+([A-Za-z_]\w*)")
+
+
+def _file_map_entries(rel: str, code: str) -> list[dict]:
+    """Harta fișierului: clase + funcții cu intervalele lor de linii (1-indexate).
+
+    Fiecare intrare: {name, kind, start, end}. Funcțiile vin din
+    `_function_bodies` (aceeași extracție ca plasele locale); clasele se
+    măsoară pe adâncimea acoladelor (sau indentare la Python)."""
+    lines = (code or "").replace("\r\n", "\n").split("\n")
+    suffix = Path(rel).suffix.lower()
+    entries: list[dict] = []
+    for name, body, start in _function_bodies(code, rel):
+        entries.append({"name": name, "kind": "function", "start": start,
+                        "end": start + len(body.split("\n")) - 1})
+    if suffix == ".py":
+        for idx, line in enumerate(lines):
+            m = _PY_CLASS_LINE_RE.match(line)
+            if not m:
+                continue
+            base_indent = len(m.group(1))
+            end = len(lines)
+            for j in range(idx + 1, len(lines)):
+                if lines[j].strip() and (len(lines[j]) - len(lines[j].lstrip(" "))) <= base_indent:
+                    end = j
+                    break
+            entries.append({"name": m.group(2), "kind": "class",
+                            "start": idx + 1, "end": end})
+    elif suffix in (".kt", ".java", ".js", ".ts", ".kts",
+                    ".cpp", ".cc", ".cxx", ".h", ".hpp"):
+        depth = 0
+        idx = 0
+        while idx < len(lines):
+            line = lines[idx]
+            m = _CLASS_DECL_LINE_RE.search(line)
+            if m and not line.lstrip().startswith(("//", "*", "/*")):
+                base_depth = depth
+                start = idx
+                opened = False
+                while idx < len(lines):
+                    depth += lines[idx].count("{") - lines[idx].count("}")
+                    if "{" in lines[idx]:
+                        opened = True
+                    idx += 1
+                    if opened and depth <= base_depth:
+                        break
+                    if not opened and idx - start > 12:
+                        break
+                entries.append({"name": m.group(2), "kind": m.group(1).split()[0],
+                                "start": start + 1, "end": idx})
+                continue
+            depth += line.count("{") - line.count("}")
+            idx += 1
+    entries.sort(key=lambda e: (e["start"], e["end"]))
+    return entries
+
+
+def _excerpt_map_text(entries: list[dict]) -> str:
+    lines = ["File map (every class/function with its exact lines):"]
+    for e in entries:
+        lines.append(f"  - {e['name']} [{e['kind']}] (liniile {e['start']}–{e['end']})")
+    return "\n".join(lines)
+
+
+def _excerpt_header(lines: list[str], first_start: int, budget: int) -> str:
+    """Antetul fișierului (pachet/importuri/declarații înainte de prima funcție).
+
+    Întreg, dacă încape; altfel începutul + sfârșitul antetului, cu marker
+    explicit de omisiune — declarațiile de proprietăți chiar înainte de
+    prima funcție (zona reală a patch-ului eșuat la WizMusic) rămân vizibile."""
+    if first_start <= 1 or budget <= 0:
+        return ""
+    header_lines = lines[:first_start - 1]
+    text = "\n".join(header_lines)
+    if len(text) <= budget:
+        return text
+    keep = 30
+    if len(header_lines) <= 2 * keep:
+        return text
+    omitted = len(header_lines) - 2 * keep
+    return ("\n".join(header_lines[:keep])
+            + f"\n# --- [{omitted} linii de antet omise] ---\n"
+            + "\n".join(header_lines[-keep:]))
+
+
+def _touched_functions(entries: list[dict], lines: list[str],
+                       focus_text: str) -> list[dict]:
+    """Funcțiile atinse de sarcină, în ordinea relevanței (nume numit > suprapunere)."""
+    focus_ids = set(re.findall(r"[A-Za-z_]\w*", focus_text or ""))
+    if not focus_ids:
+        return []
+    scored: list[tuple[int, int, dict]] = []
+    for pos, entry in enumerate(entries):
+        if entry["kind"] != "function":
+            continue
+        body = "\n".join(lines[entry["start"] - 1:entry["end"]])
+        body_ids = set(re.findall(r"[A-Za-z_]\w*", body))
+        overlap = len((body_ids & focus_ids) - {entry["name"]})
+        name_hit = entry["name"] in focus_ids
+        if not name_hit and overlap < 3:
+            continue
+        scored.append(((10 if name_hit else 0) + min(overlap, 6), -pos, entry))
+    scored.sort(key=lambda t: (-t[0], -t[1]))
+    return [entry for _score, _negpos, entry in scored]
+
+
+def _exact_excerpt(rel: str, code: str, focus_text: str, budget: int) -> str:
+    """Excerpt exact al fișierului curent pentru o sarcină de patch (PR #33).
+
+    Harta fișierului + antetul + corpurile verbatim ale funcțiilor atinse de
+    sarcină (numite în cerințe/feedback/contract). Nicio funcție nu e tăiată
+    la jumătate: cele atinse care nu încap în buget sunt numite într-o notă,
+    ca modelul să le ceară prin NEED_FILE în loc să le ghicească. Fără funcții
+    detectate (XML/TOML/Gradle), excerptul e ferestre exacte în jurul liniilor
+    care numesc identificatorii sarcinii."""
+    lines = (code or "").replace("\r\n", "\n").split("\n")
+    entries = _file_map_entries(rel, code)
+    budget = max(1200, budget)
+    if not entries:
+        return _excerpt_windows(lines, focus_text, budget)
+    parts: list[str] = [_excerpt_map_text(entries)]
+    used = len(parts[0])
+    functions = [e for e in entries if e["kind"] == "function"]
+    first_start = min((e["start"] for e in functions), default=entries[0]["start"])
+    header = _excerpt_header(lines, first_start, min(3000, budget // 3))
+    if header:
+        parts.append(f"# --- antet (liniile 1–{first_start - 1}) ---\n{header}")
+        used += len(parts[-1]) + 2
+    touched = _touched_functions(entries, lines, focus_text)
+    if not touched and functions:
+        touched = functions[:1]
+    shown: list[str] = []
+    omitted: list[str] = []
+    for entry in touched:
+        body = "\n".join(lines[entry["start"] - 1:entry["end"]])
+        block = f"# --- {entry['name']} (liniile {entry['start']}–{entry['end']}) ---\n{body}"
+        if shown and used + len(block) + 2 > budget:
+            omitted.append(entry["name"])
+            continue
+        parts.append(block)
+        used += len(block) + 2
+        shown.append(entry["name"])
+    if omitted:
+        parts.append(
+            "# --- Touched functions not shown verbatim (budget): "
+            + ", ".join(omitted)
+            + ". Request them with NEED_FILE: <n>:<Symbol> before editing them; "
+              "never guess their text. ---")
+    return "\n\n".join(parts)
+
+
+def _excerpt_windows(lines: list[str], focus_text: str, budget: int) -> str:
+    """Ferestre exacte în jurul liniilor care numesc sarcina (fișiere fără funcții)."""
+    focus_ids = set(re.findall(r"[A-Za-z_]\w*", focus_text or ""))
+    parts: list[str] = []
+    head = "\n".join(lines[:30])
+    parts.append(f"# --- început (liniile 1–{min(30, len(lines))}) ---\n{head}")
+    used = len(parts[0])
+    if focus_ids:
+        hits = [i for i, line in enumerate(lines)
+                if any(re.search(rf"\b{re.escape(tok)}\b", line) for tok in focus_ids)]
+        windows: list[tuple[int, int]] = []
+        for hit in hits:
+            start, end = max(0, hit - 6), min(len(lines), hit + 7)
+            if windows and start <= windows[-1][1]:
+                windows[-1] = (windows[-1][0], max(windows[-1][1], end))
+            else:
+                windows.append((start, end))
+        for start, end in windows:
+            if start < 30:
+                continue
+            block = (f"# --- liniile {start + 1}–{end} ---\n"
+                     + "\n".join(lines[start:end]))
+            if used + len(block) + 2 > budget:
+                break
+            parts.append(block)
+            used += len(block) + 2
+    return "\n\n".join(parts)
+
+
+def _excerpt_for_failed_search(rel: str, code: str, search_block: str,
+                               budget: int = 6000) -> str:
+    """Excerptul exact al zonei vizate de un SEARCH eșuat (PR #33).
+
+    Zona e funcția cu cea mai mare suprapunere de linii cu SEARCH-ul eșuat
+    (la egalitate, funcția numită în SEARCH; altfel prima funcție). Modelul
+    primește textul adevărat al zonei și copiază SEARCH-ul din el, în loc să
+    ghicească din nou."""
+    lines = (code or "").replace("\r\n", "\n").split("\n")
+    entries = _file_map_entries(rel, code)
+    functions = [e for e in entries if e["kind"] == "function"]
+    if not functions:
+        return _excerpt_windows(lines, search_block, budget)
+    search_lines = {ln.rstrip() for ln in (search_block or "").split("\n") if ln.strip()}
+    best: Optional[dict] = None
+    best_key: tuple[int, int] = (-1, -1)
+    for pos, entry in enumerate(functions):
+        body_lines = {ln.rstrip() for ln in lines[entry["start"] - 1:entry["end"]] if ln.strip()}
+        overlap = len(body_lines & search_lines)
+        named = 1 if re.search(rf"\b{re.escape(entry['name'])}\b", search_block or "") else 0
+        key = (overlap, named)
+        if key > best_key:
+            best_key = key
+            best = entry
+    assert best is not None
+    parts = [_excerpt_map_text(entries)]
+    first_start = min(e["start"] for e in functions)
+    header = _excerpt_header(lines, first_start, min(2000, budget // 3))
+    if header:
+        parts.append(f"# --- antet (liniile 1–{first_start - 1}) ---\n{header}")
+    body = "\n".join(lines[best["start"] - 1:best["end"]])
+    parts.append(f"# --- {best['name']} (liniile {best['start']}–{best['end']}) ---\n{body}")
+    return "\n\n".join(parts)
+
+
+def _mismatch_retry_note(exc: PatchMismatchError) -> str:
+    """Nota de reîncercare după un SEARCH nepotrivit: excerptul exact decide."""
+    if exc.kind == "ambiguous":
+        return (
+            f"Your SEARCH block matched the current file more than once ({exc}). "
+            "The EXACT current text of the zone you tried to edit is shown below. "
+            "Copy SEARCH lines ONLY from that exact text, character for character, "
+            "and include enough surrounding exact lines to make the block unique. "
+            "Return ONLY SEARCH/REPLACE blocks.")
+    return (
+        f"Your SEARCH block did not match the current file ({exc}). "
+        "Do NOT guess the file content. The EXACT current text of the zone you "
+        "tried to edit is shown below — copy SEARCH lines ONLY from that exact "
+        "text, character for character, including indentation. "
+        "Return ONLY SEARCH/REPLACE blocks.")
+
+
 def _increment_file_view(rel: str, code: str, current_symbol: str, limit: int = 18000) -> str:
     """Fișierul curent pentru promptul de increment — modelul îl recitește înainte de fiecare piesă.
 
@@ -3346,14 +3616,24 @@ def _increment_file_view(rel: str, code: str, current_symbol: str, limit: int = 
                 continue
         if not sig_lines and len(header) < 40:
             header.append(line)
-    parts: list[str] = []
-    if header:
-        parts.append("\n".join(header))
-    if sig_lines:
-        parts.append("# --- semnături (părți deja scrise) ---\n" + "\n".join(sig_lines))
-    if stub_block:
-        parts.append("# --- stub-ul simbolului curent ---\n" + "\n".join(stub_block))
-    return _clip_middle("\n\n".join(parts), limit)
+    # Stub-ul simbolului curent intră ÎNTREG (PR #33): tăierea din mijloc l-ar
+    # face pe model să ghicească exact textul pe care trebuie să-l înlocuiască.
+    # La depășirea bugetului se renunță la semnături de la coadă, nu la stub.
+    header_text = "\n".join(header)
+    stub_text = "\n".join(stub_block)
+    sigs = list(sig_lines)
+    while True:
+        parts: list[str] = []
+        if header_text:
+            parts.append(header_text)
+        if sigs:
+            parts.append("# --- semnături (părți deja scrise) ---\n" + "\n".join(sigs))
+        if stub_text:
+            parts.append("# --- stub-ul simbolului curent ---\n" + stub_text)
+        text = "\n\n".join(parts)
+        if len(text) <= limit or not sigs:
+            return text
+        sigs.pop()
 
 
 class QwenWorker:
@@ -3470,7 +3750,8 @@ class QwenWorker:
                      allow_need_file: bool = True,
                      allow_ask_gemini: bool = True,
                      force_full: bool = False,
-                     contract: Optional[dict] = None) -> tuple[str, str]:
+                     contract: Optional[dict] = None,
+                     extra_excerpt: Optional[str] = None) -> tuple[str, str]:
         """Construiește (system, prompt) încadrat în QWEN_PROMPT_CHAR_BUDGET."""
         is_edit = use_patch_mode(previous_code) and not force_full
         system_prompt = QWEN_EDIT_SYSTEM if is_edit else QWEN_SYSTEM
@@ -3522,14 +3803,30 @@ class QwenWorker:
             budget -= len(feedback_text)
         previous_text = ""
         if previous_code:
-            label = ("Current version of the file:" if is_edit else
-                     "Previous version (faulty). Rewrite the WHOLE file from scratch and fix the issues. "
-                     "Do NOT output a diff or SEARCH/REPLACE blocks:")
             # Fișierul curent întreg cât timp încape în 75% din bugetul rămas (esențial pentru patch).
             prev_limit = max(1000, int(budget * 0.75))
-            prev_body = previous_code if len(previous_code) <= prev_limit else _clip_middle(previous_code, prev_limit)
+            if is_edit and len(previous_code) > prev_limit:
+                # PR #33: în modul patch nu tăiem fișierul din mijloc (modelul
+                # ghicea zona lipsă — cazul real onCreate). Excerptul exact
+                # arată harta + antetul + funcțiile atinse, verbatim, cu liniile.
+                focus_text = requirements + "\n" + (feedback or "") + "\n" + contract_text
+                prev_body = _exact_excerpt(rel, previous_code, focus_text, prev_limit)
+                label = ("Current version of the file (EXACT excerpt: the map lists every "
+                         "function with its lines; copy SEARCH text ONLY from the verbatim "
+                         "blocks below — never guess file content you cannot see):")
+            else:
+                label = ("Current version of the file:" if is_edit else
+                         "Previous version (faulty). Rewrite the WHOLE file from scratch and fix the issues. "
+                         "Do NOT output a diff or SEARCH/REPLACE blocks:")
+                prev_body = previous_code if len(previous_code) <= prev_limit else _clip_middle(previous_code, prev_limit)
             previous_text = f"\n{label}\n```\n{prev_body}\n```\n"
             budget -= len(previous_text)
+        excerpt_text = ""
+        if extra_excerpt:
+            excerpt_text = (
+                "\nExact current text of the zone to edit (copy SEARCH lines ONLY from here):\n"
+                f"```\n{extra_excerpt}\n```\n")
+            budget -= len(excerpt_text)
         context_text = ""
         for path, code in (context or {}).items():
             if budget < 400:
@@ -3538,7 +3835,7 @@ class QwenWorker:
             chunk = f"\nOther project file {path}:\n```\n{_clip(code, part_limit)}\n```\n"
             context_text += chunk
             budget -= len(chunk)
-        return system_prompt, head + context_text + previous_text + feedback_text + footer
+        return system_prompt, head + context_text + previous_text + excerpt_text + feedback_text + footer
     # ----- generare -------------------------------------------------------- #
     def generate(self, system: str, prompt: str, on_token: Optional[Callable[[str], None]] = None,
                  cancel: Optional[threading.Event] = None,
@@ -3852,7 +4149,8 @@ class QwenWorker:
                    cancel: Optional[threading.Event] = None,
                    contract: Optional[dict] = None,
                    attempt: int = 1,
-                   force_full: bool = False) -> str:
+                   force_full: bool = False,
+                   on_log: Optional[Callable[[str], None]] = None) -> str:
         """Generează conținutul unui fișier, cu suport pentru NEED_FILE multiplu și ASK_GEMINI.
 
         Cu force_full=True, modul patch e dezactivat: modelul rescrie fișierul
@@ -3933,9 +4231,39 @@ class QwenWorker:
             raise AgentError(f"Răspunsul {self._label(model)} a fost trunchiat (limită num_predict atinsă).")
 
         if use_patch_mode(previous_code) and not force_full:
+            code = None
+            patch_exc: Optional[PatchError] = None
             try:
                 code = apply_patches(previous_code, raw, rel=rel)
+            except PatchMismatchError as exc:
+                # PR #33: SEARCH-ul ghicit nu arde încercarea pe orb. O singură
+                # reîncercare cu excerptul exact al zonei vizate; abia eșecul
+                # ei contează ca încercare eșuată (rescrierea completă de rezervă).
+                if on_log:
+                    on_log("⚠ Patch-ul nu se potrivește cu fișierul curent — "
+                           "reîncerc cu excerptul exact al zonei.")
+                zone = _excerpt_for_failed_search(rel, previous_code, exc.search_block, 6000)
+                note = f"{current_feedback}\n{_mismatch_retry_note(exc)}".strip()
+                system, prompt = self.build_prompt(
+                    rel, description, requirements, project_type, project_files, ctx, project_map,
+                    previous_code, note, allow_need_file=False, allow_ask_gemini=False,
+                    contract=contract, extra_excerpt=zone)
+                retry_raw = self.generate(system, prompt, on_token, cancel,
+                                          model=model, **self._mode_kwargs(True, model=model))
+                refusal = refusal_problem(retry_raw)
+                if refusal:
+                    raise ModelRefusalError(f"{self._label(model)}: {refusal}")
+                if self.last_looped or self.last_truncated or self.last_empty:
+                    patch_exc = exc
+                else:
+                    try:
+                        code = apply_patches(previous_code, retry_raw, rel=rel)
+                    except PatchError as retry_exc:
+                        patch_exc = retry_exc
             except PatchError as exc:
+                patch_exc = exc
+            if code is None:
+                exc = patch_exc
                 note = (
                     f"{current_feedback}\n"
                     f"The SEARCH/REPLACE attempt failed ({exc}). Return the complete file instead."
@@ -4057,7 +4385,8 @@ class QwenWorker:
                             cancel: Optional[threading.Event] = None,
                             attempt: int = 1,
                             done_symbols: Optional[list[str]] = None,
-                            remaining_symbols: Optional[list[str]] = None) -> str:
+                            remaining_symbols: Optional[list[str]] = None,
+                            on_log: Optional[Callable[[str], None]] = None) -> str:
         """Implementează simbolurile din lot (1–3) prin patch pe placeholder, cu recitire + liste gata/rămas.
 
         Promptul arată explicit ce e deja scris (nu se rescrie/repetă) și ce a rămas,
@@ -4108,23 +4437,51 @@ CURRENT FILE (re-read it carefully before writing — implement only the CURRENT
 ```
 {_increment_file_view(rel, current_code, current_symbol)}
 ```
-
-Return ONLY SEARCH/REPLACE blocks replacing the placeholder bodies of the CURRENT SYMBOL(S), each with its COMPLETE working implementation (no empty bodies, no stubs). Do not touch any other symbol."""
+"""
+        final_instruction = (
+            "\nReturn ONLY SEARCH/REPLACE blocks replacing the placeholder bodies of the "
+            "CURRENT SYMBOL(S), each with its COMPLETE working implementation (no empty "
+            "bodies, no stubs). Do not touch any other symbol.")
         model = self._pick_model(
             is_patch=True, attempt=attempt,
             estimated_lines=len(current_code.splitlines()),
             has_dependencies=bool(context),
         )
-        raw = self.generate(QWEN_INCREMENT_SYSTEM, prompt, on_token, cancel,
-                            model=model, **self._mode_kwargs(True, model=model))
-        refusal = refusal_problem(raw)
-        if refusal:
-            raise ModelRefusalError(f"{self._label(model)}: {refusal}")
-        if self.last_looped or self.last_truncated:
-            raise AgentError(f"Increment {self._label(model)} trunchiat sau intrat în buclă repetitivă.")
-        if self.last_empty:
-            raise AgentError(f"{self._label(model)} a returnat un răspuns gol la increment (după scara anti-trunchiere).")
-        code = apply_patches(current_code, raw, rel=rel)
+
+        def _generate_checked(full_prompt: str) -> str:
+            raw = self.generate(QWEN_INCREMENT_SYSTEM, full_prompt, on_token, cancel,
+                                model=model, **self._mode_kwargs(True, model=model))
+            refusal = refusal_problem(raw)
+            if refusal:
+                raise ModelRefusalError(f"{self._label(model)}: {refusal}")
+            if self.last_looped or self.last_truncated:
+                raise AgentError(f"Increment {self._label(model)} trunchiat sau intrat în buclă repetitivă.")
+            if self.last_empty:
+                raise AgentError(f"{self._label(model)} a returnat un răspuns gol la increment (după scara anti-trunchiere).")
+            return raw
+
+        raw = _generate_checked(prompt + final_instruction)
+        try:
+            code = apply_patches(current_code, raw, rel=rel)
+        except PatchMismatchError as exc:
+            # PR #33: o singură reîncercare cu textul exact al stub-ului curent.
+            if on_log:
+                on_log("⚠ Patch-ul nu se potrivește cu fișierul curent — "
+                       "reîncerc cu excerptul exact al zonei.")
+            stub_text = ""
+            for name, body, _start in _function_bodies(current_code, rel):
+                if name == current_symbol:
+                    stub_text = body
+                    break
+            if not stub_text:
+                stub_text = _excerpt_for_failed_search(rel, current_code, exc.search_block, 6000)
+            retry_prompt = (
+                prompt
+                + f"\n{_mismatch_retry_note(exc)}\n"
+                + "Exact current text of the CURRENT SYMBOL placeholder (copy SEARCH lines ONLY from here):\n"
+                + f"```\n{stub_text}\n```\n"
+                + final_instruction)
+            code = apply_patches(current_code, _generate_checked(retry_prompt), rel=rel)
         if sanitize_code_output(code, rel) == sanitize_code_output(current_code, rel):
             raise IdenticalCodeError(f"Incrementul nu a modificat nimic în `{rel}`.")
         return code
@@ -4192,13 +4549,22 @@ Return ONLY SEARCH/REPLACE blocks replacing the <!-- SECTION: <id> --> marker + 
                           project_files: Optional[list[str]] = None,
                           on_token: Optional[Callable[[str], None]] = None,
                           cancel: Optional[threading.Event] = None,
-                          attempt: int = 1) -> str:
+                          attempt: int = 1,
+                          on_log: Optional[Callable[[str], None]] = None) -> str:
         """Corecție punctuală pe erorile Gradle ale unui fișier, prin patch SEARCH/REPLACE."""
         contract_text = format_contract_compact(contract) if contract else ""
         errors_text = "\n".join(f"- {e}" for e in errors[:12])
         index_text = format_file_index(build_file_index(project_files or [], "Android"))
         index_block = f"\nProject file index:\n{index_text}\n" if index_text else ""
-        prompt = f"""Fix the Gradle compilation errors in `{rel}`.
+        # PR #33: fișierul curent intră întreg sau ca excerpt exact pe zonele
+        # erorilor — niciodată tăiat din mijloc (modelul ghicea textul lipsă).
+        if len(current_code) <= 20000:
+            file_block = f"Current file:\n```\n{current_code}\n```"
+        else:
+            file_block = ("Current file (EXACT excerpt: the map lists every function "
+                          "with its lines; copy SEARCH text ONLY from the verbatim blocks):\n"
+                          f"```\n{_exact_excerpt(rel, current_code, errors_text, 20000)}\n```")
+        prompt_head = f"""Fix the Gradle compilation errors in `{rel}`.
 
 Android spec (immutable):
 {json.dumps(android_spec, ensure_ascii=False, indent=2)}
@@ -4214,27 +4580,43 @@ Peer signatures:
 Context files:
 {_format_context(context or {})}
 
-Current file:
-```
-{_clip_middle(current_code, 20000)}
-```
-
-Return ONLY SEARCH/REPLACE blocks fixing the listed errors."""
+{file_block}
+"""
+        final_line = "\nReturn ONLY SEARCH/REPLACE blocks fixing the listed errors."
         model = self._pick_model(
             is_patch=True, attempt=attempt,
             estimated_lines=len(current_code.splitlines()),
             has_dependencies=bool(context),
         )
-        raw = self.generate(QWEN_GRADLE_FIX_SYSTEM, prompt, on_token, cancel,
-                            model=model, **self._mode_kwargs(True, model=model))
-        refusal = refusal_problem(raw)
-        if refusal:
-            raise ModelRefusalError(f"{self._label(model)}: {refusal}")
-        if self.last_looped or self.last_truncated:
-            raise AgentError(f"Corecția Gradle {self._label(model)} a fost trunchiată sau a intrat în buclă.")
-        if self.last_empty:
-            raise AgentError(f"{self._label(model)} a returnat un răspuns gol la corecția Gradle (după scara anti-trunchiere).")
-        code = apply_patches(current_code, raw, rel=rel)
+
+        def _generate_checked(prompt: str) -> str:
+            raw = self.generate(QWEN_GRADLE_FIX_SYSTEM, prompt, on_token, cancel,
+                                model=model, **self._mode_kwargs(True, model=model))
+            refusal = refusal_problem(raw)
+            if refusal:
+                raise ModelRefusalError(f"{self._label(model)}: {refusal}")
+            if self.last_looped or self.last_truncated:
+                raise AgentError(f"Corecția Gradle {self._label(model)} a fost trunchiată sau a intrat în buclă.")
+            if self.last_empty:
+                raise AgentError(f"{self._label(model)} a returnat un răspuns gol la corecția Gradle (după scara anti-trunchiere).")
+            return raw
+
+        raw = _generate_checked(prompt_head + final_line)
+        try:
+            code = apply_patches(current_code, raw, rel=rel)
+        except PatchMismatchError as exc:
+            # PR #33: o singură reîncercare cu excerptul exact al zonei vizate.
+            if on_log:
+                on_log("⚠ Patch-ul nu se potrivește cu fișierul curent — "
+                       "reîncerc cu excerptul exact al zonei.")
+            zone = _excerpt_for_failed_search(rel, current_code, exc.search_block, 6000)
+            retry_prompt = (
+                prompt_head
+                + f"\n{_mismatch_retry_note(exc)}\n"
+                + "Exact current text of the zone to edit (copy SEARCH lines ONLY from here):\n"
+                + f"```\n{zone}\n```\n"
+                + final_line)
+            code = apply_patches(current_code, _generate_checked(retry_prompt), rel=rel)
         if sanitize_code_output(code, rel) == sanitize_code_output(current_code, rel):
             raise IdenticalCodeError(f"Corecția Gradle nu a modificat `{rel}`.")
         return code

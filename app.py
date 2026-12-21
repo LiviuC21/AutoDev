@@ -812,6 +812,7 @@ def _cross_file_call_problems(project_dir: str, rel: str,
     if suffix not in (".kt", ".java", ".py", ".js", ".ts", ".cpp", ".cc", ".cxx"):
         return [], []
     peers: dict[str, dict] = {}  # cheie: nume clasă/modul, minuscule
+    peer_types: dict[str, dict] = {}  # PR #33: nume tip (minuscule) -> {kind, rel, display}
     # Metode definite oriunde în proiect (inclusiv extensii Kotlin din
     # fișierul candidat: `fun Vecin.metodă(...)`) nu se semnalează.
     global_defined: set[str] = set()
@@ -832,6 +833,10 @@ def _cross_file_call_problems(project_dir: str, rel: str,
             continue
         defined = _defined_symbol_names(peer_rel, text)
         global_defined |= defined
+        for decl in _type_declarations(peer_rel, text):
+            peer_types.setdefault(decl["name"].lower(),
+                                  {"kind": decl["kind"], "rel": peer_rel,
+                                   "display": decl["name"]})
         methods: dict[str, str] = {}
         class_names: list[str] = []
         for sig in _extract_signatures(peer_rel, text):
@@ -856,6 +861,48 @@ def _cross_file_call_problems(project_dir: str, rel: str,
 
     problems: list[str] = []
     peer_rels: list[str] = []
+    # PR #33: instanțierea unui tip neinstanțiabil al unui vecin (cazul real:
+    # `YtdlManager()` pe un `object` Kotlin — singleton). Motivul e numit în
+    # română, corecția în engleză pentru model. Tipurile definite chiar în
+    # fișierul candidat nu se semnalează.
+    own_names = {d["name"].lower() for d in _type_declarations(rel, code)}
+    own_names |= {n.lower() for n in _defined_symbol_names(rel, code)}
+    instantiation_problems: list[str] = []
+    for key_name, info in peer_types.items():
+        if key_name in own_names:
+            continue
+        display, kind = info["display"], info["kind"]
+        hit = False
+        if suffix in (".kt", ".kts") and kind in ("object", "interface", "enum class", "abstract class"):
+            hit = bool(re.search(rf"(?<![\w.:]){re.escape(display)}\s*\(", scrubbed))
+        elif suffix == ".java" and kind in ("interface", "enum", "abstract class"):
+            hit = bool(re.search(rf"\bnew\s+{re.escape(display)}\s*\(", scrubbed))
+        if not hit:
+            continue
+        if kind == "object":
+            reason = (f"[cross-file] {display} e declarat `object` (singleton) în "
+                      f"{info['rel']} — nu se instanțiază cu {display}(); "
+                      f"folosește-l direct ({display}.metodă()). "
+                      f"/ {display} is a Kotlin object (singleton) in {info['rel']}: "
+                      f"use it directly, never instantiate it.")
+        elif kind == "interface":
+            reason = (f"[cross-file] {display} e o interfață în {info['rel']} — "
+                      f"nu se instanțiază direct; folosește o implementare existentă. "
+                      f"/ {display} is an interface in {info['rel']}: "
+                      f"do not instantiate it directly.")
+        elif kind == "abstract class":
+            reason = (f"[cross-file] {display} e o clasă abstractă în {info['rel']} — "
+                      f"nu se instanțiază direct; folosește o subclasă existentă. "
+                      f"/ {display} is an abstract class in {info['rel']}: "
+                      f"do not instantiate it directly.")
+        else:
+            reason = (f"[cross-file] {display} e un enum în {info['rel']} — "
+                      f"nu se instanțiază; folosește valorile lui. "
+                      f"/ {display} is an enum in {info['rel']}: "
+                      f"do not instantiate it; use its values.")
+        instantiation_problems.append(reason)
+        if info["rel"] not in peer_rels:
+            peer_rels.append(info["rel"])
     seen: set[tuple[str, str]] = set()
     for receiver, method in re.findall(
             r"(?<![\w.])([A-Za-z_]\w*)\s*\.\s*([A-Za-z_]\w*)\s*\(", scrubbed):
@@ -880,7 +927,7 @@ def _cross_file_call_problems(project_dir: str, rel: str,
             f"the absent name. Do NOT call {method}.")
         if peer["rel"] not in peer_rels:
             peer_rels.append(peer["rel"])
-    return problems[:5], peer_rels
+    return (instantiation_problems + problems)[:5], peer_rels
 
 
 # --------------------------------------------------------------------------- #
@@ -1834,6 +1881,152 @@ def _extract_signatures(rel: str, text: str) -> list[str]:
     return []
 
 
+_KT_TYPE_RE = re.compile(
+    r"^\s*(?:(?:public|private|internal|protected|open|abstract|sealed|data|enum|annotation|value)\s+)*"
+    r"(object|class|interface)\s+([A-Za-z_]\w*)")
+_JAVA_TYPE_RE = re.compile(
+    r"^\s*(?:(?:public|private|protected|final|abstract|static|sealed)\s+)*"
+    r"(class|interface|enum|record)\s+([A-Za-z_]\w*)")
+_CPP_TYPE_RE = re.compile(r"^\s*(?:class|struct|enum(?:\s+class)?)\s+([A-Za-z_]\w*)")
+_JS_TYPE_RE = re.compile(r"^\s*(?:export\s+)?(?:default\s+)?class\s+([A-Za-z_]\w*)")
+
+
+def _balanced_parens(text: str, open_idx: int, max_lines: int = 4) -> str:
+    """Parametrii dintre paranteze echilibrate de la `open_idx`, pe cel mult `max_lines` linii."""
+    depth = 0
+    out: list[str] = []
+    lines_seen = 0
+    for ch in text[open_idx:]:
+        if ch == "\n":
+            lines_seen += 1
+            if lines_seen > max_lines:
+                return ""
+            out.append(" ")
+            continue
+        out.append(ch)
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return "".join(out)[1:-1].strip()
+    return ""
+
+
+def _type_declarations(rel: str, text: str) -> list[dict]:
+    """Tipurile declarate într-un fișier, cu felul lor (PR #33).
+
+    Cazul real (WizMusic, 2026-12-21): semnăturile spuneau doar numele
+    metodelor, nu că `YtdlManager` e un `object` Kotlin (singleton) — modelul
+    l-a instanțiat cu `YtdlManager()`. Tipul se extrage determinist din cod:
+    Kotlin object/class/data class/interface/enum, Java class/interface/enum/
+    record, Python class + `__init__`, C++ class/struct, JS class. Fiecare
+    intrare: {name, kind, ctor} — `ctor` e lista de parametri ai constructorului
+    ("" când nu există constructor de apelat)."""
+    suffix = Path(rel).suffix.lower()
+    declarations: list[dict] = []
+    lines = (text or "").splitlines()
+    if suffix in (".kt", ".kts"):
+        for idx, line in enumerate(lines):
+            m = _KT_TYPE_RE.match(line)
+            if not m:
+                continue
+            base_kind, name = m.group(1), m.group(2)
+            modifiers = line[:m.start(1)]
+            if base_kind == "class" and re.search(r"\bdata\b", modifiers):
+                kind = "data class"
+            elif base_kind == "class" and re.search(r"\benum\b", modifiers):
+                kind = "enum class"
+            elif base_kind == "class" and re.search(r"\bsealed\b", modifiers):
+                kind = "sealed class"
+            elif base_kind == "class" and re.search(r"\babstract\b", modifiers):
+                kind = "abstract class"
+            else:
+                kind = base_kind
+            ctor = ""
+            if kind in ("class", "data class", "sealed class", "abstract class"):
+                tail = "\n".join(lines[idx:idx + 5])
+                name_pos = tail.find(name)
+                paren_pos = tail.find("(", name_pos + len(name)) if name_pos >= 0 else -1
+                brace_pos = tail.find("{", name_pos + len(name)) if name_pos >= 0 else -1
+                if paren_pos >= 0 and (brace_pos < 0 or paren_pos < brace_pos):
+                    ctor = _balanced_parens(tail, paren_pos)
+            declarations.append({"name": name, "kind": kind, "ctor": ctor})
+    elif suffix == ".java":
+        for idx, line in enumerate(lines):
+            m = _JAVA_TYPE_RE.match(line)
+            if not m:
+                continue
+            kind, name = m.group(1), m.group(2)
+            ctor = ""
+            if kind == "record":
+                tail = "\n".join(lines[idx:idx + 5])
+                paren_pos = tail.find("(", tail.find(name) + len(name))
+                if paren_pos >= 0:
+                    ctor = _balanced_parens(tail, paren_pos)
+            elif kind == "class":
+                ctor_m = re.search(
+                    rf"(?:public|private|protected)\s+{re.escape(name)}\s*\(([^)]*)\)", text or "")
+                ctor = ctor_m.group(1).strip() if ctor_m else ""
+            declarations.append({"name": name, "kind": kind, "ctor": ctor})
+    elif suffix == ".py":
+        for m in re.finditer(r"^class\s+([A-Za-z_]\w*)", text or "", re.MULTILINE):
+            name = m.group(1)
+            span = (text or "")[m.start():]
+            next_class = re.search(r"^class\s+", span[len(name) + 6:], re.MULTILINE)
+            if next_class:
+                span = span[:len(name) + 6 + next_class.start()]
+            init_m = re.search(r"def\s+__init__\s*\(self,?\s*([^)]*)\)", span)
+            declarations.append({
+                "name": name, "kind": "class",
+                "ctor": init_m.group(1).strip() if init_m else ""})
+    elif suffix in (".cpp", ".cc", ".cxx", ".h", ".hpp"):
+        for line in lines:
+            m = _CPP_TYPE_RE.match(line)
+            if m and not line.rstrip().endswith(";"):
+                head = line.split(m.group(1))[0]
+                kind = "struct" if re.search(r"\bstruct\b", head) else (
+                    "enum" if re.search(r"\benum\b", head) else "class")
+                declarations.append({"name": m.group(1), "kind": kind, "ctor": ""})
+    elif suffix in (".js", ".ts", ".jsx", ".tsx"):
+        for m in _JS_TYPE_RE.finditer(text or ""):
+            name = m.group(1)
+            ctor_m = re.search(r"constructor\s*\(([^)]*)\)", text or "")
+            declarations.append({"name": name, "kind": "class",
+                                 "ctor": ctor_m.group(1).strip() if ctor_m else ""})
+    return declarations
+
+
+def _typed_signature_lines(rel: str, text: str) -> list[str]:
+    """Liniile de tip pentru semnăturile unui vecin (PR #33): felul tipului +
+    cum se construiește, spus explicit modelului — `object` = singleton fără
+    constructor, interfață/enum = neinstanțiabile, clasă = constructorul ei."""
+    lines_out: list[str] = []
+    suffix = Path(rel).suffix.lower()
+    for decl in _type_declarations(rel, text)[:6]:
+        name, kind, ctor = decl["name"], decl["kind"], decl["ctor"]
+        params = ctor if len(ctor) <= 120 else ctor[:117].rstrip() + "…"
+        if kind == "object":
+            lines_out.append(
+                f"object {name} — singleton, fără constructor "
+                f"(use {name}.method() directly; NEVER write {name}())")
+        elif kind == "interface":
+            lines_out.append(
+                f"interface {name} — cannot be instantiated directly "
+                "(use an existing implementation)")
+        elif kind in ("enum", "enum class"):
+            lines_out.append(f"{kind} {name} — cannot be instantiated")
+        elif kind == "abstract class":
+            lines_out.append(f"abstract class {name} — cannot be instantiated directly")
+        elif suffix in (".js", ".ts", ".jsx", ".tsx"):
+            lines_out.append(f"class {name} — constructor: new {name}({params})")
+        elif suffix in (".cpp", ".cc", ".cxx", ".h", ".hpp"):
+            lines_out.append(f"{kind} {name}")
+        else:
+            lines_out.append(f"{kind} {name} — constructor: {name}({params})")
+    return lines_out
+
+
 def _summarize_signatures(rel: str, text: str, max_sigs: int = 20) -> str:
     """Semnăturile reale rezumate ale unui vecin: clase + metode publice, fără corpuri.
 
@@ -1849,9 +2042,12 @@ def _summarize_signatures(rel: str, text: str, max_sigs: int = 20) -> str:
         kept.append(sig)
         if len(kept) >= max_sigs:
             break
-    if not kept:
+    # PR #33: liniile de tip declarate merg primele — ele decid cum se
+    # folosește tipul (singleton/clasă/interfață), nu doar ce metode are.
+    typed = _typed_signature_lines(rel, text)
+    if not kept and not typed:
         return ""
-    return "[signatures]\n" + "\n".join(kept)
+    return "[signatures]\n" + "\n".join(typed + kept)
 
 
 def build_project_map(project_dir: str, exclude: Optional[set[str]] = None, budget: int = 5000) -> str:
@@ -1870,9 +2066,10 @@ def build_project_map(project_dir: str, exclude: Optional[set[str]] = None, budg
         except (OSError, ValueError):
             continue
         sigs = _extract_signatures(rel, text)
-        if not sigs:
+        typed = _typed_signature_lines(rel, text)  # PR #33: tipul declarat, înaintea metodelor
+        if not sigs and not typed:
             continue
-        block = f"{rel}:\n" + "\n".join(f"  {s}" for s in sigs[:20])
+        block = f"{rel}:\n" + "\n".join(f"  {s}" for s in typed + sigs[:20])
         if used + len(block) > budget:
             break
         parts.append(block)
@@ -2622,6 +2819,7 @@ class PipelineWorker(QThread):
                     on_token=self._on_token, cancel=self.cancel, contract=contract,
                     attempt=2,  # reparare → modelul principal, nu cel rapid
                     force_full=is_xml,  # scheletul XML se rescrie complet, nu prin patch
+                    on_log=lambda msg: self.agent_log.emit(msg, "warn"),
                 )
             except ModelRefusalError as exc:
                 self._flush()
@@ -2766,6 +2964,7 @@ class PipelineWorker(QThread):
                         on_token=self._on_token, cancel=self.cancel,
                         attempt=retry + 1,
                         done_symbols=done, remaining_symbols=remaining,
+                        on_log=lambda msg: self.agent_log.emit(msg, "warn"),
                     )
                 except ModelRefusalError as exc:
                     self._flush()
@@ -3029,6 +3228,7 @@ class PipelineWorker(QThread):
                         feedback=feedback,
                         on_token=self._on_token, cancel=self.cancel,
                         contract=contract, attempt=try_no,
+                        on_log=lambda msg: self.agent_log.emit(msg, "warn"),
                     )
                 except ModelRefusalError as exc:
                     self._flush()
@@ -3400,6 +3600,7 @@ class PipelineWorker(QThread):
                         feedback=(feedback or "") + remote_feedback_block if remote_feedback_block else feedback,
                         on_token=self._on_token, cancel=self.cancel,
                         contract=contract, attempt=attempt, force_full=force_full,
+                        on_log=lambda msg: self.agent_log.emit(msg, "warn"),
                     )
                 except ModelRefusalError as exc:
                     # Refuzul modelului nu arde încercarea: aceeași sarcină ar
@@ -4036,6 +4237,7 @@ class PipelineWorker(QThread):
                 project_files=self._index_paths(),
                 on_token=self._on_token, cancel=self.cancel,
                 attempt=round_idx,
+                on_log=lambda msg: self.agent_log.emit(msg, "warn"),
             )
             self._flush()
         except (PatchError, AgentError) as exc:
