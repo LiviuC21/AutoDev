@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from runner import (
     RunResult, android_local_config_problems, check_syntax_only,
+    viewbinding_problems,
     deploy_and_capture_android, detect_project_type, export_windows_exe,
     gradle_error_excerpt, gradle_fallback_file,
     load_android_spec, open_android_studio, prepare_android_project,
@@ -799,6 +800,301 @@ _CROSSFILE_COMMON_METHODS = {
 }
 
 
+# --------------------------------------------------------------------------- #
+# Aritatea și tipul de întoarcere la apelurile între fișiere (PR #35)
+#
+# Cazul real (WizMusic, 2026-12-21, commit 3074025): plasa între fișiere
+# prindea numele inexistente, dar nu numărul de argumente sau tipul folosit
+# greșit — `playNext()` fără contextul obligatoriu, `downloadSong(...)` cu
+# 3 din 4 argumente (lipsea onProgress) și rezultatul `File?` tratat ca
+# `Result` (.isSuccess/.getOrNull). Toate au picat abia la Gradle. Aici
+# semnăturile reale se parsează în parametri (cu valori implicite) + tip de
+# întoarcere, iar apelurile se verifică determinist. Conservator: overload-uri
+# (se semnalează doar dacă nicio semnătură nu acceptă apelul), vararg/rest
+# și spread opresc verificarea de număr, tipurile necunoscute nu se judecă.
+# --------------------------------------------------------------------------- #
+
+def _split_top_level(text: str) -> list[str]:
+    """Împarte la virgulele de nivel superior (paranteze/acolade echilibrate)."""
+    parts: list[str] = []
+    depth = 0
+    current: list[str] = []
+    for ch in text or "":
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        if ch == "," and depth == 0:
+            parts.append("".join(current).strip())
+            current = []
+        else:
+            current.append(ch)
+    tail = "".join(current).strip()
+    if tail:
+        parts.append(tail)
+    return [p for p in parts if p]
+
+
+def _has_top_level_default(param: str) -> bool:
+    """Parametrul are valoare implicită (`=` la nivel superior, nu `==`)."""
+    depth = 0
+    for i, ch in enumerate(param):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == "=" and depth == 0:
+            prev = param[i - 1] if i > 0 else ""
+            nxt = param[i + 1] if i + 1 < len(param) else ""
+            if prev not in "=!<>" and nxt != "=":
+                return True
+    return False
+
+
+def _parse_param_list(params_text: str, suffix: str) -> tuple[list[dict], bool]:
+    """Parametrii unei semnături: [{name, required}] + are_vararg.
+
+    Kotlin: `context: Context, onProgress: ((Float, Long) -> Unit)? = null`.
+    Java: `Context context, String... rest`. Python: `self, a, b=1, *args`.
+    JS/TS: `a, b = 1, ...rest`. Numele necunoscute rămân "" (verificarea de
+    argumente numite se oprește atunci, numărul rămâne verificabil)."""
+    params: list[dict] = []
+    variadic = False
+    for raw in _split_top_level(params_text):
+        p = raw.strip()
+        if not p:
+            continue
+        if p.startswith("*") or p.startswith("...") or "..." in p.split("=")[0]:
+            variadic = True
+            continue
+        if suffix == ".py" and p in ("self", "cls"):
+            continue
+        if suffix == ".py" and p == "/":
+            continue
+        has_default = _has_top_level_default(p)
+        name = ""
+        if suffix in (".kt", ".kts"):
+            m = re.search(r"(?:^|\s)(\w+)\s*:", p)
+            name = m.group(1) if m else ""
+        elif suffix == ".java":
+            tokens = re.findall(r"[A-Za-z_]\w*", p.split("=")[0])
+            name = tokens[-1] if len(tokens) >= 2 else ""
+        elif suffix == ".py":
+            m = re.match(r"(\w+)", p)
+            name = m.group(1) if m else ""
+        else:  # JS/TS
+            m = re.match(r"(\w+)", p)
+            name = m.group(1) if m else ""
+        params.append({"name": name, "required": not has_default})
+    return params, variadic
+
+
+def _balanced_parens_span(text: str, open_idx: int) -> tuple[str, int]:
+    """(textul interior, poziția de după paranteza închisă) sau ("", -1)."""
+    depth = 0
+    for i in range(open_idx, len(text)):
+        ch = text[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return text[open_idx + 1:i].replace("\n", " "), i + 1
+    return "", -1
+
+
+def _peer_method_specs(rel: str, text: str) -> dict[str, list[dict]]:
+    """Semnăturile parsate ale metodelor unui fișier vecin.
+
+    {metodă: [{params, variadic, return_type, signature}]} — overload-urile
+    păstrează toate variantele. Parsarea e deterministă și conservatoare:
+    ce nu se parsează sigur nu intră (verificarea tace, nu ghicește)."""
+    suffix = Path(rel).suffix.lower()
+    specs: dict[str, list[dict]] = {}
+    if suffix not in (".kt", ".java", ".py", ".js", ".ts"):
+        return specs
+    scrubbed = _scrub_strings_comments(text or "")
+
+    def add(name: str, params_text: str, return_type: str, signature: str) -> None:
+        if not name or name in ("if", "for", "while", "when", "catch", "return"):
+            return
+        params, variadic = _parse_param_list(params_text, suffix)
+        specs.setdefault(name, []).append({
+            "params": params, "variadic": variadic,
+            "return_type": (return_type or "").strip(),
+            "signature": signature.strip()[:220],
+        })
+
+    if suffix == ".kt":
+        for m in re.finditer(r"\bfun\s+(?:<[^>]+>\s*)?(?:[\w<>?,.\[\] ]+\.)?(\w+)\s*\(",
+                             scrubbed):
+            name = m.group(1)
+            open_idx = scrubbed.find("(", m.start())
+            params_text, end = _balanced_parens_span(scrubbed, open_idx)
+            if end < 0:
+                continue
+            tail = scrubbed[end:end + 120]
+            ret = ""
+            rm = re.match(r"\s*:\s*([\w<>?,.\[\] ]+?)(?=\s*(?:\{|=|\n|$))", tail)
+            if rm:
+                ret = rm.group(1).strip()
+            add(name, params_text, ret,
+                f"fun {name}({params_text})" + (f": {ret}" if ret else ""))
+    elif suffix == ".java":
+        for m in re.finditer(
+                r"(?:public|private|protected)\s+(?:static\s+|final\s+|synchronized\s+)*"
+                r"([\w<>\[\],.?]+)\s+(\w+)\s*\(", scrubbed):
+            name = m.group(2)
+            open_idx = scrubbed.find("(", m.start())
+            params_text, end = _balanced_parens_span(scrubbed, open_idx)
+            if end < 0:
+                continue
+            add(name, params_text, m.group(1),
+                f"{m.group(1)} {name}({params_text})")
+    elif suffix == ".py":
+        for m in re.finditer(r"^\s*(?:async\s+)?def\s+(\w+)\s*\(", scrubbed, re.M):
+            name = m.group(1)
+            open_idx = scrubbed.find("(", m.start())
+            params_text, end = _balanced_parens_span(scrubbed, open_idx)
+            if end < 0:
+                continue
+            tail = scrubbed[end:end + 80]
+            ret = ""
+            rm = re.match(r"\s*->\s*([\w\[\], |.'\"]+?)(?=\s*:)", tail)
+            if rm:
+                ret = rm.group(1).strip()
+            add(name, params_text, ret,
+                f"def {name}({params_text})" + (f" -> {ret}" if ret else ""))
+    else:  # JS/TS
+        for m in re.finditer(
+                r"(?:function\s+(\w+)|(?:const|let|var)\s+(\w+)\s*=\s*(?:async\s*)?|"
+                r"^\s*(?:async\s+)?(\w+)\s*)\s*\(", scrubbed, re.M):
+            name = m.group(1) or m.group(2) or m.group(3)
+            if not name:
+                continue
+            open_idx = scrubbed.find("(", m.start())
+            params_text, end = _balanced_parens_span(scrubbed, open_idx)
+            if end < 0:
+                continue
+            tail = scrubbed[end:end + 80]
+            ret = ""
+            rm = re.match(r"\s*:\s*([\w<>?,.\[\] |]+?)(?=\s*(?:\{|=>|\n|$))", tail)
+            if rm:
+                ret = rm.group(1).strip()
+            add(name, params_text, ret, f"{name}({params_text})")
+    return specs
+
+
+def _call_arguments(scrubbed: str, open_idx: int) -> Optional[tuple[list[str], int]]:
+    """Argumentele unui apel de la `open_idx` (paranteza deschisă).
+
+    Întoarce (segmente, poziția de după paranteza închisă) sau None când
+    parantezele nu se echilibrează (apel neparsabil — verificarea tace).
+    Lambda-ul final Kotlin (`metodă(...) { ... }`) contează ca un argument
+    pozițional în plus (ultimul parametru funcțional)."""
+    depth = 0
+    for i in range(open_idx, len(scrubbed)):
+        ch = scrubbed[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                inner = scrubbed[open_idx + 1:i]
+                args = _split_top_level(inner) if inner.strip() else []
+                end = i + 1
+                j = end
+                while j < len(scrubbed) and scrubbed[j] in " \t":
+                    j += 1
+                if j < len(scrubbed) and scrubbed[j] == "{":
+                    args = args + ["<trailing lambda>"]
+                return args, end
+    return None
+
+
+_RESULT_MEMBERS = ("isSuccess", "isFailure", "getOrNull", "getOrThrow",
+                   "exceptionOrNull")
+
+
+def _arity_type_problems(display: str, method: str, specs: list[dict],
+                         args: list[str], suffix: str,
+                         return_use: str) -> list[str]:
+    """Problemele de număr/tip pentru un apel concret (PR #35).
+
+    `return_use` = membrul Result folosit pe rezultat ("" dacă niciunul).
+    Se semnalează doar dacă NICIUN overload nu acceptă apelul."""
+    problems: list[str] = []
+    positional = 0
+    named: list[str] = []
+    spread = False
+    for arg in args:
+        a = arg.strip()
+        if a.startswith("*"):
+            spread = True
+            continue
+        nm = re.match(r"^(\w+)\s*=(?!=)", a) if suffix in (".kt", ".py") else None
+        if nm:
+            named.append(nm.group(1))
+        else:
+            positional += 1
+    provided = positional + len(named)
+
+    def accepts(spec: dict) -> bool:
+        params = spec["params"]
+        required = sum(1 for p in params if p["required"])
+        if provided < required:
+            return False
+        if not spec["variadic"] and not spread and provided > len(params):
+            return False
+        names = {p["name"] for p in params if p["name"]}
+        if named and names and not set(named) <= names:
+            return False
+        return True
+
+    if not any(accepts(s) for s in specs):
+        spec = specs[0]
+        params = spec["params"]
+        required_names = [p["name"] or "?" for p in params if p["required"]]
+        all_names = [p["name"] or "?" for p in params]
+        if provided < len(required_names):
+            detail_ro = (f"lipsesc argumente obligatorii "
+                         f"({', '.join(required_names)}) — apelul dă "
+                         f"{provided} din {len(params)}")
+            detail_en = (f"missing required argument(s) "
+                         f"({', '.join(required_names)}); the call passes "
+                         f"{provided} of {len(params)}")
+        elif named and {p['name'] for p in params if p['name']} and \
+                not set(named) <= {p['name'] for p in params if p['name']}:
+            detail_ro = (f"argumente numite necunoscute "
+                         f"({', '.join(named)}); parametrii reali: "
+                         f"{', '.join(all_names)}")
+            detail_en = (f"unknown named argument(s) ({', '.join(named)}); "
+                         f"real parameters: {', '.join(all_names)}")
+        else:
+            detail_ro = (f"prea multe argumente ({provided} date, "
+                         f"{len(params)} parametri reali)")
+            detail_en = (f"too many arguments ({provided} passed, "
+                         f"{len(params)} real parameters)")
+        problems.append(
+            f"[cross-file] Apelul {display}.{method}() are numărul/tipul "
+            f"de argumente greșit: {detail_ro}. Semnătura reală: "
+            f"{spec['signature']}. / Call {display}.{method}() has wrong "
+            f"arguments: {detail_en}. Real signature: {spec['signature']}.")
+    if return_use:
+        for spec in specs:
+            ret = spec["return_type"]
+            if ret and "Result" not in ret and len(ret) > 1:
+                problems.append(
+                    f"[cross-file] Rezultatul lui {display}.{method}() e "
+                    f"`{ret}`, nu Result — `.{return_use}` nu există pe el. "
+                    f"Tratează rezultatul după tipul real (null/verificare "
+                    f"de existență), nu ca Result. / {display}.{method}() "
+                    f"returns `{ret}`, not Result — `.{return_use}` does "
+                    f"not exist on it. Handle the real return type.")
+                break
+    return problems
+
+
 def _cross_file_call_problems(project_dir: str, rel: str,
                               code: str) -> tuple[list[str], list[str]]:
     """Verificare programatică între fișiere: chemări `Vecin.metodă()` inexistente.
@@ -852,7 +1148,8 @@ def _cross_file_call_problems(project_dir: str, rel: str,
                 methods.setdefault(fn.group(1), sig)
         if not methods:
             continue
-        entry = {"rel": peer_rel, "methods": methods}
+        entry = {"rel": peer_rel, "methods": methods,
+                 "specs": _peer_method_specs(peer_rel, text)}
         for name in class_names + [Path(peer_rel).stem]:
             peers.setdefault(name.lower(), {**entry, "display": name})
 
@@ -907,15 +1204,79 @@ def _cross_file_call_problems(project_dir: str, rel: str,
         instantiation_problems.append(reason)
         if info["rel"] not in peer_rels:
             peer_rels.append(info["rel"])
+    # PR #35: variabilele locale cu tip de vecin (`val musicPlayerManager =
+    # MusicPlayerManager`, `val ytdlManager: YtdlManager = ...`, Java
+    # `MusicPlayerManager player = ...`, Python `mgr = Manager()`, JS
+    # `const mgr = new Manager()`) — apelurile prin ele se verifică la fel
+    # ca apelurile prin numele clasei (cazul real: playNext() fără context).
+    var_types: dict[str, str] = {}
+    for vm in re.finditer(
+            r"\b(?:val|var)\s+(\w+)\s*(?::\s*([\w<>?]+))?\s*=\s*(\w+)(?!\s*\.)",
+            scrubbed):
+        # RHS urmat de `.` e un apel de metodă (`val result =
+        # ytdlManager.downloadSong(...)`), nu referința la singleton:
+        # tipul variabilei e tipul de întoarcere, nu YtdlManager.
+        type_name = (vm.group(2) or vm.group(3) or "").split("<")[0].rstrip("?")
+        if type_name.lower() in peers:
+            var_types[vm.group(1).lower()] = type_name.lower()
+    for vm in re.finditer(r"\b([A-Z]\w*)\s+(\w+)\s*=", scrubbed):
+        if vm.group(1).lower() in peers:
+            var_types.setdefault(vm.group(2).lower(), vm.group(1).lower())
+    for vm in re.finditer(r"\b(\w+)\s*=\s*(?:new\s+)?([A-Z]\w*)\s*\(", scrubbed):
+        if vm.group(2).lower() in peers:
+            var_types.setdefault(vm.group(1).lower(), vm.group(2).lower())
+
     seen: set[tuple[str, str]] = set()
-    for receiver, method in re.findall(
+    arity_problems: list[str] = []
+    arity_seen: set[tuple[str, str, str]] = set()
+    for cm in re.finditer(
             r"(?<![\w.])([A-Za-z_]\w*)\s*\.\s*([A-Za-z_]\w*)\s*\(", scrubbed):
+        receiver, method = cm.group(1), cm.group(2)
         if receiver in ("this", "super", "self", "cls"):
             continue
-        peer = peers.get(receiver.lower())
+        peer = peers.get(receiver.lower()) or peers.get(
+            var_types.get(receiver.lower(), ""))
         if peer is None:
             continue
-        if (method in peer["methods"] or method in global_defined
+        if method in peer["methods"]:
+            # PR #35: metoda există — verificăm numărul de argumente și
+            # folosirea tipului de întoarcere (cazurile reale: playNext()
+            # fără context, downloadSong cu 3/4 argumente, File? tratat
+            # ca Result).
+            specs = peer.get("specs", {}).get(method) or []
+            if specs:
+                open_idx = scrubbed.find("(", cm.start())
+                parsed = _call_arguments(scrubbed, open_idx)
+                if parsed is not None:
+                    args, end = parsed
+                    return_use = ""
+                    chained = re.match(
+                        r"\s*\.\s*(\w+)", scrubbed[end:end + 40])
+                    if chained and chained.group(1) in _RESULT_MEMBERS:
+                        return_use = chained.group(1)
+                    if not return_use:
+                        assign = re.search(
+                            r"(?:val|var|let|const)?\s*(\w+)\s*=\s*$",
+                            scrubbed[max(0, cm.start() - 60):cm.start()])
+                        if assign:
+                            var = assign.group(1)
+                            use = re.search(
+                                rf"\b{re.escape(var)}\s*\.\s*"
+                                rf"({'|'.join(_RESULT_MEMBERS)})\b",
+                                scrubbed[end:])
+                            if use:
+                                return_use = use.group(1)
+                    for prob in _arity_type_problems(
+                            peer["display"], method, specs, args,
+                            suffix, return_use):
+                        akey = (peer["rel"], method, prob[:60])
+                        if akey not in arity_seen:
+                            arity_seen.add(akey)
+                            arity_problems.append(prob)
+                            if peer["rel"] not in peer_rels:
+                                peer_rels.append(peer["rel"])
+            continue
+        if (method in global_defined
                 or method in _CROSSFILE_COMMON_METHODS
                 or re.fullmatch(r"component\d+", method)):
             continue
@@ -931,7 +1292,7 @@ def _cross_file_call_problems(project_dir: str, rel: str,
             f"the absent name. Do NOT call {method}.")
         if peer["rel"] not in peer_rels:
             peer_rels.append(peer["rel"])
-    return (instantiation_problems + problems)[:5], peer_rels
+    return (instantiation_problems + arity_problems + problems)[:5], peer_rels
 
 
 # --------------------------------------------------------------------------- #
@@ -1474,6 +1835,298 @@ def _web_overlap_findings(project_dir: str) -> list[dict]:
     return findings
 
 
+# --------------------------------------------------------------------------- #
+# Ajungibilitatea drumurilor de acțiune (PR #35)
+#
+# Cazul real (WizMusic, 2026-12-21, commit 3074025): plasa de capacități
+# număra apelul textual, dar „legat" nu înseamnă „ajungibil de utilizator" —
+# performSearch era definită dar nechemată de niciun declanșator, filtrul
+# bibliotecii nu avea listener, TabLayout-ul nu avea taburi, iar redarea
+# chema togglePlayPause în loc de playSong (playSong era chemat doar intern
+# în MusicPlayerManager, deci plasa îl vedea „legat"). Aici construim
+# închiderea de ajungibilitate: rădăcini = metodele de ciclu de viață,
+# declanșatoarele UI înregistrate, callback-urile de adaptor și handler-ele
+# din XML/HTML; o metodă e ajungibilă dacă e chemată dintr-o rădăcină sau
+# dintr-o metodă ajungibilă. Conservator: numele referite oriunde altundeva
+# în proiect nu se semnalează (ratăm, nu semnalăm fals).
+# --------------------------------------------------------------------------- #
+
+_LIFECYCLE_ROOT_NAMES = {
+    "main", "onCreate", "onStart", "onResume", "onPause", "onStop",
+    "onDestroy", "onRestart", "onCreateView", "onViewCreated",
+    "onActivityResult", "onRequestPermissionsResult", "onOptionsItemSelected",
+    "onCreateOptionsMenu", "onBackPressed", "onNewIntent", "onAttach",
+    "onDetach", "onDestroyView", "onSaveInstanceState",
+    "onRestoreInstanceState", "onConfigurationChanged",
+}
+
+_TRIGGER_PATTERNS = (
+    "setOnClickListener", "setOnLongClickListener", "setOnTouchListener",
+    "setOnEditorActionListener", "addTextChangedListener",
+    "addOnTabSelectedListener", "setOnItemClickListener",
+    "setOnItemSelectedListener", "setOnCheckedChangeListener",
+    "setOnSeekBarChangeListener", "setOnRefreshListener",
+    "addOnScrollListener", "setOnQueryTextListener", "observe(",
+    "setOnItemLongClickListener", "setNavigationItemSelectedListener",
+    "addEventListener", "setOnClickListener", "setOnKeyListener",
+)
+
+# Declanșatoare Python (tkinter/Qt/CLI): numele pasate ca callback sunt rădăcini.
+_PY_CALLBACK_KWARGS = ("command=", "bind(", ".connect(", "after(", "on_click",
+                      "on_press", "callback=", "handler=")
+
+
+def _camel_from_id(view_id: str) -> str:
+    parts = view_id.split("_")
+    return parts[0] + "".join(p[:1].upper() + p[1:] for p in parts[1:])
+
+
+def _glue_files(sources: dict[str, str], entry_file: str) -> list[str]:
+    """Fișierele de legătură/intrare unde trăiesc declanșatoarele UI."""
+    glue: list[str] = []
+    if entry_file and entry_file in sources:
+        glue.append(entry_file)
+    for rel in sorted(sources):
+        name = Path(rel).name
+        if name.endswith(("Activity.kt", "Activity.java", "Fragment.kt",
+                          "Fragment.java")) and rel not in glue:
+            glue.append(rel)
+    if not glue:
+        entry_names = ("main.py", "app.py", "main.js", "index.js", "app.js",
+                       "main.ts", "index.ts", "Main.java", "main.cpp",
+                       "main.cc", "main.cxx", "main.kt")
+        for cand in entry_names:
+            glue.extend(r for r in sorted(sources)
+                        if Path(r).name == cand and r not in glue)
+    return glue
+
+
+def _reachable_methods(rel: str, text: str,
+                       extra_roots: Optional[set[str]] = None) -> tuple[set[str], dict[str, str]]:
+    """Închiderea de ajungibilitate a metodelor unui fișier.
+
+    Întoarce (nume ajungibile, {nume: corp}). Rădăcini: ciclul de viață,
+    override-urile, metodele referite în înregistrările de declanșatoare
+    (inclusiv `::nume`), callback-urile Python (command=/bind/connect),
+    handler-ele din XML/HTML (extra_roots) și — la Python — codul de nivel
+    superior + blocul `if __name__`. Apoi, tranzitiv: o metodă chemată
+    dintr-un corp ajungibil e ajungibilă (lambda-urile din corpurile
+    rădăcină fac parte din corp, deci apelurile lor contează)."""
+    suffix = Path(rel).suffix.lower()
+    scrubbed = _scrub_strings_comments(text)
+    bodies: dict[str, str] = {}
+    for name, body, _line in _function_bodies(text, rel):
+        bodies.setdefault(name, body)
+    lines = (text or "").splitlines()
+    roots: set[str] = set(extra_roots or set())
+    for name in bodies:
+        if name in _LIFECYCLE_ROOT_NAMES or name in _CAPABILITY_EXEMPT_NAMES:
+            roots.add(name)
+        # Convenția handler-elor Android/UI: metodele `onXxx` sunt
+        # callback-uri înregistrate (onClick, onItemClick, onTabSelected,
+        # onSongClick...) — rădăcini prin convenție. Un handler mort fără
+        # înregistrare poate scăpa aici, dar plasele de câmpuri fără
+        # listener și de capacități prind ruperea vizibilă utilizatorului.
+        if re.match(r"^on[A-Z]", name):
+            roots.add(name)
+    # Override-uri: chemate de framework.
+    for idx, line in enumerate(lines):
+        if "override" in line or "@Override" in line:
+            m = re.search(r"\bfun\s+(\w+)\s*\(|[\w<>\[\]]+\s+(\w+)\s*\(", line)
+            if m:
+                roots.add(m.group(1) or m.group(2))
+            if "@Override" in line and idx + 1 < len(lines):
+                m2 = re.search(r"[\w<>\[\]]+\s+(\w+)\s*\(", lines[idx + 1])
+                if m2:
+                    roots.add(m2.group(1))
+    # Referințe ::nume și nume în zonele de declanșatoare.
+    for name in bodies:
+        if re.search(rf"::{re.escape(name)}\b", scrubbed):
+            roots.add(name)
+    for pattern in _TRIGGER_PATTERNS:
+        for m in re.finditer(re.escape(pattern), scrubbed):
+            zone = scrubbed[m.start():m.start() + 700]
+            for name in bodies:
+                if re.search(rf"\b{re.escape(name)}\s*\(", zone):
+                    roots.add(name)
+    if suffix == ".py":
+        for kw in _PY_CALLBACK_KWARGS:
+            for m in re.finditer(re.escape(kw), scrubbed):
+                zone = scrubbed[m.start():m.start() + 200]
+                for name in bodies:
+                    if re.search(rf"\b{re.escape(name)}\b", zone):
+                        roots.add(name)
+        # Cod de nivel superior (în afara funcțiilor) + blocul __main__:
+        # apelurile de acolo sunt rădăcini. Liniile de declarație
+        # (def/class) nu sunt apeluri — `def dead_action():` nu își
+        # cheamă singură funcția.
+        top_level = "\n".join(
+            line for line in scrubbed.splitlines()
+            if line and not line[0].isspace()
+            and not re.match(r"(?:async\s+)?(?:def|class)\s+", line))
+        for name in bodies:
+            if re.search(rf"\b{re.escape(name)}\s*\(", top_level):
+                roots.add(name)
+    if suffix in (".js", ".ts"):
+        # Apeluri la nivel superior (în afara corpurilor de funcție).
+        body_text = "\n".join(bodies.values())
+        top_level = scrubbed
+        for name in bodies:
+            if re.search(rf"\b{re.escape(name)}\s*\(", top_level) and \
+                    len(re.findall(rf"\b{re.escape(name)}\s*\(", top_level)) > \
+                    len(re.findall(rf"\b{re.escape(name)}\s*\(", body_text)):
+                roots.add(name)
+    reachable: set[str] = set(roots) & set(bodies) | (roots - set(bodies))
+    changed = True
+    while changed:
+        changed = False
+        for name in list(reachable):
+            body = bodies.get(name, "")
+            for callee in bodies:
+                if callee not in reachable and re.search(
+                        rf"\b{re.escape(callee)}\s*\(", body):
+                    reachable.add(callee)
+                    changed = True
+    return reachable, bodies
+
+
+def _reachability_findings(project_dir: str, project_type: str,
+                           entry_file: str,
+                           sources: dict[str, str]) -> list[dict]:
+    """Drumuri de acțiune moarte: metode definite, dar neajungibile.
+
+    Patru feluri de constatări (cazurile reale WizMusic 2026-12-21):
+    (a) metodă de acțiune în fișierul de legătură, nechemată din niciun
+        declanșator (performSearch, filterLibrary);
+    (b) capacitate de furnizor chemată doar din cod neajungibil sau doar
+        intern în fișierul furnizor (playSong);
+    (c) TabLayout fără taburi (nici TabItem în XML, nici addTab în cod);
+    (d) câmp de căutare/filtru fără listener (nici text watcher, nici IME,
+        nici buton de lupă legat)."""
+    findings: list[dict] = []
+    if not sources:
+        return findings
+    glue_files = _glue_files(sources, entry_file)
+    if not glue_files:
+        return findings
+    providers = _capability_provider_files(list(sources), project_type)
+
+    # Handler-e numite din layout-uri (android:onClick) și HTML (onclick).
+    xml_roots: set[str] = set()
+    layout_texts: dict[str, str] = {}
+    for rel in list_project_files(project_dir, limit=300):
+        suffix = Path(rel).suffix.lower()
+        if suffix not in (".xml", ".html", ".htm"):
+            continue
+        try:
+            path = safe_join(project_dir, rel)
+            if not path.is_file() or path.stat().st_size > MAX_MAP_FILE_BYTES:
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            continue
+        if suffix == ".xml" and "/layout" in rel.replace("\\", "/"):
+            layout_texts[rel] = text
+        for m in re.finditer(
+                r'(?:android:onClick|onclick)\s*=\s*"(\w+)', text):
+            xml_roots.add(m.group(1))
+        for m in re.finditer(r"addEventListener\s*\([^)]*?(\w+)\s*\)", text):
+            xml_roots.add(m.group(1))
+
+    reachable_by_glue: dict[str, set[str]] = {}
+    bodies_by_glue: dict[str, dict[str, str]] = {}
+    for glue in glue_files:
+        reachable, bodies = _reachable_methods(
+            glue, sources[glue], extra_roots=xml_roots)
+        reachable_by_glue[glue] = reachable
+        bodies_by_glue[glue] = bodies
+
+    # Corpusul referințelor din afara fișierului: un nume referit în alt
+    # fișier nu se semnalează aici (coliziunile maschează — conservator).
+    scrubbed_all = {r: _scrub_strings_comments(t) for r, t in sources.items()}
+
+    # (a) Metode de acțiune neajungibile în fișierele de legătură.
+    for glue in glue_files:
+        reachable = reachable_by_glue[glue]
+        bodies = bodies_by_glue[glue]
+        others = "\n".join(t for r, t in scrubbed_all.items() if r != glue)
+        for name in sorted(bodies):
+            if name in reachable:
+                continue
+            if name in _CAPABILITY_EXEMPT_NAMES or name in _LIFECYCLE_ROOT_NAMES:
+                continue
+            if name.startswith("_") or name == "constructor":
+                continue
+            if re.search(rf"\b{re.escape(name)}\b", others):
+                continue  # referită din alt fișier: nu judecăm aici
+            findings.append({"kind": "dead_action", "rel": glue, "name": name})
+
+    # (b) Capacități chemate doar din cod neajungibil sau doar intern.
+    reachable_glue_text = ""
+    for glue in glue_files:
+        for name in reachable_by_glue[glue]:
+            reachable_glue_text += bodies_by_glue[glue].get(name, "") + "\n"
+    non_glue_text = "\n".join(
+        t for r, t in scrubbed_all.items()
+        if r not in glue_files and r not in providers)
+    for rel in sorted(providers):
+        for cap in _public_capabilities(rel, sources[rel]):
+            name = cap["name"]
+            call_re = re.compile(rf"\b{re.escape(name)}\s*\(")
+            called_reachable = bool(call_re.search(reachable_glue_text)) or \
+                bool(call_re.search(non_glue_text)) or \
+                bool(re.search(rf"::{re.escape(name)}\b", reachable_glue_text))
+            if called_reachable:
+                continue
+            # Chemtă undeva (altfel e treaba plasei de capacități nelegate)?
+            # Apelul intern exclude linia de declarație însăși
+            # (`fun playPrevious(...)` nu e o chemare).
+            called_anywhere = any(
+                call_re.search(t) for r, t in scrubbed_all.items() if r != rel)
+            provider_text = "\n".join(
+                line for line in scrubbed_all.get(rel, "").splitlines()
+                if not re.search(
+                    rf"\b(?:fun|def)\s+(?:[\w<>?,.\[\] ]+\.)?{re.escape(name)}\s*\(",
+                    line))
+            called_internal = bool(call_re.search(provider_text))
+            if called_anywhere or called_internal:
+                findings.append({
+                    "kind": "capability_unreachable", "rel": rel,
+                    "owner": cap["owner"], "name": name,
+                    "signature": cap["signature"],
+                })
+
+    # (c) TabLayout fără taburi.
+    glue_text = "\n".join(sources[g] for g in glue_files)
+    for rel, text in sorted(layout_texts.items()):
+        if "TabLayout" not in text:
+            continue
+        if "TabItem" in text or "addTab" in glue_text:
+            continue
+        findings.append({"kind": "tablayout_no_tabs", "rel": rel, "name": ""})
+
+    # (d) Câmpuri de căutare/filtru fără listener.
+    listener_present = any(p in glue_text for p in (
+        "addTextChangedListener", "setOnEditorActionListener",
+        "setOnQueryTextListener", "TextWatcher"))
+    for rel, text in sorted(layout_texts.items()):
+        for m in re.finditer(
+                r"<(\w*EditText)\b[^>]*android:id\s*=\s*\"@\+?id/(\w+)\"",
+                text):
+            view_id = m.group(2)
+            if "search" not in view_id and "filter" not in view_id:
+                continue
+            camel = _camel_from_id(view_id)
+            referenced = camel in glue_text or f"R.id.{view_id}" in glue_text
+            if referenced and listener_present:
+                continue
+            findings.append({
+                "kind": "field_no_listener", "rel": rel, "name": view_id,
+                "camel": camel,
+            })
+    return findings[:20]
+
+
 def _functional_net_tasks(project_dir: str, project_type: str,
                           entry_file: str) -> tuple[list[dict], list[str]]:
     """Task-urile plaselor funcționale + liniile de jurnal (română).
@@ -1590,7 +2243,215 @@ def _functional_net_tasks(project_dir: str, project_type: str,
         journal.append(
             f"⚠ Secțiuni Web suprapuse (plasa locală): {rel} — "
             f"{names} pornesc toate vizibile, deși JS-ul le comută.")
-    return tasks, journal
+
+    # 5) ViewBinding fără activare / include fără id (PR #35) → task pe
+    #    configurație (etapa 1) și pe layout-ul cu include-ul.
+    if "android" in (project_type or "").lower():
+        vb_problems = viewbinding_problems(project_dir)
+        gradle_rel = ("app/build.gradle.kts"
+                      if "app/build.gradle.kts" in sources
+                      or (Path(project_dir) / "app" / "build.gradle.kts").is_file()
+                      else "app/build.gradle")
+        for problem in vb_problems:
+            if problem.startswith("ViewBinding folosit fără activare"):
+                tasks.append(_net_task_contract(
+                    project_dir, gradle_rel,
+                    "Enable ViewBinding so the generated binding classes exist",
+                    ["Add buildFeatures { viewBinding = true } inside the "
+                     "android block (Groovy: buildFeatures { viewBinding "
+                     "true }). The code uses *Binding classes (e.g. "
+                     "ActivityMainBinding.inflate); without this, the "
+                     "binding class is never generated and every "
+                     "binding.* reference fails compilation.",
+                     "Keep every existing plugin, dependency, namespace "
+                     "and SDK setting unchanged."],
+                    []))
+                journal.append(
+                    "⚠ ViewBinding folosit fără activare (plasa locală) — "
+                    f"adaug viewBinding = true în {gradle_rel}.")
+            else:
+                layout_m = re.search(r"în ([\w./-]+\.xml)", problem)
+                include_m = re.search(r"include @layout/(\w+)", problem)
+                if layout_m:
+                    layout_rel = layout_m.group(1)
+                    inc_name = include_m.group(1) if include_m else "included"
+                    tasks.append(_net_task_contract(
+                        project_dir, layout_rel,
+                        "Give the <include> an id so its views are reachable through binding",
+                        [f"Add android:id=\"@+id/{inc_name}_root\" to the "
+                         f"<include> of @layout/{inc_name} in this layout. "
+                         "Without an id on the include, the included views "
+                         "are NOT accessible through ViewBinding.",
+                         "The glue code must then access the included "
+                         f"views through binding.{_camel_from_id(inc_name + '_root')}.<view> "
+                         "instead of binding.<view> directly."],
+                        []))
+                    journal.append(
+                        f"⚠ Include fără id (plasa locală): {layout_rel} "
+                        f"include @layout/{inc_name} fără android:id — "
+                        "view-urile incluse nu sunt accesibile prin binding.")
+
+    # 6) Ajungibilitatea drumurilor de acțiune (PR #35): metode definite
+    #    dar nechemate din niciun declanșator, capacități chemate doar din
+    #    cod neajungibil, TabLayout fără taburi, câmpuri fără listener.
+    unbound_names = {f["method"] for f in unbound}
+    glue_for_reach = entry_file if entry_file in sources else ""
+    if not glue_for_reach:
+        glue_candidates = _glue_files(sources, entry_file)
+        glue_for_reach = glue_candidates[0] if glue_candidates else ""
+    for finding in _reachability_findings(
+            project_dir, project_type, entry_file, sources):
+        kind = finding["kind"]
+        if kind == "dead_action":
+            rel = finding["rel"]
+            name = finding["name"]
+            low = name.lower()
+            if "search" in low:
+                trigger = ("the magnifier button next to the search field "
+                           "and the IME search action (imeOptions "
+                           "actionSearch + setOnEditorActionListener) must "
+                           f"call {name}() with the typed query; show a "
+                           "loading indicator while it runs and a visible "
+                           "success/empty/error outcome")
+            elif "filter" in low:
+                trigger = ("a text watcher (addTextChangedListener) on "
+                           f"the filter field must call {name}() on every "
+                           "change and refresh the list")
+            elif "download" in low:
+                trigger = ("the download button/callback on a search "
+                           f"result must call {name}(); progress updates "
+                           "the result item while it runs")
+            elif "delete" in low or "remove" in low:
+                trigger = ("the delete action on a library item (button "
+                           f"or long-press) must call {name}(), removing "
+                           "the stored record and the file, then refresh "
+                           "the list")
+            elif "play" in low:
+                trigger = ("tapping a song in the library must call "
+                           f"{name}() (set the playlist and index first, "
+                           "then start playback)")
+            elif "update" in low:
+                trigger = ("the update button must call "
+                           f"{name}(), with the engine state shown while "
+                           "it runs")
+            else:
+                trigger = (f"the user action {name} exists for must call "
+                           f"{name}() from its click listener, tab "
+                           "listener, item callback, or menu handler")
+            tasks.append(_net_task_contract(
+                project_dir, rel,
+                f"Wire the {name} action to a real user trigger",
+                [f"The method {name}() is defined but unreachable: no "
+                 "user trigger calls it. Wire it now: " + trigger + ".",
+                 "Keep every existing behavior and contract export; the "
+                 "project must still build green."],
+                []))
+            journal.append(
+                f"⚠ Acțiune neajungibilă (plasa locală): {rel}.{name}() "
+                "e definită, dar niciun declanșator UI nu ajunge la ea — "
+                "o leg de acțiunea ei.")
+        elif kind == "capability_unreachable":
+            if finding["name"] in unbound_names:
+                continue  # deja task de legare din plasa de capacități
+            if not glue_for_reach:
+                continue
+            owner, name = finding["owner"], finding["name"]
+            tasks.append(_net_task_contract(
+                project_dir, glue_for_reach,
+                f"Reach {owner}.{name} from a user action",
+                [f"{owner}.{name}() exists but is only called from "
+                 "unreachable code or internally inside its own file, so "
+                 "the user can never trigger it. Call it from the user "
+                 "action it exists for, in a method reached from a real "
+                 "trigger (click/IME/tab/item callback). For playback: "
+                 "set the playlist first, then call the play method — "
+                 "toggling pause on a player that never started does "
+                 f"nothing. Capability: `{finding['signature']}`. Do not "
+                 "delete the capability.",
+                 "Keep every existing behavior and contract export; the "
+                 "project must still build green."],
+                [finding["rel"]]))
+            journal.append(
+                f"⚠ Capacitate neajungibilă (plasa locală): {owner}.{name} "
+                "e chemată doar din cod neajungibil sau doar intern — "
+                f"o leg de o acțiune de utilizator în {glue_for_reach}.")
+        elif kind == "tablayout_no_tabs":
+            rel = finding["rel"]
+            tasks.append(_net_task_contract(
+                project_dir, rel,
+                "Give the TabLayout real tabs",
+                ["The TabLayout has no tabs: no TabItem elements in this "
+                 "layout and no addTab() calls in the glue code, so the "
+                 "user cannot switch sections. Add TabItem elements "
+                 "(using the existing tab string resources) or add the "
+                 "tabs from code with addTab(), and keep the tab "
+                 "selection listener switching section visibility.",
+                 "Exactly one section stays visible at start; the "
+                 "others start with android:visibility=\"gone\"."],
+                []))
+            journal.append(
+                f"⚠ TabLayout fără taburi (plasa locală): {rel} — "
+                "utilizatorul nu poate comuta secțiunile.")
+        elif kind == "field_no_listener":
+            if not glue_for_reach:
+                continue
+            view_id = finding["name"]
+            is_search = "search" in view_id
+            action = (
+                "Wire the search field: the magnifier button next to it "
+                "and the IME search action (imeOptions actionSearch + "
+                "setOnEditorActionListener) start the search; a text "
+                "watcher may stay only as a supplement."
+                if is_search else
+                "Wire the filter field with a text watcher "
+                "(addTextChangedListener) that calls the filter "
+                "capability and refreshes the list on every change.")
+            tasks.append(_net_task_contract(
+                project_dir, glue_for_reach,
+                f"Wire a listener to the {view_id} field",
+                [f"The field {view_id} (binding.{finding['camel']}) has "
+                 "no listener, so typing in it does nothing. " + action,
+                 "Show a visible loading state while the action runs and "
+                 "a visible success/empty/error outcome; errors are "
+                 "shown, never a crash."],
+                [finding["rel"]]))
+            journal.append(
+                f"⚠ Câmp fără listener (plasa locală): {view_id} din "
+                f"{finding['rel']} nu e legat de niciun declanșator — "
+                f"îl leg în {glue_for_reach}.")
+
+    # Task-urile pe același fișier se îmbină într-unul singur (cerințele se
+    # adaugă, fără duplicate) — altfel contractul salvat al ultimului task
+    # ar suprascrie cerințele celorlalte (PR #35: legare + ajungibilitate
+    # + câmpuri fără listener pot ținti același fișier de legătură).
+    merged_tasks: list[dict] = []
+    by_path: dict[str, dict] = {}
+    for task in tasks:
+        existing = by_path.get(task["path"])
+        if existing is None:
+            by_path[task["path"]] = task
+            merged_tasks.append(task)
+            continue
+        contract = existing["contract"]
+        reqs = [dict(r) for r in contract.get("requirements") or []
+                if isinstance(r, dict)]
+        for r in task["contract"].get("requirements") or []:
+            desc = str(r.get("desc", "")).strip()
+            if desc:
+                reqs.append({"id": "", "desc": desc})
+        reqs, _removed = dedupe_requirements(reqs)
+        contract["requirements"] = reqs
+        deps = list(contract.get("depends_on") or [])
+        for d in task["contract"].get("depends_on") or []:
+            if d not in deps:
+                deps.append(d)
+        contract["depends_on"] = deps
+        existing["requirements"] = "\n".join(
+            f"{r['id']}: {r['desc']}" for r in reqs)
+        existing["depends_on"] = deps
+        existing["description"] = (
+            existing["description"] + " + " + task["description"])
+    return merged_tasks, journal
 
 
 def _increment_progress(rel: str, code: str, contract: Optional[dict],

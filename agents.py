@@ -33,7 +33,7 @@ from model_rules import (
     profile_for,
     rule_need_file,
 )
-from model_rules import RULE_COMPLETE_BODIES, RULE_HONEST_DOWNLOAD, RULE_PROGRESS_ONCE, RULE_THINKING_PLAN, RULE_WIRE_CAPABILITIES
+from model_rules import RULE_COMPLETE_BODIES, RULE_EXTERNAL_API, RULE_HONEST_DOWNLOAD, RULE_PROGRESS_ONCE, RULE_REACHABILITY, RULE_THINKING_PLAN, RULE_WIRE_CAPABILITIES
 
 MAX_HISTORY_PAIRS = 8  # perechi (utilizator, Gemini) păstrate în conversație
 TRANSIENT_MARKERS = ("429", "500", "503", "unavailable", "resource_exhausted", "overloaded", "deadline")
@@ -1313,6 +1313,7 @@ Role: {description}
 
 Peer file signatures (use ONLY these names/signatures for cross-file references):
 {_clip(peer_signatures, 3500) or "(none)"}
+{external_api_facts_for(rel, code, requirements)}
 
 Code to review:
 ```
@@ -1468,6 +1469,7 @@ Issues that MUST be fixed:
 
 Peer file signatures (GROUND TRUTH for cross-file calls — use ONLY these names/signatures; if the requirements name a peer method absent here, use the real method fulfilling the intent):
 {_clip(peer_signatures, 3500) or "(none)"}
+{external_api_facts_for(rel, current_code, requirements, issues)}
 
 Current file content:
 ```
@@ -1534,6 +1536,8 @@ Rules (mandatory):
 {RULE_COMPLETE_BODIES}
 - Do not import modules that are not part of the project or the standard library unless the contract or requirements list them.
 {RULE_WIRE_CAPABILITIES}
+{RULE_REACHABILITY}
+{RULE_EXTERNAL_API}
 {RULE_HONEST_DOWNLOAD}
 {RULE_PROGRESS_ONCE}
 {RULE_ROMANIAN_COMMENTS}
@@ -1578,6 +1582,8 @@ Rules:
 {RULE_RUNTIME_SAFETY}
 {RULE_ROMANIAN_COMMENTS}
 {RULE_WIRE_CAPABILITIES}
+{RULE_REACHABILITY}
+{RULE_EXTERNAL_API}
 {RULE_HONEST_DOWNLOAD}
 {RULE_PROGRESS_ONCE}
 {RULE_THINKING_PLAN}
@@ -1703,6 +1709,8 @@ Rules (mandatory):
 {RULE_ROMANIAN_COMMENTS}
 {RULE_PATCH_FORMAT}
 {RULE_WIRE_CAPABILITIES}
+{RULE_REACHABILITY}
+{RULE_EXTERNAL_API}
 {RULE_HONEST_DOWNLOAD}
 {RULE_PROGRESS_ONCE}
 {RULE_PATCH_EXACT}
@@ -2553,6 +2561,132 @@ def runtime_safety_problems(code: str, rel: str = "") -> list[str]:
 _SECTION_ID_HINTS = ("section", "page", "tab", "panel", "screen", "content")
 
 
+# --------------------------------------------------------------------------- #
+# Fișe de fapte API per bibliotecă externă (PR #35)
+#
+# Cazul real (WizMusic, 2026-12-21, commit 3074025): YtdlManager a primit
+# OK 1000 la review, dar apela YoutubeDL.execute cu parametrii inventați
+# `stringCallback`/`progressCallback` — build-ul a picat la compileDebugKotlin.
+# Plasa între fișiere verifică apelurile interne ale proiectului, nu
+# bibliotecile externe, iar faptele API din promptul inițial nu ajungeau în
+# sarcinile de audit/reparație. De aici: fișe de fapte verificate per
+# bibliotecă cunoscută, injectate în orice sarcină a fișierelor care o
+# importă (generare, reparație, audit, escaladare, corecție Gradle), plus o
+# verificare deterministă a apelurilor cunoscute (parametri inventați).
+# Registrul e extensibil: o bibliotecă nouă = o intrare nouă, fără rețea.
+# --------------------------------------------------------------------------- #
+
+EXTERNAL_API_FACTS: list[dict] = [
+    {
+        "name": "youtubedl-android 0.18.1",
+        "markers": ("com.yausername.youtubedl_android", "YoutubeDL",
+                    "youtubedl-android"),
+        "facts": (
+            "External library facts — youtubedl-android 0.18.1 "
+            "(io.github.junkfood02.youtubedl-android:library:0.18.1, "
+            "Maven Central). Use ONLY this real API:\n"
+            "- Imports: com.yausername.youtubedl_android.YoutubeDL, "
+            "com.yausername.youtubedl_android.YoutubeDLRequest, "
+            "com.yausername.youtubedl_android.YoutubeDLException, "
+            "com.yausername.youtubedl_android.DownloadProgressCallback.\n"
+            "- YoutubeDL.getInstance().init(context) — call once at start "
+            "(on Dispatchers.IO, inside try/catch or runCatching).\n"
+            "- YoutubeDL.getInstance().updateYoutubeDL(context, "
+            "YoutubeDL.UpdateChannel._STABLE) — returns UpdateStatus; "
+            "call it on first start, before searches/downloads.\n"
+            "- Build a request: val request = YoutubeDLRequest(url); "
+            "request.addOption(\"--dump-json\"); "
+            "request.addOption(\"-f\", \"bestaudio[ext=m4a]/bestaudio\").\n"
+            "- Execute: val response = YoutubeDL.getInstance().execute("
+            "request, processId, callback) where processId: String? "
+            "(null is fine) and callback: DownloadProgressCallback? "
+            "(null is fine). It returns YoutubeDLResponse; the command "
+            "output is response.out (a String). There is NO line-callback "
+            "parameter: parse response.out yourself (split lines, "
+            "JSONObject per line for --dump-json).\n"
+            "- Progress: object : DownloadProgressCallback { override "
+            "fun onProgressUpdate(progress: Float, etaInSeconds: Long, "
+            "line: String) { ... } } — progress is already percent "
+            "0-100. There are NO parameters named stringCallback or "
+            "progressCallback anywhere in this library.\n"
+            "- Search: YoutubeDLRequest(\"ytsearch10:$query\") with "
+            "addOption(\"--flat-playlist\") and addOption(\"--dump-json\"); "
+            "parse response.out lines as JSON (id, title, uploader, "
+            "duration, thumbnail). There is NO getInfo() method.\n"
+            "- Stream URL: addOption(\"-f\", \"bestaudio[ext=m4a]/bestaudio\") "
+            "and addOption(\"--get-url\"); the URL is response.out.trim().\n"
+            "- Download: addOption(\"-f\", \"bestaudio[ext=m4a]/bestaudio\") "
+            "and addOption(\"-o\", outputTemplate); afterwards verify the "
+            "real file exists on disk before reporting success.\n"
+            "- execute() throws YoutubeDLException and InterruptedException "
+            "— catch both (or Throwable via runCatching) and return an "
+            "error state; never let them escape toward the UI.\n"
+            "- AndroidManifest needs android:extractNativeLibs=\"true\"."
+        ),
+        "forbidden": [
+            (r"\bstringCallback\s*=",
+             "parametrul `stringCallback` nu există în youtubedl-android "
+             "0.18.1 — execute(request, processId, callback) întoarce un "
+             "YoutubeDLResponse, iar ieșirea se citește din response.out "
+             "și se parsează linie cu linie"),
+            (r"\bprogressCallback\s*=",
+             "parametrul `progressCallback` nu există în youtubedl-android "
+             "0.18.1 — progresul vine prin DownloadProgressCallback "
+             "(onProgressUpdate(progress: Float, etaInSeconds: Long, "
+             "line: String)), al treilea argument al lui execute()"),
+            (r"\.getInfo\s*\(",
+             "metoda `getInfo()` nu există în youtubedl-android 0.18.1 — "
+             "căutarea se face cu YoutubeDLRequest(\"ytsearch10:$query\") "
+             "+ --flat-playlist + --dump-json, parsând response.out"),
+        ],
+    },
+]
+
+
+def external_api_facts_for(rel: str, *texts: str) -> str:
+    """Fișele de fapte API pentru bibliotecile atinse de sarcină.
+
+    O bibliotecă e „atinsă" când un marker al ei apare în oricare dintre
+    textele sarcinii (codul curent, cerințe, descriere, contract, erori).
+    Fișa se injectează întreagă: modelul scrie împotriva API-ului real,
+    nu împotriva unuia ghicit."""
+    haystack = "\n".join(t for t in texts if t)
+    if not haystack:
+        return ""
+    blocks: list[str] = []
+    for entry in EXTERNAL_API_FACTS:
+        if any(marker in haystack for marker in entry["markers"]):
+            blocks.append(entry["facts"])
+    return "\n\n".join(blocks)
+
+
+def external_api_problems(code: str, rel: str = "") -> list[str]:
+    """Apeluri inventate către biblioteci externe cunoscute (PR #35).
+
+    Determinist, fără model: parametrii/metodele interzise din fișa de
+    fapte sunt respinși local cu forma corectă numită, înainte de review —
+    review-ul Gemini a dat OK 1000 pe `stringCallback` inventat pentru că
+    nu verifică API-urile externe. Se aplică doar fișierelor care importă
+    biblioteca (marker prezent în cod)."""
+    if not code:
+        return []
+    problems: list[str] = []
+    for entry in EXTERNAL_API_FACTS:
+        if not any(marker in code for marker in entry["markers"]):
+            continue
+        for pattern, reason in entry["forbidden"]:
+            m = re.search(pattern, code)
+            if m:
+                line_no = code.count("\n", 0, m.start()) + 1
+                problems.append(
+                    f"API extern inventat ({entry['name']}) la linia "
+                    f"{line_no}: {reason}. "
+                    f"/ Invented external API ({entry['name']}) at line "
+                    f"{line_no} — use only the real API from the library "
+                    "fact sheet in this prompt.")
+    return problems
+
+
 def layout_overlap_problems(code: str, rel: str = "") -> list[str]:
     """Secțiuni suprapuse fără gone inițial într-un FrameLayout (cazul WizMusic).
 
@@ -2682,6 +2816,12 @@ def sanity_problem(code: str, rel: str = "", allow_placeholders: bool = False) -
     download_prob = dishonest_download_problem(code, rel)
     if download_prob:
         return download_prob
+    # PR #35: apelurile inventate către biblioteci externe cunoscute se
+    # resping local, cu forma corectă numită — review-ul nu verifică
+    # API-urile externe (cazul stringCallback, OK 1000 pe cod necompilabil).
+    api_probs = external_api_problems(code, rel)
+    if api_probs:
+        return api_probs[0]
     todo_prob = None if allow_placeholders else _todo_call_problem(code, rel)
     if todo_prob:
         return todo_prob
@@ -3976,6 +4116,14 @@ class QwenWorker:
             "the real method that fulfills the intent — never call the absent name. "
             "Your OWN exports from the contract remain mandatory, with exact signatures.\n"
         )
+        # PR #35: fișa de fapte API a bibliotecilor externe atinse de sarcină
+        # intră în fiecare prompt (generare, reparație, audit) — faptele din
+        # promptul inițial nu ajungeau în sarcinile de reparație, iar modelul
+        # inventa parametri (stringCallback pe YoutubeDL.execute).
+        api_facts = external_api_facts_for(
+            rel, previous_code or "", requirements, description, contract_text)
+        if api_facts:
+            head += f"\n{api_facts}\n"
 
         no_need_note = (
             ""
@@ -4872,6 +5020,7 @@ Gradle errors for this file:
 {index_block}
 Peer signatures:
 {_clip(project_map, 2500) or "(none)"}
+{external_api_facts_for(rel, current_code, errors_text, contract_text)}
 
 Context files:
 {_format_context(context or {})}

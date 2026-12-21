@@ -193,6 +193,34 @@ RULE_COMPLETE_BODIES = (
 )
 
 
+RULE_REACHABILITY = (
+    "- Reachability: wiring a capability means the USER can reach it. "
+    "Every action method you write (search, filter, play, delete, "
+    "download, update...) MUST be called from a real user trigger: a "
+    "click listener, the IME search action, a text watcher, a tab "
+    "listener, an item-click callback, a menu handler, or another "
+    "method already reached from such a trigger. A method that is "
+    "defined but never called from any trigger is dead code and is "
+    "rejected locally. Concretely: a TabLayout must actually have tabs "
+    "(TabItem elements in XML or addTab calls); a search/filter field "
+    "must have a listener (text watcher, IME action, or a wired "
+    "magnifier button); starting playback calls the player's play "
+    "method (set the playlist first, then play — toggling pause on a "
+    "player that never started does nothing); a full-screen player "
+    "overlay must have a way to open it. When you call a peer method, "
+    "pass EVERY required argument from its real signature and handle "
+    "its real return type (a nullable File is not a Result)."
+)
+
+RULE_EXTERNAL_API = (
+    "- External library APIs: when the prompt includes a library fact "
+    "sheet, use ONLY the API exactly as written there (method names, "
+    "parameters, return values). Never invent named parameters or "
+    "callback parameters for library calls; if the fact sheet does not "
+    "cover a call you need, prefer the documented call that fulfills "
+    "the intent over an invented one."
+)
+
 RULE_THINKING_PLAN = (
     "- The factory saves a distilled plan of your thinking for each file "
     "and gives it back on later attempts. When a saved thinking plan is "
@@ -223,6 +251,8 @@ FACTORY_RULES: dict[str, str] = {
     "progress_once": RULE_PROGRESS_ONCE,
     "complete_bodies": RULE_COMPLETE_BODIES,
     "thinking_plan": RULE_THINKING_PLAN,
+    "reachability": RULE_REACHABILITY,
+    "external_api": RULE_EXTERNAL_API,
 }
 
 
