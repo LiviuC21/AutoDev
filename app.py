@@ -61,6 +61,9 @@ from config import (
 from model_rules import SETTING_HELP, local_model_label, profile_for, supports_thinking
 from github_manager import push_project
 from bibliotecar import Librarian
+from munca_usoara import (
+    easy_help_block, emulator_smoke, name_dictionary, name_problems,
+)
 
 TEXT_SUFFIXES = {
     ".py", ".kt", ".java", ".xml", ".json", ".txt", ".gradle", ".kts", ".md",
@@ -3240,7 +3243,7 @@ def _typed_signature_lines(rel: str, text: str) -> list[str]:
         params = ctor if len(ctor) <= 120 else ctor[:117].rstrip() + "…"
         if kind == "object":
             lines_out.append(
-                f"object {name} — singleton, fără constructor "
+                f"object {name} — singleton, no constructor "
                 f"(use {name}.method() directly; NEVER write {name}())")
         elif kind == "interface":
             lines_out.append(
@@ -3602,6 +3605,9 @@ class PipelineWorker(QThread):
         # .autodev/thinking/ (lângă contracte), ca reluarea să pornească de
         # la deciziile deja luate, nu de la zero.
         self.qwen.plan_load = lambda rel: load_thinking_plan(self.project_dir, rel)
+        # PR #39 — ajutorul ușor în engleză: exemplu confirmat de același
+        # tip + schelet preumplut + dicționarul de nume confirmat.
+        self.qwen.easy_help_load = self._easy_help_for
         self.qwen.plan_save = lambda rel, plan: save_thinking_plan(self.project_dir, rel, plan)
         self._buffer: list[str] = []
         self._last_flush = 0.0
@@ -3933,6 +3939,61 @@ class PipelineWorker(QThread):
             self.agent_log.emit(
                 f"📚 {name} scoasă din bibliotecă — review-ul o contrazice; "
                 "fișa nu-l învață greșit pe muncitor.", "warn")
+
+    def _easy_help_for(self, rel: str, requirements: str = "",
+                       previous_code: Optional[str] = None) -> str:
+        """Ajutorul ușor pentru prompt (PR #39), în engleză, plafonat.
+
+        Exemplul vine doar din fișiere cu funcții confirmate (PR #38);
+        dicționarul de nume din fișele confirmate; vecinii singletoni
+        intră în schelet ca proprietăți gata scrise. Orice eșec întoarce
+        text gol — ajutorul nu blochează niciodată generarea.
+        """
+        try:
+            lib = self._librarian()
+            lib.ensure_cards(self._index_paths())
+            confirmed_files = {
+                c["file"] for c in lib.all_cards()
+                if c.get("status") == "confirmată"}
+            candidates = []
+            neighbors = []
+            for other in sorted(confirmed_files):
+                if other == rel:
+                    continue
+                try:
+                    path = safe_join(self.project_dir, other)
+                    code = path.read_text(encoding="utf-8", errors="replace")
+                except (OSError, ValueError):
+                    continue
+                candidates.append({"file": other, "code": code,
+                                   "confirmed": True})
+            for other in self._index_paths():
+                if other == rel:
+                    continue
+                try:
+                    path = safe_join(self.project_dir, other)
+                    if not path.is_file():
+                        continue
+                    text = path.read_text(encoding="utf-8", errors="replace")
+                except (OSError, ValueError):
+                    continue
+                for line in _typed_signature_lines(other, text):
+                    m = re.search(r"(object|class|interface)\s+(\w+)", line)
+                    if m:
+                        pkg_match = re.search(r"^package\s+([\w.]+)", text, re.M)
+                        neighbors.append({
+                            "name": m.group(2), "kind": m.group(1),
+                            "package": pkg_match.group(1) if pkg_match else ""})
+            block = easy_help_block(
+                rel, requirements, previous_code, candidates, neighbors,
+                name_dictionary(lib.all_cards()))
+            if block:
+                self.agent_log.emit(
+                    f"🧩 {rel}: ajutor ușor în prompt (exemplu confirmat / "
+                    "schelet / dicționar de nume, în engleză).", "info")
+            return block
+        except Exception:
+            return ""
 
     def _serve_need_func(self, request: str) -> Optional[str]:
         """Răspunde unei cereri NEED_FUNC: doar esențialul, plafonat.
@@ -4653,6 +4714,13 @@ class PipelineWorker(QThread):
                     f"⚠ Cerințele {group_ids} rămân neîndeplinite și după escaladare; "
                     "progresul celorlalte grupuri rămâne salvat.", "warn")
         cross_problems, _peers = _cross_file_call_problems(self.project_dir, rel, code)
+        # PR #39: numele nou pentru un concept confirmat e sarcină de
+        # redenumire, nu libertate creativă (track vs song).
+        try:
+            cross_problems = cross_problems + name_problems(
+                code, name_dictionary(self._librarian().all_cards()))
+        except Exception:
+            pass
         if cross_problems:
             unmet.extend(cross_problems)
             self.agent_log.emit(
@@ -5779,6 +5847,17 @@ class PipelineWorker(QThread):
         if not ok_build:
             self.console.emit(f"✘ Gradle build eșuat:\n{build_out}")
             return False
+        # PR #39: probă pe emulator după build reușit — degradare
+        # grațioasă, nu blochează niciodată fluxul; crash-ul devine
+        # sarcină de reparație cu logcat-ul tradus simplu.
+        smoke_state, smoke_msg = emulator_smoke(self.project_dir, pkg)
+        if smoke_state == "ok":
+            self.console.emit(f"✔ Probă emulator: {smoke_msg}")
+        elif smoke_state == "crash":
+            self.agent_log.emit(
+                f"⚠ Probă emulator: {smoke_msg}", "warn")
+        else:
+            self.console.emit(f"ℹ Probă emulator: {smoke_msg}")
         ok_adb, shot, msg = deploy_and_capture_android(proj_path, pkg, log=self.console.emit)
         if ok_adb and shot:
             self.agent_log.emit("👁 Gemini Vision analizează captura de pe telefon…", "info")

@@ -6,7 +6,8 @@ trebuie să urmeze aceleași reguli. Fișierul ăsta e sursa unică pentru:
 1. **Regulile universale** — fragmentele de text din prompturile de sistem
    pe care le primește orice model: contractul se respectă exact, nu se
    inventează API-uri între fișiere, fișierele lipsă se cer prin cifră
-   (NEED_FILE), comentariile se scriu în română, ieșirea e doar cod sau
+   (NEED_FILE), comentariile se scriu în engleză (PR #39: modelele sunt
+   antrenate pe engleză; jurnalul pentru Liviu rămâne românesc), ieșirea e doar cod sau
    doar patch-uri SEARCH/REPLACE. Prompturile din agents.py se compun din
    fragmentele de aici, ca o regulă schimbată într-un loc să se schimbe
    peste tot, pentru toate modelele și toate modurile.
@@ -49,8 +50,23 @@ RULE_NO_INVENTED_APIS = (
     "exports from the contract remain mandatory, with exact signatures."
 )
 
-RULE_ROMANIAN_COMMENTS = (
-    "- Write comments and docstrings in Romanian; keep identifiers in English."
+RULE_ENGLISH_COMMENTS = (
+    "- Write comments, docstrings, and identifiers in English. "
+    "Everything the factory gives you is in English on purpose: models "
+    "are trained mostly on English, so English instructions and "
+    "comments are understood more reliably."
+)
+# Alias istoric: numele vechi rămâne importabil, regula e acum engleza.
+RULE_ROMANIAN_COMMENTS = RULE_ENGLISH_COMMENTS
+
+RULE_EASY_HELP = (
+    "- The factory makes your work easier on purpose: a confirmed example "
+    "of the same file kind, a prefilled skeleton (package, imports, type "
+    "declaration), the project name dictionary, and the librarian map. "
+    "Follow the example's pattern, fill in the skeleton bodies, and use "
+    "exactly the dictionary names — do not rename a known concept. "
+    "Repair tasks arrive one at a time, in simple English, with the exact "
+    "line and the named fix: apply that one fix, nothing else."
 )
 
 RULE_ASK_GEMINI = (
@@ -260,7 +276,8 @@ RULE_LIBRARIAN = (
 #: Toate regulile universale, pentru documentare și teste.
 FACTORY_RULES: dict[str, str] = {
     "no_invented_apis": RULE_NO_INVENTED_APIS,
-    "romanian_comments": RULE_ROMANIAN_COMMENTS,
+    "english_comments": RULE_ENGLISH_COMMENTS,
+    "easy_help": RULE_EASY_HELP,
     "ask_gemini": RULE_ASK_GEMINI,
     "patch_format": RULE_PATCH_FORMAT,
     "patch_exact": RULE_PATCH_EXACT,
