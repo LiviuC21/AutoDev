@@ -3883,25 +3883,56 @@ class PipelineWorker(QThread):
             self._librarian_obj = lib
         return lib
 
-    def _update_file_card(self, rel: str, code: str, requirements: str = "") -> None:
-        """Actualizează fișa txt a fișierului + indexul ChromaDB.
+    def _update_file_card(self, rel: str, code: str, requirements: str = "",
+                          confirmed: bool = False, source: str = "",
+                          score: Optional[int] = None) -> None:
+        """Actualizează registrul fișierului (PR #37 + #38).
 
-        Se cheamă după fiecare funcție/grup acceptat (designul lui Liviu:
-        „dupa fiecare functie sa salveze acolo"), nu doar la final.
-        O eroare a bibliotecarului nu oprește niciodată fabrica."""
+        Fișa e registru al adevărului confirmat: doar funcțiile confirmate
+        (Gemini OK / plase + cerință verificată / escaladare acceptată)
+        intră în fișă ca adevăr și în indexul ChromaDB. Versiunile REFA
+        (scor 50/80/90) rămân provizorii — vizibile în hartă marcate
+        neconfirmate, neindexate semantic. O eroare a bibliotecarului nu
+        oprește niciodată fabrica.
+        """
         try:
             lib = self._librarian()
-            cards = lib.update_file(rel, code, requirements)
+            lib.set_working_file(rel)
+            cards = lib.update_file(rel, code, requirements,
+                                    confirmed=confirmed, source=source,
+                                    score=score)
             plan = load_thinking_plan(self.project_dir, rel)
             if plan:
                 lib.index_text(f"plan::{rel}", render_thinking_plan(plan),
                                kind="plan de gândire")
-            if cards:
+            if confirmed and lib.last_confirmed:
                 self.agent_log.emit(
-                    f"📚 Fișa lui {rel} actualizată ({len(cards)} funcții) "
-                    f"și indexată în bibliotecă ({lib.last_backend}).", "info")
+                    f"📚 Fișa lui {rel}: {', '.join(lib.last_confirmed[:8])} "
+                    f"confirmate ({source or 'verificare'}) și indexate "
+                    f"în bibliotecă ({lib.last_backend}).", "info")
+            elif lib.last_provisional:
+                scor = f" (scor {score})" if score is not None else ""
+                self.agent_log.emit(
+                    f"📚 {rel}: {', '.join(lib.last_provisional[:8])} rămân "
+                    f"provizorii{scor} — nu intră în bibliotecă până la "
+                    "confirmare.", "info")
+            elif cards:
+                self.agent_log.emit(
+                    f"📚 Fișa lui {rel} actualizată ({len(cards)} funcții).",
+                    "info")
         except Exception:
             return
+
+    def _reject_contradicted_cards(self, rel: str, notes: str) -> None:
+        """Igiena registrului: funcțiile contrazise ies din bibliotecă."""
+        try:
+            rejected = self._librarian().reject_contradicted(rel, notes)
+        except Exception:
+            return
+        for name in rejected:
+            self.agent_log.emit(
+                f"📚 {name} scoasă din bibliotecă — review-ul o contrazice; "
+                "fișa nu-l învață greșit pe muncitor.", "warn")
 
     def _serve_need_func(self, request: str) -> Optional[str]:
         """Răspunde unei cereri NEED_FUNC: doar esențialul, plafonat.
@@ -4182,8 +4213,11 @@ class PipelineWorker(QThread):
             nonlocal code
             code = new_code
             atomic_write_verified(target, code)
-            # PR #37: fișa fișierului se actualizează după fiecare funcție.
-            self._update_file_card(rel, code, step.get("requirements", ""))
+            # PR #37+#38: fișa se actualizează după fiecare funcție, dar
+            # incrementul verificat doar sintactic rămâne provizoriu —
+            # adevăr confirmat devine abia la verdictul OK / plase.
+            self._update_file_card(rel, code, step.get("requirements", ""),
+                                   score=70)
             self.code_set.emit(f"{rel} — lotul {batch_no}", code)
             _record_attempt_artifact(
                 self.project_dir, rel, batch_no, code, "increment",
@@ -4570,7 +4604,8 @@ class PipelineWorker(QThread):
                     for ev in evidences:
                         rid, _, ev_text = ev.partition(": ")
                         self.agent_log.emit(f"✔ Cerința {rid} îndeplinită ({ev_text})", "ok")
-                    self._update_file_card(rel, code, group_text)
+                    self._update_file_card(rel, code, group_text,
+                                           confirmed=True, source="plase")
                     _record_attempt_artifact(
                         self.project_dir, rel, 300 + group_idx, code, "requirement_group",
                         f"Cerințe îndeplinite: {group_ids}", 80)
@@ -4607,7 +4642,8 @@ class PipelineWorker(QThread):
                 for ev in evidences:
                     rid, _, ev_text = ev.partition(": ")
                     self.agent_log.emit(f"✔ Cerința {rid} îndeplinită după escaladare ({ev_text})", "ok")
-                self._update_file_card(rel, code, group_text)
+                self._update_file_card(rel, code, group_text,
+                                       confirmed=True, source="escaladare")
                 _record_attempt_artifact(
                     self.project_dir, rel, 300 + group_idx, code, "requirement_group_escalated",
                     f"Cerințe îndeplinite prin escaladare: {group_ids}", 80)
@@ -4630,6 +4666,10 @@ class PipelineWorker(QThread):
     # ----- un fișier: modelul local scrie -> salvare -> validare -> Gemini verifică -- #
     def _produce_file(self, step: dict) -> bool:
         rel = step["path"]
+        try:
+            self._librarian().set_working_file(rel)
+        except Exception:
+            pass
         target = safe_join(self.project_dir, rel)
         architect = self.session.architect
         assert architect is not None
@@ -5177,6 +5217,9 @@ class PipelineWorker(QThread):
                         f"(scor {best_record.score}); am restaurat #{best_record.attempt}."
                     )
                 _update_attempt_journal(self.project_dir, rel, rec, best_record)
+                self._update_file_card(rel, code, step.get("requirements", ""),
+                                       score=score)
+                self._reject_contradicted_cards(rel, rec.raw_notes)
                 self._set_live(last_verdict=f"{rel}: REFA (scor {score})")
                 self.agent_log.emit(
                     f"Verdict {rel}: REFA (scor {score})\n{rec.raw_notes}", "warn")
@@ -5231,9 +5274,15 @@ class PipelineWorker(QThread):
                 "ok" if verdict == "OK" else "warn",
             )
             if verdict == "OK":
+                # PR #38: abia verdictul OK confirmă funcțiile în registru.
+                self._update_file_card(rel, code, step.get("requirements", ""),
+                                       confirmed=True, source="Gemini",
+                                       score=score)
                 self._refresh_contract(rel)
                 return True
-
+            self._update_file_card(rel, code, step.get("requirements", ""),
+                                   score=score)
+            self._reject_contradicted_cards(rel, notes)
             rejection_reasons.extend(unmet)
             feedback = _build_clean_retry_feedback(unmet, result.as_log(2500))
 
@@ -5403,12 +5452,18 @@ class PipelineWorker(QThread):
                 saved_plan, decisions_from_code(code),
                 source="gemini", attempt=esc_attempt, rel=rel)
             save_thinking_plan(self.project_dir, rel, plan)
+            self._update_file_card(rel, code, step.get("requirements", ""),
+                                   confirmed=True, source="escaladare",
+                                   score=score)
             self.agent_log.emit(
                 f"✔ {rel}: versiune validă obținută prin escaladare la Gemini (scor {score}).", "ok")
             return True
 
         # PR #34: deciziile contrazise de review-ul escaladării se marchează
         # respinse în plan — nu se mai reinjectează la încercările următoare.
+        self._update_file_card(rel, code, step.get("requirements", ""),
+                               score=score)
+        self._reject_contradicted_cards(rel, review_feedback)
         contradicted = plan_contradicted_identifiers(review_feedback)
         if contradicted:
             save_thinking_plan(self.project_dir, rel, merge_thinking_plan(

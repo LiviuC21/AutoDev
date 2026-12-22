@@ -1,4 +1,4 @@
-"""librarian.py — bibliotecarul fabricii (PR #37, designul lui Liviu).
+"""bibliotecar.py — bibliotecarul fabricii (PR #37 + #38, designul lui Liviu).
 
 Ideea (Liviu, 2026-12-22): modelul local e un muncitor bun cu atenție
 puțină. Nu i se dau 5–8 fișiere întregi (pierde tokeni, pierde context);
@@ -28,6 +28,15 @@ Fișele trăiesc ca text simplu în `.autodev/fise/<cale>.md` (lângă
 proiect, cu numele fiecărei funcții, semnătura reală și o frază scurtă
 ce face. Fișa se actualizează după FIECARE funcție acceptată, nu doar
 la finalul fișierului.
+
+PR #38 (observația lui Liviu): fișa e registru al adevărului confirmat,
+nu jurnal al încercărilor. La fișierele ușoare, scor 1000, totul e curat
+din start; la fișierul greu, scor 50/80, în fișă și în index intră doar
+ce e corect, confirmat de Gemini / plase / escaladare. Restul rămâne
+provizoriu: vizibil în hartă marcat neconfirmat, dar neindexat semantic
+ca adevăr — biblioteca nu-l învață greșit. La reparație, muncitorul își
+poate cere propria funcție din fișierul curent, verbatim, ca să vadă ce
+a scris, în loc să rescrie din memorie.
 """
 from __future__ import annotations
 
@@ -46,6 +55,11 @@ COMPACT_MAP_BUDGET = 2500       # harta compactă (cuprinsul) per sarcină
 CARD_ANSWER_BUDGET = 1500       # răspunsul bibliotecarului la o cerere
 SEARCH_ANSWER_BUDGET = 1500     # rezultatele unei căutări semantice
 SEARCH_TOP_K = 3                # maxim 3 fișe aduse la o căutare
+
+# Starea unei funcții în registru (PR #38).
+STATUS_CONFIRMED = "confirmată"
+STATUS_PROVISIONAL = "provizorie"
+STATUS_REJECTED = "respinsă"
 
 FISE_DIRNAME = ".autodev/fise"
 CHROMA_DIRNAME = ".autodev/chroma"
@@ -201,6 +215,8 @@ def function_cards(rel: str, code: str, requirements: str = "") -> list[dict]:
             "summary": summary,
             "file": rel,
             "private": bool(re.search(r"\bprivate\b", signature)),
+            "status": STATUS_PROVISIONAL,
+            "source": "",
         })
     return cards
 
@@ -215,6 +231,9 @@ def render_file_card(rel: str, cards: list[dict]) -> str:
         out.append(f"- semnătură: `{card['signature']}`")
         if card.get("summary"):
             out.append(f"- ce face: {card['summary']}")
+        status = card.get("status") or STATUS_PROVISIONAL
+        source = f" ({card['source']})" if card.get("source") else ""
+        out.append(f"- stare: {status}{source}")
         out.append("")
     return "\n".join(out).rstrip() + "\n"
 
@@ -226,13 +245,20 @@ def parse_file_card(text: str, rel: str = "") -> list[dict]:
     for line in (text or "").splitlines():
         if line.startswith("## "):
             current = {"name": line[3:].strip(), "signature": "", "summary": "",
-                       "file": rel, "private": False}
+                       "file": rel, "private": False,
+                       "status": STATUS_PROVISIONAL, "source": ""}
             cards.append(current)
         elif current is not None and line.startswith("- semnătură:"):
             current["signature"] = line.split(":", 1)[1].strip().strip("`")
             current["private"] = bool(re.search(r"\bprivate\b", current["signature"]))
         elif current is not None and line.startswith("- ce face:"):
             current["summary"] = line.split(":", 1)[1].strip()
+        elif current is not None and line.startswith("- stare:"):
+            raw = line.split(":", 1)[1].strip()
+            m = re.match(r"(confirmată|provizorie|respinsă)\s*(?:\(([^)]*)\))?", raw)
+            if m:
+                current["status"] = m.group(1)
+                current["source"] = (m.group(2) or "").strip()
     return [c for c in cards if c["name"]]
 
 
@@ -248,13 +274,14 @@ def compact_map(cards_by_file: dict[str, list[dict]],
     used = 0
     omitted: list[str] = []
     for rel in sorted(cards_by_file):
-        cards = [c for c in cards_by_file[rel] if not c.get("private")]
+        cards = [c for c in cards_by_file[rel] if not c.get("private") and c.get("status") != STATUS_REJECTED]
         if not cards:
             continue
         block_lines = [f"{rel}:"]
         for card in cards:
             summary = (card.get("summary") or "").strip()
-            block_lines.append(f"  {card['name']}" + (f" — {summary}" if summary else ""))
+            mark = " (neconfirmată)" if card.get("status") != STATUS_CONFIRMED else ""
+            block_lines.append(f"  {card['name']}{mark}" + (f" — {summary}" if summary else ""))
         block = "\n".join(block_lines)
         if used + len(block) > budget:
             omitted.append(rel)
@@ -277,6 +304,8 @@ def render_card_answer(card: dict, budget: int = CARD_ANSWER_BUDGET) -> str:
              f"semnătură: {card['signature']}"]
     if card.get("summary"):
         lines.append(f"ce face: {card['summary']}")
+    if card.get("status") and card["status"] != STATUS_CONFIRMED:
+        lines.append(f"stare: {card['status']} — încă neconfirmată, nu e adevăr din bibliotecă")
     return "\n".join(lines)[:budget]
 
 
@@ -317,6 +346,7 @@ def deterministic_search(cards: list[dict], query: str,
     query = (query or "").strip()
     if not query:
         return []
+    cards = [c for c in cards if c.get("status") == STATUS_CONFIRMED]
     exact = [c for c in cards if c["name"].lower() == query.lower()]
     if exact:
         return exact[:limit]
@@ -368,6 +398,10 @@ class Librarian:
             use_chroma = os.environ.get("AUTODEV_LIBRARIAN_CHROMA", "1") != "0"
         self.use_chroma = use_chroma
         self._cards: dict[str, list[dict]] = {}
+        self._indexed_ids: dict[str, set[str]] = {}
+        self.working_file: str = ""
+        self.last_confirmed: list[str] = []
+        self.last_provisional: list[str] = []
         self._collection = None
         self._chroma_failed = False
         self.last_backend = "determinist"
@@ -376,21 +410,128 @@ class Librarian:
     def card_path(self, rel: str) -> Path:
         return self.project_dir / FISE_DIRNAME / f"{rel}.md"
 
-    def update_file(self, rel: str, code: str, requirements: str = "") -> list[dict]:
-        """Actualizează fișa fișierului (după fiecare funcție acceptată) + indexul."""
-        cards = function_cards(rel, code, requirements)
-        self._cards[rel] = cards
+    def set_working_file(self, rel: str) -> None:
+        """Fișierul curent în lucru: NEED_FUNC îi poate cere propria funcție."""
+        self.working_file = rel or ""
+
+    def _existing_cards(self, rel: str) -> list[dict]:
+        if rel in self._cards:
+            return self._cards[rel]
+        card_file = self.card_path(rel)
+        try:
+            if card_file.is_file():
+                return parse_file_card(
+                    card_file.read_text(encoding="utf-8", errors="replace"), rel)
+        except OSError:
+            pass
+        return []
+
+    def _write_card_file(self, rel: str, cards: list[dict]) -> None:
         try:
             path = self.card_path(rel)
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(render_file_card(rel, cards), encoding="utf-8")
         except OSError:
             pass  # fișa e ajutor, nu condiție: fabrica nu pică pentru ea
-        self._index_cards(rel, cards)
-        return cards
+
+    def update_file(self, rel: str, code: str, requirements: str = "",
+                    confirmed: bool = False, source: str = "",
+                    score: Optional[int] = None) -> list[dict]:
+        """Actualizează registrul fișierului (PR #38: doar ce e corect).
+
+        `confirmed=True` doar la confirmare reală: verdict OK de la
+        Gemini, plase locale trecute + cerință verificată local, sau
+        reparație acceptată după escaladare. Funcțiile unei versiuni
+        REFA (scor 50/80/90) rămân provizorii: vizibile în hartă marcate
+        neconfirmate, dar neindexate semantic ca adevăr. O funcție
+        confirmată anterior, stricată de o încercare nouă, rămâne în
+        registru în versiunea confirmată (cea mai bună versiune câștigă).
+        """
+        extracted = function_cards(rel, code, requirements)
+        existing = {c["name"]: c for c in self._existing_cards(rel)}
+        merged: list[dict] = []
+        for card in extracted:
+            old = existing.get(card["name"])
+            if confirmed:
+                card = dict(card, status=STATUS_CONFIRMED,
+                            source=source or "verificare")
+            elif old is not None and old.get("status") == STATUS_CONFIRMED:
+                card = old  # versiunea confirmată câștigă peste încercarea nouă
+            elif (old is not None and old.get("status") == STATUS_REJECTED
+                    and old.get("signature") == card.get("signature")):
+                card = old  # respinsă și neschimbată: nu reînvie ca adevăr
+            else:
+                card = dict(card, status=STATUS_PROVISIONAL, source="")
+            merged.append(card)
+        if not confirmed:
+            # Funcțiile confirmate dispărute/stricate în încercarea nouă
+            # rămân în registru: încercarea nu șterge adevărul confirmat.
+            present = {c["name"] for c in merged}
+            for name, old in existing.items():
+                if name not in present and old.get("status") == STATUS_CONFIRMED:
+                    merged.append(old)
+        self._cards[rel] = merged
+        self.last_confirmed = [c["name"] for c in merged
+                               if c.get("status") == STATUS_CONFIRMED]
+        self.last_provisional = [c["name"] for c in merged
+                                 if c.get("status") == STATUS_PROVISIONAL]
+        self._write_card_file(rel, merged)
+        self._index_cards(rel, merged)
+        return merged
+
+    def confirm_file(self, rel: str, code: str, source: str,
+                     requirements: str = "") -> list[dict]:
+        """Confirmă funcțiile fișierului (Gemini / plase / escaladare)."""
+        return self.update_file(rel, code, requirements,
+                                confirmed=True, source=source)
+
+    def reject(self, rel: str, names: list[str]) -> list[str]:
+        """Scoate funcții contrazise din adevărul bibliotecii (igienă).
+
+        Intrarea din ChromaDB se șterge, fișa le marchează respinse —
+        biblioteca nu-l mai învață greșit pe muncitor.
+        """
+        wanted = {n.lower() for n in names or []}
+        if not wanted:
+            return []
+        cards = self._existing_cards(rel)
+        rejected: list[str] = []
+        for card in cards:
+            if card["name"].lower() in wanted and card.get("status") != STATUS_REJECTED:
+                card["status"] = STATUS_REJECTED
+                card["source"] = ""
+                rejected.append(card["name"])
+        if rejected:
+            self._cards[rel] = cards
+            self._write_card_file(rel, cards)
+            self._index_cards(rel, cards)
+        return rejected
+
+    def reject_contradicted(self, rel: str, notes: str) -> list[str]:
+        """Respinge funcțiile numite de review ca inexistente/inventate.
+
+        Precis pe nume: doar tipare clare („X does not exist", „Do NOT
+        call X", „X() invented") — o mențiune obișnuită într-un fix nu
+        scoate o funcție confirmată din bibliotecă.
+        """
+        names: list[str] = []
+        for card in self._existing_cards(rel):
+            name = re.escape(card["name"])
+            patterns = [
+                rf"(?:\w+\.)?{name}(?:\(\))?\s+(?:does not exist|este inexistent|inexistent|invented|inventat)\b",
+                rf"\b(?:do not call|nu chema)\s+(?:\w+\.)?{name}\b",
+                rf"\b(?:invented|inventat)\s+(?:method\s+|metoda\s+)?(?:\w+\.)?{name}\b",
+            ]
+            if any(re.search(pat, notes or "", re.I) for pat in patterns):
+                names.append(card["name"])
+        return self.reject(rel, names)
 
     def ensure_cards(self, files: list[str]) -> None:
-        """Generează fișele lipsă din codul de pe disc (proiect existent)."""
+        """Generează fișele lipsă din codul de pe disc (proiect existent).
+
+        Codul existent fără confirmare intră provizoriu: harta îl arată
+        marcat neconfirmat, indexul semantic nu-l tratează ca adevăr.
+        """
         for rel in files or []:
             if rel in self._cards:
                 continue
@@ -462,23 +603,43 @@ class Librarian:
                 f"Semnătură: {card['signature']}")
 
     def _index_cards(self, rel: str, cards: list[dict]) -> None:
-        """Indexează fișele fișierului în ChromaDB (la fiecare actualizare)."""
+        """Sincronizează indexul cu adevărul confirmat al fișierului.
+
+        Doar funcțiile confirmate se indexează. Intrările provizorii,
+        respinse sau dispărute se șterg din ChromaDB (fără dubluri, fără
+        greșeli învățate) — aceeași igienă ca planul de gândire (PR #34).
+        """
         collection = self._chroma_collection()
-        if collection is None or not cards:
+        if collection is None:
             return
-        texts = [self._card_text(card) for card in cards]
+        confirmed = [c for c in cards if c.get("status") == STATUS_CONFIRMED]
+        wanted_ids = {f"{rel}::{c['name']}" for c in confirmed}
+        stale_ids = {f"{rel}::{c['name']}" for c in cards} - wanted_ids
+        stale_ids |= self._indexed_ids.get(rel, set()) - wanted_ids
+        if stale_ids and hasattr(collection, "delete"):
+            try:
+                collection.delete(ids=sorted(stale_ids))
+            except Exception:
+                self._chroma_failed = True
+                return
+        self._indexed_ids[rel] = set(wanted_ids)
+        if not confirmed:
+            return
+        texts = [self._card_text(card) for card in confirmed]
         vectors = self._embed(texts)
         if vectors is None:
             self._chroma_failed = True
             return
         try:
             collection.upsert(
-                ids=[f"{rel}::{card['name']}" for card in cards],
+                ids=[f"{rel}::{card['name']}" for card in confirmed],
                 embeddings=vectors,
                 documents=texts,
                 metadatas=[{"file": rel, "name": card["name"],
                             "signature": card["signature"],
-                            "summary": card.get("summary", "")} for card in cards],
+                            "summary": card.get("summary", ""),
+                            "status": STATUS_CONFIRMED,
+                            "source": card.get("source", "")} for card in confirmed],
             )
         except Exception:
             self._chroma_failed = True
@@ -521,7 +682,11 @@ class Librarian:
                         "summary": str(meta.get("summary", "")),
                         "file": str(meta.get("file", "")),
                         "private": False,
-                    } for meta in metadatas if meta and meta.get("name")]
+                        "status": STATUS_CONFIRMED,
+                        "source": str(meta.get("source", "")),
+                    } for meta in metadatas
+                        if meta and meta.get("name")
+                        and meta.get("status") == STATUS_CONFIRMED]
                     if cards:
                         self.last_backend = "chromadb"
                         return cards[:limit]
@@ -539,10 +704,77 @@ class Librarian:
             return None
         for card in self.all_cards():
             if card["name"].lower() == name.lower():
+                if card.get("status") == STATUS_REJECTED:
+                    return None  # respinsă: nu se aduce alta în locul ei
                 self.last_backend = "determinist"
                 return card
         found = self.search(name, limit=1)
         return found[0] if found else None
+
+    def own_function(self, rel: str, name: str,
+                     code: Optional[str] = None,
+                     budget: int = CARD_ANSWER_BUDGET) -> Optional[str]:
+        """Corpul verbatim al unei funcții din fișierul curent (PR #38).
+
+        La reparație, muncitorul își cere propria funcție ca să vadă ce
+        a scris — din cea mai bună versiune de pe disc — în loc să o
+        rescrie din memorie. Plafonat ca orice răspuns al bibliotecarului.
+        """
+        if code is None:
+            path = self.project_dir / rel
+            try:
+                if not path.is_file():
+                    return None
+                code = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                return None
+        suffix = Path(rel).suffix.lower()
+        pattern = _SIG_PATTERNS.get(suffix)
+        if pattern is None:
+            return None
+        for match in pattern.finditer(code):
+            signature = " ".join(match.group(0).split())
+            name_match = _NAME_RE.search(signature) or _CPP_NAME_RE.match(signature)
+            if not name_match or name_match.group(1).lower() != name.lower():
+                continue
+            start = code.rfind("\n", 0, match.start()) + 1
+            if suffix == ".py":
+                lines = code[start:].splitlines()
+                if not lines:
+                    return None
+                indent = len(lines[0]) - len(lines[0].lstrip())
+                body = [lines[0]]
+                for line in lines[1:]:
+                    if line.strip() and (len(line) - len(line.lstrip())) <= indent:
+                        break
+                    body.append(line)
+                text = "\n".join(body).rstrip()
+            else:
+                brace = code.find("{", match.end())
+                semi = code.find(";", match.end())
+                if brace == -1 or (0 <= semi < brace):
+                    end = code.find("\n", match.start())
+                    text = code[start:end if end != -1 else len(code)].rstrip()
+                else:
+                    depth = 0
+                    end = len(code)
+                    for idx in range(brace, len(code)):
+                        if code[idx] == "{":
+                            depth += 1
+                        elif code[idx] == "}":
+                            depth -= 1
+                            if depth == 0:
+                                end = idx + 1
+                                break
+                    text = code[start:end].rstrip()
+            header = (f"[funcția ta {name} din {rel}, verbatim din cea mai "
+                      f"bună versiune de pe disc]")
+            answer = header + "\n" + text
+            if len(answer) > budget:
+                answer = answer[:budget] + "\n… (plafonat de bibliotecar)"
+            self.last_backend = "determinist"
+            return answer
+        return None
 
     def answer(self, request: str,
                budget: int = CARD_ANSWER_BUDGET) -> Optional[str]:
@@ -560,7 +792,23 @@ class Librarian:
             if not cards:
                 return None
             return "\n\n".join(render_card_answer(c) for c in cards)[:budget]
-        card = self.card_for(request)
+        # PR #38: la reparație, propria funcție din fișierul curent se
+        # aduce verbatim înaintea fișei — muncitorul vede ce a scris.
+        owner, _, func_name = request.rpartition(".")
+        candidates: list[tuple[str, str]] = []
+        if owner and func_name:
+            for rel in self._cards:
+                if Path(rel).stem.lower() == owner.lower():
+                    candidates.append((rel, func_name))
+            if self.working_file and Path(self.working_file).stem.lower() == owner.lower():
+                candidates.append((self.working_file, func_name))
+        elif self.working_file:
+            candidates.append((self.working_file, request))
+        for rel, func in candidates:
+            own = self.own_function(rel, func, budget=budget)
+            if own:
+                return own
+        card = self.card_for(func_name if owner else request)
         if card is None:
             return None
         return render_card_answer(card, budget)

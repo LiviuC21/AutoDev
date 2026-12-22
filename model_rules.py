@@ -248,7 +248,12 @@ RULE_LIBRARIAN = (
     "what it does), never whole files. Ask for one function, write "
     "code, ask for another, continue until you finish. Time does not "
     "matter; attention and correctness do. Never invent a neighbor "
-    "method you could have asked for."
+    "method you could have asked for. "
+    "- At repair time, ask for YOUR OWN function from the current file "
+    "first (NEED_FUNC: performSearch) and read what you actually wrote, "
+    "verbatim, before rewriting it from memory. The map marks "
+    "unconfirmed functions: only confirmed functions are library truth; "
+    "a provisional one may still be wrong — verify it, do not trust it."
 )
 
 
