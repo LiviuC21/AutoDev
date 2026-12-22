@@ -117,7 +117,8 @@ class Settings:
     last_type: str = "Python"
     ollama_model: str = QWEN_MODEL
     hybrid_fast_model: bool = False  # True = modelul rapid (7B) poate prelua sarcinile simple; False = modelul ales de utilizator e mereu respectat
-    open_android_studio: bool = False  # True = deschide Android Studio la proiectele Android; False (implicit) = nu-l deschide, ca să nu consume RAM lângă modelul local
+    open_android_studio: bool = False
+    use_vram: bool = True  # PR #40 (regula lui Liviu): modelul/embeddings trec pe VRAM doar dacă există VRAM liber ȘI bifa e pusă; implicit pornită = starea actuală  # True = deschide Android Studio la proiectele Android; False (implicit) = nu-l deschide, ca să nu consume RAM lângă modelul local
     gemini_model: str = GEMINI_MODEL
     ollama_threads: int = QWEN_NUM_THREAD
     # Setările utilizatorului per model local (panoul „Setări model"):
@@ -177,6 +178,7 @@ class Settings:
             ollama_model=values.get("OLLAMA_MODEL", QWEN_MODEL) or QWEN_MODEL,
             hybrid_fast_model=values.get("HYBRID_FAST_MODEL", "0").strip().lower() in ("1", "true", "yes"),
             open_android_studio=values.get("OPEN_ANDROID_STUDIO", "0").strip().lower() in ("1", "true", "yes"),
+            use_vram=values.get("USE_VRAM", "1").strip().lower() in ("1", "true", "yes"),
             gemini_model=gemini_model if gemini_model in GEMINI_MODELS else GEMINI_MODEL,
             ollama_threads=max(0, min(32, threads)),
             model_overrides=model_overrides,
@@ -197,6 +199,7 @@ class Settings:
             "OLLAMA_MODEL": self.ollama_model,
             "HYBRID_FAST_MODEL": "1" if self.hybrid_fast_model else "0",
             "OPEN_ANDROID_STUDIO": "1" if self.open_android_studio else "0",
+            "USE_VRAM": "1" if self.use_vram else "0",
             "GEMINI_MODEL": self.gemini_model,
             "OLLAMA_THREADS": str(self.ollama_threads),
             "MODEL_OVERRIDES_JSON": json.dumps(

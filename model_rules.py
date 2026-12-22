@@ -273,6 +273,41 @@ RULE_LIBRARIAN = (
 )
 
 
+RULE_SCHOOL = (
+    "- You have a school: short lessons per language and your own notes "
+    "of what already worked. When a school lesson or your notes are in "
+    "the prompt, follow those proven patterns first. Only confirmed "
+    "lessons enter your notes, so what you read there is truth."
+)
+
+RULE_SYMBOL_BODY = (
+    "- When repairing one function, you may return ONLY its new body: "
+    "first line 'BODY: functionName', then the body lines. The factory "
+    "keeps the signature, the imports and the rest of the file, and "
+    "splices your body in deterministically. Do not repeat the whole file."
+)
+
+RULE_NEED_FACT = (
+    "- If you are unsure about an EXTERNAL library (its real signature "
+    "or behavior), ask without shame, exactly like NEED_FUNC:\n"
+    "NEED_FACT: YoutubeDL execute signature\n"
+    "- The factory answers from its verified fact sheets, or escalates "
+    "to Gemini. Never invent an external API you could have asked about."
+)
+
+RULE_OWN_TESTS = (
+    "- You may write your own small tests if you want; announce each "
+    "one on its own line starting with 'OWN_TEST:' so the user is told. "
+    "Your tests are yours — they never block the work."
+)
+
+RULE_PURE_LOGIC = (
+    "- Keep pure logic (calculations, parsing, state, game rules) in "
+    "files without platform/framework imports, so it stays fast to "
+    "check; the platform layer stays thin and template-like."
+)
+
+
 #: Toate regulile universale, pentru documentare și teste.
 FACTORY_RULES: dict[str, str] = {
     "no_invented_apis": RULE_NO_INVENTED_APIS,
@@ -293,6 +328,11 @@ FACTORY_RULES: dict[str, str] = {
     "reachability": RULE_REACHABILITY,
     "external_api": RULE_EXTERNAL_API,
     "librarian": RULE_LIBRARIAN,
+    "school": RULE_SCHOOL,
+    "symbol_body": RULE_SYMBOL_BODY,
+    "need_fact": RULE_NEED_FACT,
+    "own_tests": RULE_OWN_TESTS,
+    "pure_logic": RULE_PURE_LOGIC,
 }
 
 
