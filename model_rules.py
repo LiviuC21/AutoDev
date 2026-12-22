@@ -234,6 +234,23 @@ RULE_THINKING_PLAN = (
     "factory can save them for the next attempt."
 )
 
+RULE_LIBRARIAN = (
+    "- The factory librarian (ChromaDB) keeps a compact map of every "
+    "neighbor file: each function name and, briefly, what it does. The "
+    "map in the prompt is the table of contents — it tells you what "
+    "exists so you know what to ask for. If you do not know a function, "
+    "ASK for its card by name; guessing is forbidden, asking is free "
+    "and unlimited. Output ONLY lines like:\n"
+    "NEED_FUNC: togglePlayPause\n"
+    "- You may also ask semantically, in your own words:\n"
+    "NEED_FUNC: ?how do I stop the song\n"
+    "- The librarian brings ONLY the essential card (exact signature + "
+    "what it does), never whole files. Ask for one function, write "
+    "code, ask for another, continue until you finish. Time does not "
+    "matter; attention and correctness do. Never invent a neighbor "
+    "method you could have asked for."
+)
+
 
 #: Toate regulile universale, pentru documentare și teste.
 FACTORY_RULES: dict[str, str] = {
@@ -253,6 +270,7 @@ FACTORY_RULES: dict[str, str] = {
     "thinking_plan": RULE_THINKING_PLAN,
     "reachability": RULE_REACHABILITY,
     "external_api": RULE_EXTERNAL_API,
+    "librarian": RULE_LIBRARIAN,
 }
 
 

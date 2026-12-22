@@ -60,6 +60,7 @@ from config import (
 )
 from model_rules import SETTING_HELP, local_model_label, profile_for, supports_thinking
 from github_manager import push_project
+from bibliotecar import Librarian
 
 TEXT_SUFFIXES = {
     ".py", ".kt", ".java", ".xml", ".json", ".txt", ".gradle", ".kts", ".md",
@@ -635,7 +636,7 @@ _REQ_CLUSTERS = (
 )
 
 
-def _requirement_groups(reqs: list[dict], max_group: int = 3) -> list[list[dict]]:
+def _requirement_groups(reqs: list[dict], max_group: int = 2) -> list[list[dict]]:
     """Grupează cerințele în grupuri mici înrudite (căutare/player/descărcare/...).
 
     Ordinea primei apariții se păstrează; un grup are maxim `max_group`
@@ -702,6 +703,304 @@ def _requirement_satisfied(rel: str, desc: str, code: str) -> tuple[bool, str]:
     return False, "niciun semn verificabil local în cerință"
 
 
+# --------------------------------------------------------------------------- #
+# Convergență (PR #36): cerințe validate contra semnăturilor reale, cerințe
+# îndeplinite care nu se mai re-adaugă și frâna de buclă fără progres.
+# Cazul real (WizMusic, 2026-12-21, Liviu: „simt ca nu mai termina"):
+# cerința R6 cerea `getDuration()`, plasa îl declara inexistent pe o listă
+# de metode tăiată, iar cerințele creșteau la fiecare rundă (8 → 17 → 20).
+# --------------------------------------------------------------------------- #
+
+_DURATION_GETTER_NAMES = {
+    "getduration", "getcurrentduration", "currentduration",
+    "gettotalduration", "totalduration",
+}
+_DURATION_PARAM_NAMES = ("totalms", "totalduration", "durationms", "total")
+
+
+def _peer_api_index(project_dir: str, exclude_rel: str = "") -> dict[str, dict]:
+    """Indexul API real al vecinilor: {tip_minuscule: {display, rel, methods,
+    properties, duration_source}} + intrări imbricate `tip.membru` pentru
+    object-urile dintr-o clasă sealed (ex. DownloadState.Downloaded).
+
+    Semnăturile sunt cele complete (PR #36): metodele din specs + semnături,
+    proprietățile din val/var și parametrii constructorilor data class."""
+    index: dict[str, dict] = {}
+    for peer_rel in list_project_files(project_dir, limit=300):
+        if peer_rel == exclude_rel:
+            continue
+        if Path(peer_rel).suffix.lower() not in (
+                ".kt", ".java", ".py", ".js", ".ts", ".cpp", ".cc", ".cxx", ".h", ".hpp"):
+            continue
+        try:
+            path = safe_join(project_dir, peer_rel)
+            if not path.is_file() or path.stat().st_size > MAX_MAP_FILE_BYTES:
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            continue
+        specs = _peer_method_specs(peer_rel, text)
+        methods: set[str] = set(specs)
+        properties: set[str] = set()
+        for sig in _extract_signatures(peer_rel, text):
+            fn = re.search(r"\b([A-Za-z_]\w*)\s*\(", sig)
+            if fn:
+                methods.add(fn.group(1))
+            prop = re.search(r"\b(?:val|var)\s+([A-Za-z_]\w*)", sig)
+            if prop:
+                properties.add(prop.group(1))
+        duration_source: Optional[tuple[str, str]] = None
+        for method_name, spec_list in specs.items():
+            for spec in spec_list:
+                for param in spec.get("params") or []:
+                    pname = str(param.get("name") or "")
+                    if pname.lower() in _DURATION_PARAM_NAMES:
+                        duration_source = (method_name, pname)
+                        break
+                if not duration_source:
+                    # Durata poate veni ca parametru al lambda-ului listener
+                    # (ex. setOnProgressListener((currentMs, totalMs) -> Unit)).
+                    lm = re.search(r"\b(totalMs|totalDuration|durationMs)\b",
+                                   spec.get("signature") or "")
+                    if lm:
+                        duration_source = (method_name, lm.group(1))
+                if duration_source:
+                    break
+            if duration_source:
+                break
+        decls = _type_declarations(peer_rel, text)
+        sealed_names = [d["name"] for d in decls if d["kind"] == "sealed class"]
+        for decl in decls:
+            name = decl["name"]
+            ctor_props: set[str] = set()
+            if decl.get("ctor"):
+                params, _variadic = _parse_param_list(
+                    decl["ctor"], Path(peer_rel).suffix.lower())
+                ctor_props = {str(p.get("name")) for p in params if p.get("name")}
+            index.setdefault(name.lower(), {
+                "display": name, "rel": peer_rel, "kind": decl["kind"],
+                "methods": set(methods), "properties": properties | ctor_props,
+                "duration_source": duration_source,
+            })
+            for sealed in sealed_names:
+                if name != sealed:
+                    index.setdefault(f"{sealed}.{name}".lower(), {
+                        "display": f"{sealed}.{name}", "rel": peer_rel,
+                        "kind": decl["kind"], "methods": set(),
+                        "properties": ctor_props, "duration_source": None,
+                    })
+        if not decls and methods:
+            stem = Path(peer_rel).stem
+            index.setdefault(stem.lower(), {
+                "display": stem, "rel": peer_rel, "kind": "module",
+                "methods": set(methods), "properties": properties,
+                "duration_source": duration_source,
+            })
+    return index
+
+
+def _validate_requirement_desc(desc: str, index: dict[str, dict]) -> tuple[Optional[str], Optional[str]]:
+    """Validează o cerință contra API-ului real al vecinilor (PR #36).
+
+    Întoarce (descriere_nouă, notă) sau (None, notă) când cerința numește o
+    metodă inexistentă fără echivalent real și trebuie scoasă. Rescrierile
+    deterministe, conservatoare: getter de durată inventat → parametrul de
+    durată totală al listenerului de progres; proprietate inexistentă cu un
+    singur echivalent real (filePath → localFilePath); `object` imbricat
+    instanțiat cu argumente → folosit direct. Nicio cerință nu mai cere ce
+    plasa între fișiere interzice."""
+    text = str(desc or "")
+    new = text
+    notes: list[str] = []
+    # 1) object imbricat instanțiat: DownloadState.Downloaded(...) → direct.
+    for m in list(re.finditer(r"\b([A-Z]\w*)\.([A-Z]\w*)\s*\(", new)):
+        info = index.get(f"{m.group(1)}.{m.group(2)}".lower())
+        if info and info.get("kind") == "object":
+            new = new.replace(
+                m.group(0),
+                f"{m.group(1)}.{m.group(2)} (object singleton, fără argumente) ",
+                1)
+            notes.append(
+                f"{m.group(1)}.{m.group(2)} e object singleton — se folosește direct")
+    # 2) apeluri Owner.metodă( către metode inexistente.
+    for m in list(re.finditer(r"\b([A-Za-z_]\w*)\.([A-Za-z_]\w*)\s*\(", new)):
+        owner, method = m.group(1), m.group(2)
+        if f"{owner}.{method}".lower() in index:
+            continue  # tip imbricat (ex. DownloadState.Downloaded), nu metodă
+        info = index.get(owner.lower())
+        if info is None:
+            continue
+        if method in info["methods"] or method in _CROSSFILE_COMMON_METHODS:
+            continue
+        if method.lower() in _DURATION_GETTER_NAMES and info.get("duration_source"):
+            src_method, param = info["duration_source"]
+            new = re.sub(
+                rf"\b{re.escape(owner)}\.{re.escape(method)}\s*\(\s*\)",
+                f"{param} (durata totală primită de {src_method})", new, count=1)
+            notes.append(
+                f"{owner}.{method}() nu există — rescriu pe {param} din {src_method}")
+            continue
+        return None, (f"metoda inexistentă {owner}.{method}() "
+                      f"(în {info['rel']}) fără echivalent real")
+    # 3) proprietăți inexistente cu un singur echivalent real.
+    all_props: set[str] = set()
+    for info in index.values():
+        all_props |= set(info.get("properties") or set())
+    for m in list(re.finditer(r"\.([a-z]\w{4,})\b(?!\s*\()", new)):
+        prop = m.group(1)
+        if prop in all_props or prop in _CROSSFILE_COMMON_METHODS:
+            continue
+        candidates = sorted(
+            p for p in all_props
+            if p != prop and p.lower().endswith(prop.lower()))
+        if len(candidates) == 1:
+            new = new.replace(f".{prop}", f".{candidates[0]}", 1)
+            notes.append(
+                f"proprietatea .{prop} nu există — rescriu pe .{candidates[0]}")
+    return new, ("; ".join(notes) if notes else None)
+
+
+def _validate_requirements(project_dir: str, rel: str,
+                           reqs: list[dict]) -> tuple[list[dict], list[str]]:
+    """Validează cerințele unui fișier contra vecinilor reali (PR #36).
+
+    Întoarce (cerințe_curățate_renumerotate, note_de_jurnal). Cerințele
+    imposibile dispar înainte de sarcină, cu motivul numit în română."""
+    if not reqs:
+        return reqs, []
+    index = _peer_api_index(project_dir, exclude_rel=rel)
+    if not index:
+        return reqs, []
+    kept: list[dict] = []
+    notes: list[str] = []
+    for req in reqs:
+        desc = str((req or {}).get("desc", "")).strip()
+        if not desc:
+            continue
+        rid = str((req or {}).get("id", "") or f"R{len(kept) + 1}")
+        new_desc, note = _validate_requirement_desc(desc, index)
+        if new_desc is None:
+            notes.append(
+                f"⚠ Cerința {rid} numea o metodă inexistentă ({note}) — o scot.")
+            continue
+        if note:
+            notes.append(
+                f"⚠ Cerința {rid} numea o metodă inexistentă — o rescriu: {note}.")
+        kept.append({"id": f"R{len(kept) + 1}", "desc": new_desc})
+    return kept, notes
+
+
+def _drop_satisfied_requirements(rel: str, reqs: list[dict],
+                                 code: str) -> tuple[list[dict], int]:
+    """Scoate cerințele deja îndeplinite în codul curent (PR #36).
+
+    Verificarea e cea locală din PR #32 (`_requirement_satisfied`): o
+    cerință îndeplinită și verificată în cod nu se mai re-adaugă la runda
+    următoare — cerințele nu mai cresc la nesfârșit (8 → 17 → 20)."""
+    if not reqs or not (code or "").strip():
+        return reqs, 0
+    kept: list[dict] = []
+    dropped = 0
+    for req in reqs:
+        desc = str((req or {}).get("desc", "")).strip()
+        if not desc:
+            continue
+        ok, _evidence = _requirement_satisfied(rel, desc, code)
+        if ok:
+            dropped += 1
+            continue
+        kept.append({"id": f"R{len(kept) + 1}", "desc": desc})
+    return kept, dropped
+
+
+def _clean_requirement_text(project_dir: str, rel: str, text: str,
+                            code: str) -> tuple[str, list[str], int]:
+    """Validează + curăță liniile R# dintr-un text de sarcină (PR #36).
+
+    Același tratament ca pentru cerințele din contract: metodele
+    inexistente se rescriu sau dispar, cerințele deja îndeplinite în cod
+    nu se mai re-adaugă. Liniile non-R rămân intacte."""
+    lines = str(text or "").splitlines()
+    req_items: list[dict] = []
+    positions: list[int] = []
+    for i, line in enumerate(lines):
+        m = re.match(r"\s*(R\d+)\s*[:.\-]\s*(.+)$", line)
+        if m:
+            req_items.append({"id": m.group(1), "desc": m.group(2).strip()})
+            positions.append(i)
+    if not req_items:
+        return text, [], 0
+    validated, notes = _validate_requirements(project_dir, rel, req_items)
+    kept, dropped = _drop_satisfied_requirements(rel, validated, code)
+    kept_descs = [k["desc"] for k in kept]
+    out: list[str] = []
+    kept_idx = 0
+    seen_positions = set(positions)
+    for i, line in enumerate(lines):
+        if i not in seen_positions:
+            out.append(line)
+            continue
+        if kept_idx < len(kept_descs):
+            out.append(f"R{kept_idx + 1}: {kept_descs[kept_idx]}")
+            kept_idx += 1
+    return "\n".join(out), notes, dropped
+
+
+def _finding_key(text: str) -> str:
+    """Cheia normalizată a unei constatări (pentru amprenta de buclă)."""
+    norm = re.sub(r"[^a-z0-9_]+", " ", str(text or "").lower())
+    norm = re.sub(r"\b\d+\b", " ", norm)
+    return " ".join(norm.split())[:160]
+
+
+def _round_findings(tasks: list[dict]) -> dict[str, frozenset]:
+    """Amprenta constatărilor per fișier dintr-o rundă: cerințele task-urilor."""
+    by_file: dict[str, set[str]] = {}
+    for task in tasks or []:
+        rel = str((task or {}).get("path", "") or "")
+        if not rel:
+            continue
+        keys = by_file.setdefault(rel, set())
+        contract = (task or {}).get("contract") or {}
+        for req in contract.get("requirements") or []:
+            if isinstance(req, dict) and str(req.get("desc", "")).strip():
+                keys.add(_finding_key(str(req["desc"])))
+        for line in str((task or {}).get("requirements") or "").splitlines():
+            m = re.match(r"\s*R\d+\s*[:.\-]\s*(.+)$", line)
+            if m:
+                keys.add(_finding_key(m.group(1)))
+    # Doar cerințele sunt constatări măsurabile: un task fără cerințe nu
+    # are amprentă și nu poate declanșa frâna (bucla își păstrează
+    # rundele pentru epuizarea obișnuită).
+    return {rel: frozenset(keys) for rel, keys in by_file.items() if keys}
+
+
+def _loop_brake(prev_by_file: dict[str, frozenset],
+                cur_by_file: dict[str, frozenset]) -> dict[str, dict]:
+    """Fișierele fără progres între două runde (PR #36).
+
+    Un fișier e în buclă când amprenta constatărilor lui nu s-a micșorat:
+    nicio constatare închisă (setul anterior e inclus în cel curent) —
+    inclusiv cazul în care cerințele cresc. Întoarce {fișier: {remaining,
+    cause}} doar pentru fișierele blocate."""
+    braked: dict[str, dict] = {}
+    for rel, cur in (cur_by_file or {}).items():
+        prev = (prev_by_file or {}).get(rel)
+        if not prev or not cur:
+            continue
+        if prev <= cur:
+            joined = " ".join(sorted(cur))
+            if "does not exist" in joined or "inexistent" in joined:
+                cause = ("cerință contradictorie sau semnătură lipsă — "
+                         "cerința cere ce plasa interzice")
+            elif "capability" in joined:
+                cause = "capacitate fără echivalent real în vecini"
+            else:
+                cause = "constatări neschimbate între runde, fără progres măsurabil"
+            braked[rel] = {"remaining": sorted(cur), "cause": cause}
+    return braked
+
+
 def _req_mode_applicable(step: dict, contract: Optional[dict], previously_refused: bool) -> bool:
     """Modul cerință cu cerință: fișiere de legătură, sarcini mari sau refuz anterior."""
     if previously_refused:
@@ -748,7 +1047,7 @@ def _plan_member_batches(rel: str, skeleton_code: str, contract: Optional[dict],
         todo.append(name)
     if not todo:
         return []
-    size = 3 if stage == 5 else 1
+    size = 2 if stage == 5 else 1  # PR #37: câte 2, nu 3 — atenția e resursa
     return [todo[i:i + size] for i in range(0, len(todo), size)]
 
 
@@ -1146,10 +1445,16 @@ def _cross_file_call_problems(project_dir: str, rel: str,
             fn = re.search(r"\b([A-Za-z_]\w*)\s*\(", sig)
             if fn and fn.group(1) not in class_names:
                 methods.setdefault(fn.group(1), sig)
+        specs = _peer_method_specs(peer_rel, text)
+        # PR #36: existența se judecă pe semnăturile complete — metodele
+        # parsate în specs (inclusiv cele pe mai multe linii, pe care
+        # regexul de semnături le poate rata) intră și ele în hartă.
+        for spec_name, spec_list in specs.items():
+            if spec_list:
+                methods.setdefault(spec_name, spec_list[0]["signature"])
         if not methods:
             continue
-        entry = {"rel": peer_rel, "methods": methods,
-                 "specs": _peer_method_specs(peer_rel, text)}
+        entry = {"rel": peer_rel, "methods": methods, "specs": specs}
         for name in class_names + [Path(peer_rel).stem]:
             peers.setdefault(name.lower(), {**entry, "display": name})
 
@@ -1284,7 +1589,10 @@ def _cross_file_call_problems(project_dir: str, rel: str,
         if key in seen:
             continue
         seen.add(key)
-        real = ", ".join(list(peer["methods"].values())[:12])
+        # PR #36: lista metodelor reale e completă (publice întâi) — tăierea
+        # la 12 ascundea metode reale (getDuration) și modelul învăța că nu
+        # există, în timp ce cerința i-o cerea.
+        real = ", ".join(_public_first(list(peer["methods"].values())))
         problems.append(
             f"[cross-file] {peer['display']}.{method}() does not exist in "
             f"{peer['rel']}. Real methods there: {real}. Use a real method "
@@ -2772,20 +3080,37 @@ MAX_MAP_FILE_BYTES = 500_000  # peste această mărime nu mai extragem semnătur
 
 
 def _extract_signatures(rel: str, text: str) -> list[str]:
-    """Semnături compacte (clase/funcții/ID-uri) dintr-un fișier, max 40."""
+    """Semnături compacte (clase/funcții/ID-uri) dintr-un fișier — COMPLETE.
+
+    PR #36: fără tăiere la un număr de metode. Cazul real (WizMusic,
+    2026-12-21): plafonul de 40 tăia semnăturile lui MusicPlayerManager
+    înainte de `getDuration` (linia 225), plasa între fișiere îl declara
+    inexistent, iar cerința R6 îl cerea — modelul era prins între cerință
+    și plasă, iar rundele nu convergeau. Bugetul se respectă tăind fișiere
+    întregi din context (NEED_FILE), niciodată metode din același vecin."""
     suffix = Path(rel).suffix.lower()
     if suffix == ".py":
-        return [m.group(0).strip() for m in _SIG_PY_RE.finditer(text)][:40]
+        return [m.group(0).strip() for m in _SIG_PY_RE.finditer(text)]
     if suffix in (".kt", ".java"):
-        return [m.group(0).strip() for m in _SIG_KT_RE.finditer(text)][:40]
+        return [m.group(0).strip() for m in _SIG_KT_RE.finditer(text)]
     if suffix in (".cpp", ".cc", ".cxx", ".h", ".hpp"):
-        return [m.group(0).strip() for m in _SIG_CPP_RE.finditer(text)][:40]
+        return [m.group(0).strip() for m in _SIG_CPP_RE.finditer(text)]
     if suffix in (".js", ".ts"):
-        return [m.group(0).strip() for m in _SIG_JS_RE.finditer(text)][:40]
+        return [m.group(0).strip() for m in _SIG_JS_RE.finditer(text)]
     if suffix == ".xml":
         ids = _SIG_XML_ID_RE.findall(text) or _SIG_XML_ANY_ID_RE.findall(text)
-        return [f"ids: {', '.join(ids[:30])}"] if ids else []
+        return [f"ids: {', '.join(ids)}"] if ids else []
     return []
+
+
+def _public_first(sigs: list[str]) -> list[str]:
+    """Semnăturile publice întâi, cele private la urmă (ordine stabilă).
+
+    Pentru afișare (rezumate, mesaje de plasă): metodele chemabile de
+    vecini sunt primele; cele private rămân vizibile, nu tăiate (PR #36)."""
+    public = [s for s in sigs if not re.search(r"\bprivate\b", s)]
+    private = [s for s in sigs if re.search(r"\bprivate\b", s)]
+    return public + private
 
 
 _KT_TYPE_RE = re.compile(
@@ -2910,7 +3235,7 @@ def _typed_signature_lines(rel: str, text: str) -> list[str]:
     constructor, interfață/enum = neinstanțiabile, clasă = constructorul ei."""
     lines_out: list[str] = []
     suffix = Path(rel).suffix.lower()
-    for decl in _type_declarations(rel, text)[:6]:
+    for decl in _type_declarations(rel, text):
         name, kind, ctor = decl["name"], decl["kind"], decl["ctor"]
         params = ctor if len(ctor) <= 120 else ctor[:117].rstrip() + "…"
         if kind == "object":
@@ -2934,20 +3259,23 @@ def _typed_signature_lines(rel: str, text: str) -> list[str]:
     return lines_out
 
 
-def _summarize_signatures(rel: str, text: str, max_sigs: int = 20) -> str:
+def _summarize_signatures(rel: str, text: str, max_sigs: Optional[int] = None) -> str:
     """Semnăturile reale rezumate ale unui vecin: clase + metode publice, fără corpuri.
 
     Pentru contextul fișierului de legătură (PR #32): modelul local citește
     semnăturile adevărate (nume, parametri, tipuri de întoarcere) în câteva
     linii, nu fișierul întreg. Metodele private sunt omise — legătura nu le
-    poate chema oricum."""
+    poate chema oricum. PR #36: fără plafon de metode — rezumatul conține
+    TOATE semnăturile publice ale vecinului; dacă blocul nu încape în
+    buget, apelantul omite vecinul întreg (NEED_FILE), nu îi taie metodele.
+    `max_sigs` rămâne doar pentru apelanți vechi care cer explicit o tăiere."""
     sigs = _extract_signatures(rel, text)
     kept: list[str] = []
     for sig in sigs:
         if re.search(r"\bprivate\b", sig):
             continue
         kept.append(sig)
-        if len(kept) >= max_sigs:
+        if max_sigs is not None and len(kept) >= max_sigs:
             break
     # PR #33: liniile de tip declarate merg primele — ele decid cum se
     # folosește tipul (singleton/clasă/interfață), nu doar ce metode are.
@@ -2958,10 +3286,16 @@ def _summarize_signatures(rel: str, text: str, max_sigs: int = 20) -> str:
 
 
 def build_project_map(project_dir: str, exclude: Optional[set[str]] = None, budget: int = 5000) -> str:
-    """Hartă compactă de semnături din restul fișierelor (context pentru modelul local și reviewer)."""
+    """Hartă compactă de semnături din restul fișierelor (context pentru modelul local și reviewer).
+
+    PR #36: semnăturile fiecărui fișier sunt complete (publice întâi);
+    bugetul taie fișiere întregi, niciodată metode dintr-un fișier —
+    fișierele omise sunt numărate și numite în nota de final, ca modelul
+    să le ceară cu NEED_FILE în loc să ghicească metodele lipsă."""
     exclude = exclude or set()
     parts: list[str] = []
     used = 0
+    omitted: list[str] = []
     for rel in list_project_files(project_dir, limit=300):
         if rel in exclude:
             continue
@@ -2972,15 +3306,20 @@ def build_project_map(project_dir: str, exclude: Optional[set[str]] = None, budg
             text = path.read_text(encoding="utf-8", errors="replace")
         except (OSError, ValueError):
             continue
-        sigs = _extract_signatures(rel, text)
+        sigs = _public_first(_extract_signatures(rel, text))
         typed = _typed_signature_lines(rel, text)  # PR #33: tipul declarat, înaintea metodelor
         if not sigs and not typed:
             continue
-        block = f"{rel}:\n" + "\n".join(f"  {s}" for s in typed + sigs[:20])
+        block = f"{rel}:\n" + "\n".join(f"  {s}" for s in typed + sigs)
         if used + len(block) > budget:
-            break
+            omitted.append(rel)
+            continue
         parts.append(block)
         used += len(block) + 1
+    if omitted:
+        parts.append(
+            f"({len(omitted)} file(s) omitted from this map for budget — "
+            f"request them with NEED_FILE: {', '.join(omitted[:12])})")
     return "\n".join(parts)
 
 
@@ -3532,6 +3871,56 @@ class PipelineWorker(QThread):
         sau direct cu escaladare."""
         self._refused_file_set().add(rel)
 
+    # ----- bibliotecarul (PR #37): hartă per fișier, cere fără rușine ----- #
+    def _librarian(self) -> Librarian:
+        """Bibliotecarul proiectului (ChromaDB pe GPU, plasă deterministă).
+
+        Creat leneș, o dată per rulare; workerii din teste fără __init__
+        îl primesc la nevoie, ca setul fișierelor refuzate (PR #32)."""
+        lib = self.__dict__.get("_librarian_obj")
+        if lib is None:
+            lib = Librarian(self.project_dir)
+            self._librarian_obj = lib
+        return lib
+
+    def _update_file_card(self, rel: str, code: str, requirements: str = "") -> None:
+        """Actualizează fișa txt a fișierului + indexul ChromaDB.
+
+        Se cheamă după fiecare funcție/grup acceptat (designul lui Liviu:
+        „dupa fiecare functie sa salveze acolo"), nu doar la final.
+        O eroare a bibliotecarului nu oprește niciodată fabrica."""
+        try:
+            lib = self._librarian()
+            cards = lib.update_file(rel, code, requirements)
+            plan = load_thinking_plan(self.project_dir, rel)
+            if plan:
+                lib.index_text(f"plan::{rel}", render_thinking_plan(plan),
+                               kind="plan de gândire")
+            if cards:
+                self.agent_log.emit(
+                    f"📚 Fișa lui {rel} actualizată ({len(cards)} funcții) "
+                    f"și indexată în bibliotecă ({lib.last_backend}).", "info")
+        except Exception:
+            return
+
+    def _serve_need_func(self, request: str) -> Optional[str]:
+        """Răspunde unei cereri NEED_FUNC: doar esențialul, plafonat.
+
+        Bibliotecarul semantic (ChromaDB pe GPU) aduce fișa funcției
+        cerute pe nume sau găsite după sens („cum opresc melodia?" ->
+        togglePlayPause). Jurnalul spune care drum a răspuns."""
+        try:
+            lib = self._librarian()
+            lib.ensure_cards(self._index_paths())
+            answer = lib.answer(request)
+        except Exception:
+            return None
+        if answer:
+            self.agent_log.emit(
+                f"📚 Bibliotecarul a adus fișa cerută ({request}) "
+                f"prin {lib.last_backend} — doar esențialul.", "info")
+        return answer
+
     def _glue_context_for(self, rel: str, neighbors: list[str], probe_text: str = "",
                           requirements_text: str = "") -> dict[str, str]:
         """Context ușor de citit pentru fișierul de legătură (etapa 5, PR #32).
@@ -3566,16 +3955,28 @@ class PipelineWorker(QThread):
                     names.add(m.group(1))
             direct = any(re.search(rf"\b{re.escape(n)}\b", req_text) for n in names if n)
             used = any(re.search(rf"\b{re.escape(n)}\b", probe_text or "") for n in names if n)
-            if direct and len(text) <= 6000 and len(text) <= budget_left:
-                context[dep] = text
-                budget_left -= len(text)
-                included_full.append(dep)
-            elif direct or used:
-                block = _summarize_signatures(dep, text)
-                if block:
-                    context[dep] = block[: max(400, min(2500, budget_left))]
-                    budget_left -= len(context[dep])
+            if direct or used:
+                # PR #37 (Liviu: „nu i da toate fisile odata, e prea mult"):
+                # în prompt intră harta compactă a vecinului — numele
+                # funcțiilor și ce fac pe scurt (cuprinsul) — plus liniile
+                # de tip (singleton/clasă). Semnătura exactă se cere
+                # bibliotecarului pe nume (NEED_FUNC), fișierul întreg cu
+                # NEED_FILE. Niciodată 5–8 fișiere întregi: tokeni și
+                # context pierdute.
+                lib = self._librarian()
+                cards = lib.update_file(dep, text, req_text)
+                typed = _typed_signature_lines(dep, text)
+                block = lib.compact_map_for([dep], budget=max(400, budget_left))
+                if typed:
+                    block = "\n".join(typed) + ("\n" + block if block else "")
+                if block and len(block) <= budget_left:
+                    context[dep] = block
+                    budget_left -= len(block)
                     included_sigs.append(dep)
+                    self.agent_log.emit(
+                        f"📚 {dep}: harta compactă în context "
+                        f"({len([c for c in cards if not c.get('private')])} funcții); "
+                        "semnăturile exacte se cer cu NEED_FUNC.", "info")
                 else:
                     omitted.append(dep)
             else:
@@ -3584,8 +3985,7 @@ class PipelineWorker(QThread):
                 break
         self.agent_log.emit(
             f"🧩 Context de legătură pentru {rel}: "
-            f"{len(included_full)} vecini întregi (ceruți de cerințe: {', '.join(included_full) or '—'}), "
-            f"{len(included_sigs)} cu semnături rezumate ({', '.join(included_sigs) or '—'}), "
+            f"{len(included_sigs)} cu harta compactă ({', '.join(included_sigs) or '—'}), "
             f"{len(omitted)} omiși (nefolosiți; disponibili prin NEED_FILE: {', '.join(omitted) or '—'}).",
             "info")
         return context
@@ -3678,6 +4078,7 @@ class PipelineWorker(QThread):
                 context=context_override if context_override is not None else self._context_for(rel, deps, probe_text=""),
                 project_map=pmap, contract=contract,
                 on_need_file=self._read_requested_file, on_ask_gemini=_ask,
+                    on_need_func=self._serve_need_func,
                 on_token=self._on_token, cancel=self.cancel,
             )
         except ModelRefusalError as exc:
@@ -3722,6 +4123,7 @@ class PipelineWorker(QThread):
                     context=context_override if context_override is not None else self._context_for(rel, deps, probe_text=code),
                     project_map=pmap,
                     on_need_file=self._read_requested_file, on_ask_gemini=_ask,
+                    on_need_func=self._serve_need_func,
                     previous_code=code,
                     feedback=(
                         f"Skeleton verification failed:\n{result.as_log(2000)}\n"
@@ -3773,13 +4175,15 @@ class PipelineWorker(QThread):
             elif step.get("stage") == 5:
                 self.agent_log.emit(
                     f"🧩 {rel}: fișier de legătură — {sum(len(b) for b in batches)} metode "
-                    f"din schelet, în {len(batches)} loturi de maxim 3 simboluri.", "info")
+                    f"din schelet, în {len(batches)} loturi de maxim 2 simboluri.", "info")
         steps_done = 0
 
         def _accept_increment(batch: list[str], batch_no: int, new_code: str) -> None:
             nonlocal code
             code = new_code
             atomic_write_verified(target, code)
+            # PR #37: fișa fișierului se actualizează după fiecare funcție.
+            self._update_file_card(rel, code, step.get("requirements", ""))
             self.code_set.emit(f"{rel} — lotul {batch_no}", code)
             _record_attempt_artifact(
                 self.project_dir, rel, batch_no, code, "increment",
@@ -4135,6 +4539,7 @@ class PipelineWorker(QThread):
                         context=_group_context(group_text),
                         project_map=pmap,
                         on_need_file=self._read_requested_file,
+                        on_need_func=self._serve_need_func,
                         on_ask_gemini=lambda q: self._ask_gemini_hint(rel, q, group_text),
                         previous_code=code,
                         feedback=feedback,
@@ -4165,6 +4570,7 @@ class PipelineWorker(QThread):
                     for ev in evidences:
                         rid, _, ev_text = ev.partition(": ")
                         self.agent_log.emit(f"✔ Cerința {rid} îndeplinită ({ev_text})", "ok")
+                    self._update_file_card(rel, code, group_text)
                     _record_attempt_artifact(
                         self.project_dir, rel, 300 + group_idx, code, "requirement_group",
                         f"Cerințe îndeplinite: {group_ids}", 80)
@@ -4201,6 +4607,7 @@ class PipelineWorker(QThread):
                 for ev in evidences:
                     rid, _, ev_text = ev.partition(": ")
                     self.agent_log.emit(f"✔ Cerința {rid} îndeplinită după escaladare ({ev_text})", "ok")
+                self._update_file_card(rel, code, group_text)
                 _record_attempt_artifact(
                     self.project_dir, rel, 300 + group_idx, code, "requirement_group_escalated",
                     f"Cerințe îndeplinite prin escaladare: {group_ids}", 80)
@@ -4345,6 +4752,39 @@ class PipelineWorker(QThread):
             step["requirements"] = deduped_text
             self.agent_log.emit(
                 f"🧹 {rel}: {removed_text} cerință(e) duplicate scoase din sarcină.", "info")
+
+        # Convergență (PR #36): cerințele se validează contra semnăturilor
+        # complete ale vecinilor înainte de sarcină — o cerință care numește
+        # o metodă inexistentă se rescrie pe echivalentul real sau dispare,
+        # niciodată nu mai cere ce plasa interzice. Cerințele deja
+        # îndeplinite în codul curent nu se mai re-adaugă între runde.
+        if isinstance(contract, dict) and contract.get("requirements"):
+            validated_reqs, validation_notes = _validate_requirements(
+                self.project_dir, rel,
+                [dict(r) for r in contract["requirements"] if isinstance(r, dict)])
+            for note in validation_notes:
+                self.agent_log.emit(f"{note} ({rel})", "warn")
+            kept_reqs, satisfied_dropped = _drop_satisfied_requirements(
+                rel, validated_reqs, initial_code or "")
+            if satisfied_dropped:
+                self.agent_log.emit(
+                    f"🧹 {rel}: {satisfied_dropped} cerință(e) deja îndeplinite "
+                    "nu se mai re-adaugă.", "info")
+            if validation_notes or satisfied_dropped:
+                contract = dict(contract)
+                contract["requirements"] = kept_reqs
+        cleaned_text, text_notes, text_dropped = _clean_requirement_text(
+            self.project_dir, rel, str(step.get("requirements") or ""),
+            initial_code or "")
+        for note in text_notes:
+            self.agent_log.emit(f"{note} ({rel})", "warn")
+        if text_dropped:
+            self.agent_log.emit(
+                f"🧹 {rel}: {text_dropped} cerință(e) deja îndeplinite "
+                "nu se mai re-adaugă.", "info")
+        if text_notes or text_dropped:
+            step = dict(step)
+            step["requirements"] = cleaned_text
 
         # Reluare (PR #7): în modul resume, bugetul de încercări continuă din
         # jurnal (2/5, 3/5...), cu feedback-ul ultimei încercări — nu se
@@ -4507,6 +4947,7 @@ class PipelineWorker(QThread):
                         context=attempt_context,
                         project_map=pmap,
                         on_need_file=self._read_requested_file,
+                        on_need_func=self._serve_need_func,
                         on_ask_gemini=lambda q: self._ask_gemini_hint(rel, q, step["requirements"]),
                         previous_code=current_base,
                         feedback=(feedback or "") + remote_feedback_block if remote_feedback_block else feedback,
@@ -5604,6 +6045,14 @@ class PipelineWorker(QThread):
         self.console.emit(f"{'✔' if final.ok else '✘'} Verificare finală: {final.summary}")
 
         round_idx = 0
+        # Frâna de buclă (PR #36): amprenta constatărilor per fișier, rundă
+        # de rundă. Un fișier care pică de două ori cu aceleași constatări
+        # (nicio constatare închisă) iese din buclă cu cauza raportată —
+        # rundele identice nu mai ard încercări la nesfârșit.
+        prev_findings: dict[str, frozenset] = {}
+        no_progress_counts: dict[str, int] = {}
+        braked_files: set[str] = set()
+        brake_notes: list[str] = []
         while not final.ok and round_idx < MAX_FINAL_REPAIR_ROUNDS:
             architect = self.session.architect
             if architect is None:
@@ -5625,9 +6074,36 @@ class PipelineWorker(QThread):
             known = {s["path"] for s in steps}
             tasks = tasks + [t for t in self._missing_plan_steps(known) if t["path"] not in {x["path"] for x in tasks}]
             tasks = self._merge_functional_net_tasks(tasks)
+            cur_findings = _round_findings(tasks)
+            for braked_rel, brake_info in _loop_brake(prev_findings, cur_findings).items():
+                # A doua rundă cu aceeași amprentă = fișierul a picat de
+                # două ori cu aceleași constatări: frâna acționează acum,
+                # înaintea plafonului de runde.
+                no_progress_counts[braked_rel] = no_progress_counts.get(braked_rel, 0) + 1
+                if braked_rel not in braked_files:
+                    braked_files.add(braked_rel)
+                    remaining = "; ".join(brake_info["remaining"][:6])
+                    note = (
+                        f"⛔ Buclă fără progres pe {braked_rel}: aceleași constatări de "
+                        f"{no_progress_counts[braked_rel] + 1} ori — opresc și raportez cauza. "
+                        f"Cauză probabilă: {brake_info['cause']}. "
+                        f"Constatări rămase: {remaining}. "
+                        "Progresul salvat rămâne; Continuă reia de la el.")
+                    brake_notes.append(note)
+                    self.agent_log.emit(note, "err")
+                    self.console.emit(note)
+            prev_findings = cur_findings
+            if braked_files:
+                tasks = [t for t in tasks if t["path"] not in braked_files]
             if not tasks:
-                self.agent_log.emit(
-                    "⚠ Auditul nu a produs task-uri concrete de reparație; opresc bucla.", "warn")
+                if brake_notes:
+                    self.agent_log.emit(
+                        "⛔ Bucla de reparație s-a oprit pe frâna de progres: "
+                        "fișierele rămase au aceleași constatări, fără progres măsurabil.",
+                        "warn")
+                else:
+                    self.agent_log.emit(
+                        "⚠ Auditul nu a produs task-uri concrete de reparație; opresc bucla.", "warn")
                 break
             save_plan_contracts(self.project_dir, tasks)
             f2, b2 = self._run_steps(tasks)
@@ -5646,6 +6122,11 @@ class PipelineWorker(QThread):
             self.console.emit(
                 f"{'✔' if final.ok else '✘'} Reverificare finală (runda {round_idx}/{MAX_FINAL_REPAIR_ROUNDS}): {final.summary}")
 
+        if not final.ok and brake_notes:
+            final = RunResult(
+                False,
+                final.summary + " Frână de buclă: " + " ".join(brake_notes),
+                final.output)
         if not final.ok:
             self.agent_log.emit(
                 f"✘ Bucla de reparație s-a încheiat după {round_idx} rundă/runde fără verificare "

@@ -33,7 +33,7 @@ from model_rules import (
     profile_for,
     rule_need_file,
 )
-from model_rules import RULE_COMPLETE_BODIES, RULE_EXTERNAL_API, RULE_HONEST_DOWNLOAD, RULE_PROGRESS_ONCE, RULE_REACHABILITY, RULE_THINKING_PLAN, RULE_WIRE_CAPABILITIES
+from model_rules import RULE_COMPLETE_BODIES, RULE_EXTERNAL_API, RULE_HONEST_DOWNLOAD, RULE_LIBRARIAN, RULE_PROGRESS_ONCE, RULE_REACHABILITY, RULE_THINKING_PLAN, RULE_WIRE_CAPABILITIES
 
 MAX_HISTORY_PAIRS = 8  # perechi (utilizator, Gemini) păstrate în conversație
 TRANSIENT_MARKERS = ("429", "500", "503", "unavailable", "resource_exhausted", "overloaded", "deadline")
@@ -78,7 +78,7 @@ _REFUSAL_PHRASES = (
 
 _CODE_MARKERS = (
     "```", "<<<<<<<", "SEARCH", "REPLACE",
-    "NEED_FILE:", "ASK_GEMINI:",
+    "NEED_FILE:", "ASK_GEMINI:", "NEED_FUNC:",
 )
 
 
@@ -326,6 +326,50 @@ def _clip(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
     return text[:limit] + "\n… [tăiat]"
+
+
+def _clip_signature_blocks(text: str, limit: int) -> str:
+    """Taie o hartă de semnături pe fișiere întregi, nu la mijlocul unui vecin.
+
+    PR #36: `_clip` simplu tăia harta de semnături în mijlocul blocului
+    unui vecin — metodele de după tăietură dispăreau din prompt, iar
+    modelul le credea inexistente (cazul getDuration). Blocurile sunt
+    grupate pe fișier (o linie neindentată `cale:` urmată de linii
+    indentate); blocurile care nu încap sunt omise întregi și numite în
+    nota de final, ca modelul să le ceară cu NEED_FILE."""
+    if len(text or "") <= limit:
+        return text or ""
+    blocks: list[tuple[str, str]] = []
+    current_name = ""
+    current_lines: list[str] = []
+    for line in (text or "").splitlines():
+        if line and not line[0].isspace() and line.rstrip().endswith(":"):
+            if current_lines:
+                blocks.append((current_name, "\n".join(current_lines)))
+            current_name = line.rstrip()[:-1]
+            current_lines = [line]
+        elif current_lines:
+            current_lines.append(line)
+        else:
+            current_lines = [line]
+    if current_lines:
+        blocks.append((current_name, "\n".join(current_lines)))
+    if len(blocks) <= 1:
+        return _clip(text, limit)
+    kept: list[str] = []
+    omitted: list[str] = []
+    used = 0
+    for name, block in blocks:
+        if used + len(block) + 1 <= limit:
+            kept.append(block)
+            used += len(block) + 1
+        else:
+            omitted.append(name or "?")
+    if omitted:
+        kept.append(
+            f"({len(omitted)} file(s) omitted from this map for budget — "
+            f"request them with NEED_FILE: {', '.join(omitted[:12])})")
+    return "\n".join(kept)
 
 
 def _clip_middle(text: str, limit: int) -> str:
@@ -1312,7 +1356,7 @@ Role: {description}
 {contract_text}
 
 Peer file signatures (use ONLY these names/signatures for cross-file references):
-{_clip(peer_signatures, 3500) or "(none)"}
+{_clip_signature_blocks(peer_signatures, 3500) or "(none)"}
 {external_api_facts_for(rel, code, requirements)}
 
 Code to review:
@@ -1468,7 +1512,7 @@ Issues that MUST be fixed:
 {_clip(issues, 2500)}
 
 Peer file signatures (GROUND TRUTH for cross-file calls — use ONLY these names/signatures; if the requirements name a peer method absent here, use the real method fulfilling the intent):
-{_clip(peer_signatures, 3500) or "(none)"}
+{_clip_signature_blocks(peer_signatures, 3500) or "(none)"}
 {external_api_facts_for(rel, current_code, requirements, issues)}
 
 Current file content:
@@ -1546,6 +1590,7 @@ Rules (mandatory):
 - For Android/Web/C++/Java: follow the contract's package, asset names, DOM ids, headers, and class names exactly.
 {RULE_RUNTIME_SAFETY}
 {RULE_THINKING_PLAN}
+{RULE_LIBRARIAN}
 {rule_need_file("code")}
 {RULE_ASK_GEMINI}
 - Output format: return ONLY the complete file code in one fenced code block. No explanations, no markdown prose outside the code block. Never output diffs, SEARCH/REPLACE blocks or partial files.
@@ -1587,6 +1632,7 @@ Rules:
 {RULE_HONEST_DOWNLOAD}
 {RULE_PROGRESS_ONCE}
 {RULE_THINKING_PLAN}
+{RULE_LIBRARIAN}
 {RULE_NO_EXPLANATIONS}"""
 
 QWEN_XML_SKELETON_SYSTEM = f"""You are an expert Android engineer creating the SKELETON of a large XML layout file.
@@ -1617,6 +1663,7 @@ Rules:
 {RULE_PATCH_EXACT}
 {RULE_PATCH_EXCERPT}
 {RULE_THINKING_PLAN}
+{RULE_LIBRARIAN}
 - Respect the Android spec exactly: package_name/namespace/applicationId, UI_MODE (COMPOSE vs XML are mutually exclusive), SDK and pinned versions. Never change the package name.
 - Use ONLY symbols from the FILE CONTRACT, context, peer signatures, and Android spec.
 - No explanations, no full-file rewrite."""
@@ -1716,6 +1763,7 @@ Rules (mandatory):
 {RULE_PATCH_EXACT}
 {RULE_PATCH_EXCERPT}
 {RULE_THINKING_PLAN}
+{RULE_LIBRARIAN}
 {rule_need_file("SEARCH/REPLACE blocks")}
 {RULE_ASK_GEMINI}
 - No explanations, no full-file rewrite, no markdown prose outside SEARCH/REPLACE blocks.
@@ -2805,7 +2853,7 @@ def sanity_problem(code: str, rel: str = "", allow_placeholders: bool = False) -
                         f"{line.strip()[:40]!r}.")
     if "```" in code and not rel.endswith(".md"):
         return "Răspunsul conține fence-uri markdown (```)."
-    if re.match(r"\s*(NEED_FILE|ASK_GEMINI):", code):
+    if re.match(r"\s*(NEED_FILE|ASK_GEMINI|NEED_FUNC):", code):
         return "Răspunsul este o cerere, nu cod."
     if rel.endswith((".kt", ".java", ".kts", ".gradle")) and code.count("{") != code.count("}"):
         return "Acolade neechilibrate: fișierul pare tăiat."
@@ -3299,6 +3347,33 @@ def parse_need_files(raw: str) -> list[str]:
     if "```" in raw:
         return []
     return _parse_need_requests(lines)
+
+_NEED_FUNC_RE = re.compile(r"^\s*NEED_FUNC:\s*([^\n\r`]+)", re.I)
+
+
+def parse_need_func(raw: str) -> list[str]:
+    """Cererile `NEED_FUNC:` ale modelului către bibliotecar (PR #37).
+
+    `NEED_FUNC: togglePlayPause` cere fișa funcției pe nume;
+    `NEED_FUNC: ?cum opresc melodia` cere căutare semantică. Ca la
+    NEED_FILE, doar liniile de la începutul răspunsului sunt cereri —
+    un literal NEED_FUNC în mijlocul codului nu declanșează nimic.
+    Cererea e gratuită și nu arde încercări: muncitorul cere fără
+    rușine, bibliotecarul aduce doar esențialul."""
+    if not raw:
+        return []
+    out: list[str] = []
+    for line in raw.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if not line.strip():
+            continue
+        match = _NEED_FUNC_RE.match(line)
+        if not match:
+            break
+        request = match.group(1).strip().strip("`'\"")
+        if request and request not in out:
+            out.append(request)
+    return out[:4]
+
 
 def recover_need_file_text(error_text: str) -> Optional[str]:
     """Recuperează cererea NEED_FILE dintr-o eroare Ollama de parsare tool call.
@@ -4108,7 +4183,7 @@ class QwenWorker:
                 f"{index_text}\n"
             )
         if project_map:
-            head += f"\nProject signatures map (other files):\n{_clip(project_map, 2500)}\n"
+            head += f"\nProject signatures map (other files):\n{_clip_signature_blocks(project_map, 2500)}\n"
         head += (
             "\nCross-file ground truth: the real signatures in the context files and the "
             "project signatures map OVERRIDE any peer method name mentioned in the "
@@ -4557,6 +4632,7 @@ class QwenWorker:
                    project_map: Optional[str] = None,
                    on_need_file: Optional[Callable[[str], Optional[str]]] = None,
                    on_ask_gemini: Optional[Callable[[str], str]] = None,
+                   on_need_func: Optional[Callable[[str], Optional[str]]] = None,
                    previous_code: Optional[str] = None,
                    feedback: Optional[str] = None,
                    on_token: Optional[Callable[[str], None]] = None,
@@ -4587,7 +4663,10 @@ class QwenWorker:
                 n = plan_text.count("\n- ") + (1 if plan_text.startswith("- ") else 0)
                 log(f"🧠 Refolosesc planul de gândire salvat pentru {rel} ({n} decizii).")
 
-        for _ in range(8):  # maxim 4 runde NEED_FILE + 2 runde ASK_GEMINI + generarea finală
+        # PR #37: cererile la bibliotecar (NEED_FUNC) sunt gratuite și nu
+        # ard încercări — muncitorul cere o funcție, scrie cod, cere alta.
+        # Bucla are plafon de siguranță, nu de zgârcenie: timpul nu contează.
+        for _ in range(24):  # NEED_FILE + ASK_GEMINI + NEED_FUNC + generarea finală
             allow_need = (on_need_file is not None) and (file_asks < 4)
             allow_ask = (on_ask_gemini is not None) and (gemini_asks < 2)
 
@@ -4632,6 +4711,31 @@ class QwenWorker:
                 current_feedback = (current_feedback + "\n" + note).strip()
                 continue
 
+            # 1b) Verifică dacă modelul cere o fișă bibliotecarului (PR #37)
+            func_requests = parse_need_func(raw)
+            if func_requests:
+                answers: list[str] = []
+                for request in func_requests:
+                    if request in provided:
+                        continue
+                    answer = on_need_func(request) if on_need_func else None
+                    if answer:
+                        provided.add(request)
+                        answers.append(answer)
+                if answers:
+                    current_feedback = (
+                        current_feedback + "\n\nBibliotecarul ți-a adus:\n"
+                        + "\n\n".join(answers)
+                        + "\nContinuă să scrii codul; cere altă funcție dacă ai nevoie."
+                    ).strip()
+                else:
+                    current_feedback = (
+                        current_feedback
+                        + "\nBiblioteca nu are fișa cerută. Scrie codul cu harta "
+                          "compactă și semnăturile primite, sau cere altă funcție."
+                    ).strip()
+                continue
+
             # 2) Verifică dacă modelul local pune o întrebare lui Gemini
             question = parse_ask_gemini(raw)
             if question:
@@ -4650,7 +4754,7 @@ class QwenWorker:
         # PR #34: gândirea apelului se distilează în plan chiar și când
         # încercarea eșuează — deciziile bune nu se pierd cu eșecul.
         self._capture_thinking_plan(rel, attempt=attempt, on_log=on_log)
-        if parse_need_files(raw) or parse_ask_gemini(raw):
+        if parse_need_files(raw) or parse_ask_gemini(raw) or parse_need_func(raw):
             raise AgentError(f"{self._label(model)} nu a generat cod după clarificări.")
         if self.last_looped:
             raise AgentError(f"{self._label(model)} a intrat în buclă repetitivă în timpul generării.")
@@ -4866,7 +4970,7 @@ STILL TO WRITE (in order):
 Project file index:
 {files_text}
 Peer signatures:
-{_clip(project_map or "", 2500) or "(none)"}
+{_clip_signature_blocks(project_map or "", 2500) or "(none)"}
 
 Context files:
 {_format_context(context or {})}
@@ -4949,7 +5053,7 @@ CURRENT BATCH (fill ONLY these view IDs):
 Project file index:
 {files_text}
 Peer signatures:
-{_clip(project_map or "", 2500) or "(none)"}
+{_clip_signature_blocks(project_map or "", 2500) or "(none)"}
 
 Context files:
 {_format_context(context or {})}
@@ -5019,7 +5123,7 @@ Gradle errors for this file:
 {errors_text}
 {index_block}
 Peer signatures:
-{_clip(project_map, 2500) or "(none)"}
+{_clip_signature_blocks(project_map, 2500) or "(none)"}
 {external_api_facts_for(rel, current_code, errors_text, contract_text)}
 
 Context files:
