@@ -6,7 +6,8 @@ trebuie să urmeze aceleași reguli. Fișierul ăsta e sursa unică pentru:
 1. **Regulile universale** — fragmentele de text din prompturile de sistem
    pe care le primește orice model: contractul se respectă exact, nu se
    inventează API-uri între fișiere, fișierele lipsă se cer prin cifră
-   (NEED_FILE), comentariile se scriu în română, ieșirea e doar cod sau
+   (NEED_FILE), comentariile se scriu în engleză (PR #39: modelele sunt
+   antrenate pe engleză; jurnalul pentru Liviu rămâne românesc), ieșirea e doar cod sau
    doar patch-uri SEARCH/REPLACE. Prompturile din agents.py se compun din
    fragmentele de aici, ca o regulă schimbată într-un loc să se schimbe
    peste tot, pentru toate modelele și toate modurile.
@@ -49,8 +50,23 @@ RULE_NO_INVENTED_APIS = (
     "exports from the contract remain mandatory, with exact signatures."
 )
 
-RULE_ROMANIAN_COMMENTS = (
-    "- Write comments and docstrings in Romanian; keep identifiers in English."
+RULE_ENGLISH_COMMENTS = (
+    "- Write comments, docstrings, and identifiers in English. "
+    "Everything the factory gives you is in English on purpose: models "
+    "are trained mostly on English, so English instructions and "
+    "comments are understood more reliably."
+)
+# Alias istoric: numele vechi rămâne importabil, regula e acum engleza.
+RULE_ROMANIAN_COMMENTS = RULE_ENGLISH_COMMENTS
+
+RULE_EASY_HELP = (
+    "- The factory makes your work easier on purpose: a confirmed example "
+    "of the same file kind, a prefilled skeleton (package, imports, type "
+    "declaration), the project name dictionary, and the librarian map. "
+    "Follow the example's pattern, fill in the skeleton bodies, and use "
+    "exactly the dictionary names — do not rename a known concept. "
+    "Repair tasks arrive one at a time, in simple English, with the exact "
+    "line and the named fix: apply that one fix, nothing else."
 )
 
 RULE_ASK_GEMINI = (
@@ -74,6 +90,17 @@ RULE_PATCH_EXACT = (
     "- SEARCH blocks must be unique, copied exactly from the current file "
     "(including indentation), and start at the beginning of a line. Keep "
     "each SEARCH block as small as possible while staying unique."
+)
+
+RULE_PATCH_EXCERPT = (
+    "- Copy SEARCH text ONLY from the exact excerpt of the current file "
+    "shown in the prompt (the verbatim blocks with their line ranges). "
+    "Never guess or reconstruct file content you cannot see: if the zone "
+    "you must edit is not shown verbatim, request it with "
+    "NEED_FILE: <n>:<Symbol> instead of guessing its current text. "
+    "Peer signatures state each type's kind (object/class/interface/...): "
+    "a Kotlin `object` is a singleton — use it directly "
+    "(Name.method()), NEVER instantiate it with Name()."
 )
 
 RULE_NO_EXPLANATIONS = "- No explanations, no markdown prose outside the code block."
@@ -182,13 +209,114 @@ RULE_COMPLETE_BODIES = (
 )
 
 
+RULE_REACHABILITY = (
+    "- Reachability: wiring a capability means the USER can reach it. "
+    "Every action method you write (search, filter, play, delete, "
+    "download, update...) MUST be called from a real user trigger: a "
+    "click listener, the IME search action, a text watcher, a tab "
+    "listener, an item-click callback, a menu handler, or another "
+    "method already reached from such a trigger. A method that is "
+    "defined but never called from any trigger is dead code and is "
+    "rejected locally. Concretely: a TabLayout must actually have tabs "
+    "(TabItem elements in XML or addTab calls); a search/filter field "
+    "must have a listener (text watcher, IME action, or a wired "
+    "magnifier button); starting playback calls the player's play "
+    "method (set the playlist first, then play — toggling pause on a "
+    "player that never started does nothing); a full-screen player "
+    "overlay must have a way to open it. When you call a peer method, "
+    "pass EVERY required argument from its real signature and handle "
+    "its real return type (a nullable File is not a Result)."
+)
+
+RULE_EXTERNAL_API = (
+    "- External library APIs: when the prompt includes a library fact "
+    "sheet, use ONLY the API exactly as written there (method names, "
+    "parameters, return values). Never invent named parameters or "
+    "callback parameters for library calls; if the fact sheet does not "
+    "cover a call you need, prefer the documented call that fulfills "
+    "the intent over an invented one."
+)
+
+RULE_THINKING_PLAN = (
+    "- The factory saves a distilled plan of your thinking for each file "
+    "and gives it back on later attempts. When a saved thinking plan is "
+    "included in the prompt, start from those decisions and write the "
+    "code directly — do not re-derive what the plan already settled. "
+    "Real neighbor signatures and review notes OVERRIDE the plan: if a "
+    "saved decision contradicts a real signature or a review fix, follow "
+    "the signature/review, not the plan. At the end of your thinking, "
+    "state your decisions as short lines starting with 'PLAN:' (file "
+    "structure, neighbor methods you will call, wiring order) so the "
+    "factory can save them for the next attempt."
+)
+
+RULE_LIBRARIAN = (
+    "- The factory librarian (ChromaDB) keeps a compact map of every "
+    "neighbor file: each function name and, briefly, what it does. The "
+    "map in the prompt is the table of contents — it tells you what "
+    "exists so you know what to ask for. If you do not know a function, "
+    "ASK for its card by name; guessing is forbidden, asking is free "
+    "and unlimited. Output ONLY lines like:\n"
+    "NEED_FUNC: togglePlayPause\n"
+    "- You may also ask semantically, in your own words:\n"
+    "NEED_FUNC: ?how do I stop the song\n"
+    "- The librarian brings ONLY the essential card (exact signature + "
+    "what it does), never whole files. Ask for one function, write "
+    "code, ask for another, continue until you finish. Time does not "
+    "matter; attention and correctness do. Never invent a neighbor "
+    "method you could have asked for. "
+    "- At repair time, ask for YOUR OWN function from the current file "
+    "first (NEED_FUNC: performSearch) and read what you actually wrote, "
+    "verbatim, before rewriting it from memory. The map marks "
+    "unconfirmed functions: only confirmed functions are library truth; "
+    "a provisional one may still be wrong — verify it, do not trust it."
+)
+
+
+RULE_SCHOOL = (
+    "- You have a school: short lessons per language and your own notes "
+    "of what already worked. When a school lesson or your notes are in "
+    "the prompt, follow those proven patterns first. Only confirmed "
+    "lessons enter your notes, so what you read there is truth."
+)
+
+RULE_SYMBOL_BODY = (
+    "- When repairing one function, you may return ONLY its new body: "
+    "first line 'BODY: functionName', then the body lines. The factory "
+    "keeps the signature, the imports and the rest of the file, and "
+    "splices your body in deterministically. Do not repeat the whole file."
+)
+
+RULE_NEED_FACT = (
+    "- If you are unsure about an EXTERNAL library (its real signature "
+    "or behavior), ask without shame, exactly like NEED_FUNC:\n"
+    "NEED_FACT: YoutubeDL execute signature\n"
+    "- The factory answers from its verified fact sheets, or escalates "
+    "to Gemini. Never invent an external API you could have asked about."
+)
+
+RULE_OWN_TESTS = (
+    "- You may write your own small tests if you want; announce each "
+    "one on its own line starting with 'OWN_TEST:' so the user is told. "
+    "Your tests are yours — they never block the work."
+)
+
+RULE_PURE_LOGIC = (
+    "- Keep pure logic (calculations, parsing, state, game rules) in "
+    "files without platform/framework imports, so it stays fast to "
+    "check; the platform layer stays thin and template-like."
+)
+
+
 #: Toate regulile universale, pentru documentare și teste.
 FACTORY_RULES: dict[str, str] = {
     "no_invented_apis": RULE_NO_INVENTED_APIS,
-    "romanian_comments": RULE_ROMANIAN_COMMENTS,
+    "english_comments": RULE_ENGLISH_COMMENTS,
+    "easy_help": RULE_EASY_HELP,
     "ask_gemini": RULE_ASK_GEMINI,
     "patch_format": RULE_PATCH_FORMAT,
     "patch_exact": RULE_PATCH_EXACT,
+    "patch_excerpt": RULE_PATCH_EXCERPT,
     "no_explanations": RULE_NO_EXPLANATIONS,
     "runtime_safety": RULE_RUNTIME_SAFETY,
     "need_file": rule_need_file("code"),
@@ -196,6 +324,15 @@ FACTORY_RULES: dict[str, str] = {
     "honest_download": RULE_HONEST_DOWNLOAD,
     "progress_once": RULE_PROGRESS_ONCE,
     "complete_bodies": RULE_COMPLETE_BODIES,
+    "thinking_plan": RULE_THINKING_PLAN,
+    "reachability": RULE_REACHABILITY,
+    "external_api": RULE_EXTERNAL_API,
+    "librarian": RULE_LIBRARIAN,
+    "school": RULE_SCHOOL,
+    "symbol_body": RULE_SYMBOL_BODY,
+    "need_fact": RULE_NEED_FACT,
+    "own_tests": RULE_OWN_TESTS,
+    "pure_logic": RULE_PURE_LOGIC,
 }
 
 

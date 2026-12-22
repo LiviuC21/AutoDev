@@ -24,15 +24,21 @@ from model_rules import (
     RULE_NO_EXPLANATIONS,
     RULE_NO_INVENTED_APIS,
     RULE_PATCH_EXACT,
+    RULE_PATCH_EXCERPT,
     RULE_PATCH_FORMAT,
-    RULE_ROMANIAN_COMMENTS,
+    RULE_EASY_HELP,
+    RULE_ENGLISH_COMMENTS,
     RULE_RUNTIME_SAFETY,
     local_model_label,
     lower_effort,
     profile_for,
     rule_need_file,
 )
-from model_rules import RULE_COMPLETE_BODIES, RULE_HONEST_DOWNLOAD, RULE_PROGRESS_ONCE, RULE_WIRE_CAPABILITIES
+from model_rules import RULE_COMPLETE_BODIES, RULE_EXTERNAL_API, RULE_HONEST_DOWNLOAD, RULE_LIBRARIAN, RULE_NEED_FACT, RULE_OWN_TESTS, RULE_PROGRESS_ONCE, RULE_PURE_LOGIC, RULE_REACHABILITY, RULE_SCHOOL, RULE_SYMBOL_BODY, RULE_THINKING_PLAN, RULE_WIRE_CAPABILITIES
+from scoala import (CODE_REPEAT_PENALTY, apply_symbol_body, context_budget_audit,
+                    expire_thinking_plan, lesson_block, micro_contract,
+                    gotcha_cards_for, parse_need_fact, parse_own_tests,
+                    parse_symbol_body, route_effort)
 
 MAX_HISTORY_PAIRS = 8  # perechi (utilizator, Gemini) păstrate în conversație
 TRANSIENT_MARKERS = ("429", "500", "503", "unavailable", "resource_exhausted", "overloaded", "deadline")
@@ -77,7 +83,7 @@ _REFUSAL_PHRASES = (
 
 _CODE_MARKERS = (
     "```", "<<<<<<<", "SEARCH", "REPLACE",
-    "NEED_FILE:", "ASK_GEMINI:",
+    "NEED_FILE:", "ASK_GEMINI:", "NEED_FUNC:",
 )
 
 
@@ -325,6 +331,50 @@ def _clip(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
     return text[:limit] + "\n… [tăiat]"
+
+
+def _clip_signature_blocks(text: str, limit: int) -> str:
+    """Taie o hartă de semnături pe fișiere întregi, nu la mijlocul unui vecin.
+
+    PR #36: `_clip` simplu tăia harta de semnături în mijlocul blocului
+    unui vecin — metodele de după tăietură dispăreau din prompt, iar
+    modelul le credea inexistente (cazul getDuration). Blocurile sunt
+    grupate pe fișier (o linie neindentată `cale:` urmată de linii
+    indentate); blocurile care nu încap sunt omise întregi și numite în
+    nota de final, ca modelul să le ceară cu NEED_FILE."""
+    if len(text or "") <= limit:
+        return text or ""
+    blocks: list[tuple[str, str]] = []
+    current_name = ""
+    current_lines: list[str] = []
+    for line in (text or "").splitlines():
+        if line and not line[0].isspace() and line.rstrip().endswith(":"):
+            if current_lines:
+                blocks.append((current_name, "\n".join(current_lines)))
+            current_name = line.rstrip()[:-1]
+            current_lines = [line]
+        elif current_lines:
+            current_lines.append(line)
+        else:
+            current_lines = [line]
+    if current_lines:
+        blocks.append((current_name, "\n".join(current_lines)))
+    if len(blocks) <= 1:
+        return _clip(text, limit)
+    kept: list[str] = []
+    omitted: list[str] = []
+    used = 0
+    for name, block in blocks:
+        if used + len(block) + 1 <= limit:
+            kept.append(block)
+            used += len(block) + 1
+        else:
+            omitted.append(name or "?")
+    if omitted:
+        kept.append(
+            f"({len(omitted)} file(s) omitted from this map for budget — "
+            f"request them with NEED_FILE: {', '.join(omitted[:12])})")
+    return "\n".join(kept)
 
 
 def _clip_middle(text: str, limit: int) -> str:
@@ -1311,7 +1361,8 @@ Role: {description}
 {contract_text}
 
 Peer file signatures (use ONLY these names/signatures for cross-file references):
-{_clip(peer_signatures, 3500) or "(none)"}
+{_clip_signature_blocks(peer_signatures, 3500) or "(none)"}
+{external_api_facts_for(rel, code, requirements)}
 
 Code to review:
 ```
@@ -1466,7 +1517,8 @@ Issues that MUST be fixed:
 {_clip(issues, 2500)}
 
 Peer file signatures (GROUND TRUTH for cross-file calls — use ONLY these names/signatures; if the requirements name a peer method absent here, use the real method fulfilling the intent):
-{_clip(peer_signatures, 3500) or "(none)"}
+{_clip_signature_blocks(peer_signatures, 3500) or "(none)"}
+{external_api_facts_for(rel, current_code, requirements, issues)}
 
 Current file content:
 ```
@@ -1533,13 +1585,23 @@ Rules (mandatory):
 {RULE_COMPLETE_BODIES}
 - Do not import modules that are not part of the project or the standard library unless the contract or requirements list them.
 {RULE_WIRE_CAPABILITIES}
+{RULE_REACHABILITY}
+{RULE_EXTERNAL_API}
 {RULE_HONEST_DOWNLOAD}
 {RULE_PROGRESS_ONCE}
-{RULE_ROMANIAN_COMMENTS}
+{RULE_ENGLISH_COMMENTS}
 - If a previous version and review notes are provided, apply EVERY correction and return the whole corrected file.
 - For Python: put executable code under if __name__ == "__main__": in entry files; auxiliary modules must not run loops, GUI, servers, or input() at import time.
 - For Android/Web/C++/Java: follow the contract's package, asset names, DOM ids, headers, and class names exactly.
 {RULE_RUNTIME_SAFETY}
+{RULE_THINKING_PLAN}
+{RULE_LIBRARIAN}
+{RULE_SCHOOL}
+{RULE_SYMBOL_BODY}
+{RULE_NEED_FACT}
+{RULE_OWN_TESTS}
+{RULE_PURE_LOGIC}
+{RULE_EASY_HELP}
 {rule_need_file("code")}
 {RULE_ASK_GEMINI}
 - Output format: return ONLY the complete file code in one fenced code block. No explanations, no markdown prose outside the code block. Never output diffs, SEARCH/REPLACE blocks or partial files.
@@ -1557,7 +1619,7 @@ Rules:
 - Do NOT implement business logic yet. Do NOT add extra public exports.
 {RULE_NO_INVENTED_APIS}
 - The skeleton MUST be syntactically valid and compile/parse cleanly.
-{RULE_ROMANIAN_COMMENTS}
+{RULE_ENGLISH_COMMENTS}
 {rule_need_file("code")}
 {RULE_ASK_GEMINI}"""
 
@@ -1568,15 +1630,26 @@ Rules:
 - First re-read the CURRENT FILE content in the prompt: see exactly what is already there, then write only the missing piece.
 - Output ONLY SEARCH/REPLACE blocks that replace the placeholder body of the CURRENT SYMBOL. If the symbol is missing entirely, insert it with a patch anchored on a neighboring line.
 - SEARCH blocks must copy the existing placeholder lines exactly, starting at line start, preserving indentation.
+{RULE_PATCH_EXCERPT}
 - Do NOT change signatures, imports, or unrelated code. Do NOT output the full file.
 {RULE_NO_INVENTED_APIS}
 - Keep every requirement R1, R2, ... for the current symbol satisfied.
 {RULE_COMPLETE_BODIES}
 {RULE_RUNTIME_SAFETY}
-{RULE_ROMANIAN_COMMENTS}
+{RULE_ENGLISH_COMMENTS}
 {RULE_WIRE_CAPABILITIES}
+{RULE_REACHABILITY}
+{RULE_EXTERNAL_API}
 {RULE_HONEST_DOWNLOAD}
 {RULE_PROGRESS_ONCE}
+{RULE_THINKING_PLAN}
+{RULE_LIBRARIAN}
+{RULE_SCHOOL}
+{RULE_SYMBOL_BODY}
+{RULE_NEED_FACT}
+{RULE_OWN_TESTS}
+{RULE_PURE_LOGIC}
+{RULE_EASY_HELP}
 {RULE_NO_EXPLANATIONS}"""
 
 QWEN_XML_SKELETON_SYSTEM = f"""You are an expert Android engineer creating the SKELETON of a large XML layout file.
@@ -1605,6 +1678,9 @@ Rules:
 - Fix ONLY the listed Gradle/Kotlin/XML errors in this file.
 {RULE_PATCH_FORMAT}
 {RULE_PATCH_EXACT}
+{RULE_PATCH_EXCERPT}
+{RULE_THINKING_PLAN}
+{RULE_LIBRARIAN}
 - Respect the Android spec exactly: package_name/namespace/applicationId, UI_MODE (COMPOSE vs XML are mutually exclusive), SDK and pinned versions. Never change the package name.
 - Use ONLY symbols from the FILE CONTRACT, context, peer signatures, and Android spec.
 - No explanations, no full-file rewrite."""
@@ -1694,12 +1770,23 @@ Rules (mandatory):
 - Keep every requirement R1, R2, ... satisfied after your edit, and keep all contract exports/signatures exact.
 {RULE_NO_INVENTED_APIS}
 {RULE_RUNTIME_SAFETY}
-{RULE_ROMANIAN_COMMENTS}
+{RULE_ENGLISH_COMMENTS}
 {RULE_PATCH_FORMAT}
 {RULE_WIRE_CAPABILITIES}
+{RULE_REACHABILITY}
+{RULE_EXTERNAL_API}
 {RULE_HONEST_DOWNLOAD}
 {RULE_PROGRESS_ONCE}
 {RULE_PATCH_EXACT}
+{RULE_PATCH_EXCERPT}
+{RULE_THINKING_PLAN}
+{RULE_LIBRARIAN}
+{RULE_SCHOOL}
+{RULE_SYMBOL_BODY}
+{RULE_NEED_FACT}
+{RULE_OWN_TESTS}
+{RULE_PURE_LOGIC}
+{RULE_EASY_HELP}
 {rule_need_file("SEARCH/REPLACE blocks")}
 {RULE_ASK_GEMINI}
 - No explanations, no full-file rewrite, no markdown prose outside SEARCH/REPLACE blocks.
@@ -1714,6 +1801,24 @@ EDIT_MODE_MIN_LINES = 40  # patch ca regulă pentru orice fișier non-trivial; s
 
 class PatchError(Exception):
     """Patch SEARCH/REPLACE invalid sau periculos."""
+
+
+class PatchMismatchError(PatchError):
+    """SEARCH-ul nu se potrivește (unic) cu fișierul curent — modelul a ghicit textul.
+
+    Cazul real (WizMusic, 2026-12-21): gpt-oss a scris în gândire „We don't
+    have full file. But we can guess onCreate..." și a produs blocuri SEARCH
+    ghicite. Nepotrivirea nu e o eroare de format: se repară arătându-i
+    modelului excerptul exact al zonei vizate și cerându-i o singură
+    reîncercare, înainte ca încercarea să conteze ca eșuată (PR #33).
+    `kind` e "mismatch" (negăsit) sau "ambiguous" (găsit de mai multe ori);
+    `search_block` e textul SEARCH eșuat, pentru găsirea zonei celei mai
+    apropiate din fișier."""
+
+    def __init__(self, message: str, search_block: str = "", kind: str = "mismatch"):
+        super().__init__(message)
+        self.search_block = search_block
+        self.kind = kind
 
 
 class IdenticalCodeError(AgentError):
@@ -1834,7 +1939,9 @@ def apply_patches(original: str, raw: str, rel: str = "") -> str:
             if updated.startswith(search_block, i) and (i == 0 or updated[i - 1] == "\n")
         ]
         if len(exact_starts) > 1:
-            raise PatchError(f"blocul {i}: SEARCH ambiguu (apare de mai multe ori)")
+            raise PatchMismatchError(
+                f"blocul {i}: SEARCH ambiguu (apare de mai multe ori)",
+                search_block=search_block, kind="ambiguous")
         if len(exact_starts) == 1:
             start = exact_starts[0]
             updated = updated[:start] + replace_block + updated[start + len(search_block):]
@@ -1850,7 +1957,9 @@ def apply_patches(original: str, raw: str, rel: str = "") -> str:
             updated = "\n".join(orig_lines)
             continue
 
-        raise PatchError(f"blocul {i} nu se potrivește unic cu fișierul")
+        raise PatchMismatchError(
+            f"blocul {i} nu se potrivește unic cu fișierul",
+            search_block=search_block, kind="mismatch")
 
     if len(original) > 400 and len(updated.strip()) < 0.5 * len(original.strip()):
         raise PatchError("patch-ul șterge peste jumătate din fișier")
@@ -2523,6 +2632,132 @@ def runtime_safety_problems(code: str, rel: str = "") -> list[str]:
 _SECTION_ID_HINTS = ("section", "page", "tab", "panel", "screen", "content")
 
 
+# --------------------------------------------------------------------------- #
+# Fișe de fapte API per bibliotecă externă (PR #35)
+#
+# Cazul real (WizMusic, 2026-12-21, commit 3074025): YtdlManager a primit
+# OK 1000 la review, dar apela YoutubeDL.execute cu parametrii inventați
+# `stringCallback`/`progressCallback` — build-ul a picat la compileDebugKotlin.
+# Plasa între fișiere verifică apelurile interne ale proiectului, nu
+# bibliotecile externe, iar faptele API din promptul inițial nu ajungeau în
+# sarcinile de audit/reparație. De aici: fișe de fapte verificate per
+# bibliotecă cunoscută, injectate în orice sarcină a fișierelor care o
+# importă (generare, reparație, audit, escaladare, corecție Gradle), plus o
+# verificare deterministă a apelurilor cunoscute (parametri inventați).
+# Registrul e extensibil: o bibliotecă nouă = o intrare nouă, fără rețea.
+# --------------------------------------------------------------------------- #
+
+EXTERNAL_API_FACTS: list[dict] = [
+    {
+        "name": "youtubedl-android 0.18.1",
+        "markers": ("com.yausername.youtubedl_android", "YoutubeDL",
+                    "youtubedl-android"),
+        "facts": (
+            "External library facts — youtubedl-android 0.18.1 "
+            "(io.github.junkfood02.youtubedl-android:library:0.18.1, "
+            "Maven Central). Use ONLY this real API:\n"
+            "- Imports: com.yausername.youtubedl_android.YoutubeDL, "
+            "com.yausername.youtubedl_android.YoutubeDLRequest, "
+            "com.yausername.youtubedl_android.YoutubeDLException, "
+            "com.yausername.youtubedl_android.DownloadProgressCallback.\n"
+            "- YoutubeDL.getInstance().init(context) — call once at start "
+            "(on Dispatchers.IO, inside try/catch or runCatching).\n"
+            "- YoutubeDL.getInstance().updateYoutubeDL(context, "
+            "YoutubeDL.UpdateChannel._STABLE) — returns UpdateStatus; "
+            "call it on first start, before searches/downloads.\n"
+            "- Build a request: val request = YoutubeDLRequest(url); "
+            "request.addOption(\"--dump-json\"); "
+            "request.addOption(\"-f\", \"bestaudio[ext=m4a]/bestaudio\").\n"
+            "- Execute: val response = YoutubeDL.getInstance().execute("
+            "request, processId, callback) where processId: String? "
+            "(null is fine) and callback: DownloadProgressCallback? "
+            "(null is fine). It returns YoutubeDLResponse; the command "
+            "output is response.out (a String). There is NO line-callback "
+            "parameter: parse response.out yourself (split lines, "
+            "JSONObject per line for --dump-json).\n"
+            "- Progress: object : DownloadProgressCallback { override "
+            "fun onProgressUpdate(progress: Float, etaInSeconds: Long, "
+            "line: String) { ... } } — progress is already percent "
+            "0-100. There are NO parameters named stringCallback or "
+            "progressCallback anywhere in this library.\n"
+            "- Search: YoutubeDLRequest(\"ytsearch10:$query\") with "
+            "addOption(\"--flat-playlist\") and addOption(\"--dump-json\"); "
+            "parse response.out lines as JSON (id, title, uploader, "
+            "duration, thumbnail). There is NO getInfo() method.\n"
+            "- Stream URL: addOption(\"-f\", \"bestaudio[ext=m4a]/bestaudio\") "
+            "and addOption(\"--get-url\"); the URL is response.out.trim().\n"
+            "- Download: addOption(\"-f\", \"bestaudio[ext=m4a]/bestaudio\") "
+            "and addOption(\"-o\", outputTemplate); afterwards verify the "
+            "real file exists on disk before reporting success.\n"
+            "- execute() throws YoutubeDLException and InterruptedException "
+            "— catch both (or Throwable via runCatching) and return an "
+            "error state; never let them escape toward the UI.\n"
+            "- AndroidManifest needs android:extractNativeLibs=\"true\"."
+        ),
+        "forbidden": [
+            (r"\bstringCallback\s*=",
+             "parametrul `stringCallback` nu există în youtubedl-android "
+             "0.18.1 — execute(request, processId, callback) întoarce un "
+             "YoutubeDLResponse, iar ieșirea se citește din response.out "
+             "și se parsează linie cu linie"),
+            (r"\bprogressCallback\s*=",
+             "parametrul `progressCallback` nu există în youtubedl-android "
+             "0.18.1 — progresul vine prin DownloadProgressCallback "
+             "(onProgressUpdate(progress: Float, etaInSeconds: Long, "
+             "line: String)), al treilea argument al lui execute()"),
+            (r"\.getInfo\s*\(",
+             "metoda `getInfo()` nu există în youtubedl-android 0.18.1 — "
+             "căutarea se face cu YoutubeDLRequest(\"ytsearch10:$query\") "
+             "+ --flat-playlist + --dump-json, parsând response.out"),
+        ],
+    },
+]
+
+
+def external_api_facts_for(rel: str, *texts: str) -> str:
+    """Fișele de fapte API pentru bibliotecile atinse de sarcină.
+
+    O bibliotecă e „atinsă" când un marker al ei apare în oricare dintre
+    textele sarcinii (codul curent, cerințe, descriere, contract, erori).
+    Fișa se injectează întreagă: modelul scrie împotriva API-ului real,
+    nu împotriva unuia ghicit."""
+    haystack = "\n".join(t for t in texts if t)
+    if not haystack:
+        return ""
+    blocks: list[str] = []
+    for entry in EXTERNAL_API_FACTS:
+        if any(marker in haystack for marker in entry["markers"]):
+            blocks.append(entry["facts"])
+    return "\n\n".join(blocks)
+
+
+def external_api_problems(code: str, rel: str = "") -> list[str]:
+    """Apeluri inventate către biblioteci externe cunoscute (PR #35).
+
+    Determinist, fără model: parametrii/metodele interzise din fișa de
+    fapte sunt respinși local cu forma corectă numită, înainte de review —
+    review-ul Gemini a dat OK 1000 pe `stringCallback` inventat pentru că
+    nu verifică API-urile externe. Se aplică doar fișierelor care importă
+    biblioteca (marker prezent în cod)."""
+    if not code:
+        return []
+    problems: list[str] = []
+    for entry in EXTERNAL_API_FACTS:
+        if not any(marker in code for marker in entry["markers"]):
+            continue
+        for pattern, reason in entry["forbidden"]:
+            m = re.search(pattern, code)
+            if m:
+                line_no = code.count("\n", 0, m.start()) + 1
+                problems.append(
+                    f"API extern inventat ({entry['name']}) la linia "
+                    f"{line_no}: {reason}. "
+                    f"/ Invented external API ({entry['name']}) at line "
+                    f"{line_no} — use only the real API from the library "
+                    "fact sheet in this prompt.")
+    return problems
+
+
 def layout_overlap_problems(code: str, rel: str = "") -> list[str]:
     """Secțiuni suprapuse fără gone inițial într-un FrameLayout (cazul WizMusic).
 
@@ -2641,7 +2876,7 @@ def sanity_problem(code: str, rel: str = "", allow_placeholders: bool = False) -
                         f"{line.strip()[:40]!r}.")
     if "```" in code and not rel.endswith(".md"):
         return "Răspunsul conține fence-uri markdown (```)."
-    if re.match(r"\s*(NEED_FILE|ASK_GEMINI):", code):
+    if re.match(r"\s*(NEED_FILE|ASK_GEMINI|NEED_FUNC):", code):
         return "Răspunsul este o cerere, nu cod."
     if rel.endswith((".kt", ".java", ".kts", ".gradle")) and code.count("{") != code.count("}"):
         return "Acolade neechilibrate: fișierul pare tăiat."
@@ -2652,6 +2887,12 @@ def sanity_problem(code: str, rel: str = "", allow_placeholders: bool = False) -
     download_prob = dishonest_download_problem(code, rel)
     if download_prob:
         return download_prob
+    # PR #35: apelurile inventate către biblioteci externe cunoscute se
+    # resping local, cu forma corectă numită — review-ul nu verifică
+    # API-urile externe (cazul stringCallback, OK 1000 pe cod necompilabil).
+    api_probs = external_api_problems(code, rel)
+    if api_probs:
+        return api_probs[0]
     todo_prob = None if allow_placeholders else _todo_call_problem(code, rel)
     if todo_prob:
         return todo_prob
@@ -3130,6 +3371,33 @@ def parse_need_files(raw: str) -> list[str]:
         return []
     return _parse_need_requests(lines)
 
+_NEED_FUNC_RE = re.compile(r"^\s*NEED_FUNC:\s*([^\n\r`]+)", re.I)
+
+
+def parse_need_func(raw: str) -> list[str]:
+    """Cererile `NEED_FUNC:` ale modelului către bibliotecar (PR #37).
+
+    `NEED_FUNC: togglePlayPause` cere fișa funcției pe nume;
+    `NEED_FUNC: ?cum opresc melodia` cere căutare semantică. Ca la
+    NEED_FILE, doar liniile de la începutul răspunsului sunt cereri —
+    un literal NEED_FUNC în mijlocul codului nu declanșează nimic.
+    Cererea e gratuită și nu arde încercări: muncitorul cere fără
+    rușine, bibliotecarul aduce doar esențialul."""
+    if not raw:
+        return []
+    out: list[str] = []
+    for line in raw.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if not line.strip():
+            continue
+        match = _NEED_FUNC_RE.match(line)
+        if not match:
+            break
+        request = match.group(1).strip().strip("`'\"")
+        if request and request not in out:
+            out.append(request)
+    return out[:4]
+
+
 def recover_need_file_text(error_text: str) -> Optional[str]:
     """Recuperează cererea NEED_FILE dintr-o eroare Ollama de parsare tool call.
 
@@ -3313,6 +3581,250 @@ _INCREMENT_DEF_RE = re.compile(
     r"^\s*(?:async\s+)?(?:def|class|fun|function|interface|struct|enum)\s+(\w+)")
 
 
+# --------------------------------------------------------------------------- #
+# Excerpt exact al fișierului curent pentru sarcinile de patch (PR #33).
+# Cazul real (WizMusic, 2026-12-21): fișierul curent era tăiat din mijloc
+# (_clip_middle) când promptul era mare, modelul nu vedea onCreate și îl
+# ghicea („We don't have full file. But we can guess onCreate..."), producând
+# SEARCH-uri inventate. Excerptul arată harta fișierului + antetul + corpurile
+# verbatim ale funcțiilor atinse de sarcină; nicio funcție nu e tăiată la
+# jumătate — cele care nu încap sunt numite, nu prescurtate.
+# --------------------------------------------------------------------------- #
+
+_CLASS_DECL_LINE_RE = re.compile(
+    r"\b(class|interface|object|struct|enum(?:\s+class)?)\s+([A-Za-z_]\w*)")
+_PY_CLASS_LINE_RE = re.compile(r"^(\s*)class\s+([A-Za-z_]\w*)")
+
+
+def _file_map_entries(rel: str, code: str) -> list[dict]:
+    """Harta fișierului: clase + funcții cu intervalele lor de linii (1-indexate).
+
+    Fiecare intrare: {name, kind, start, end}. Funcțiile vin din
+    `_function_bodies` (aceeași extracție ca plasele locale); clasele se
+    măsoară pe adâncimea acoladelor (sau indentare la Python)."""
+    lines = (code or "").replace("\r\n", "\n").split("\n")
+    suffix = Path(rel).suffix.lower()
+    entries: list[dict] = []
+    for name, body, start in _function_bodies(code, rel):
+        entries.append({"name": name, "kind": "function", "start": start,
+                        "end": start + len(body.split("\n")) - 1})
+    if suffix == ".py":
+        for idx, line in enumerate(lines):
+            m = _PY_CLASS_LINE_RE.match(line)
+            if not m:
+                continue
+            base_indent = len(m.group(1))
+            end = len(lines)
+            for j in range(idx + 1, len(lines)):
+                if lines[j].strip() and (len(lines[j]) - len(lines[j].lstrip(" "))) <= base_indent:
+                    end = j
+                    break
+            entries.append({"name": m.group(2), "kind": "class",
+                            "start": idx + 1, "end": end})
+    elif suffix in (".kt", ".java", ".js", ".ts", ".kts",
+                    ".cpp", ".cc", ".cxx", ".h", ".hpp"):
+        depth = 0
+        idx = 0
+        while idx < len(lines):
+            line = lines[idx]
+            m = _CLASS_DECL_LINE_RE.search(line)
+            if m and not line.lstrip().startswith(("//", "*", "/*")):
+                base_depth = depth
+                start = idx
+                opened = False
+                while idx < len(lines):
+                    depth += lines[idx].count("{") - lines[idx].count("}")
+                    if "{" in lines[idx]:
+                        opened = True
+                    idx += 1
+                    if opened and depth <= base_depth:
+                        break
+                    if not opened and idx - start > 12:
+                        break
+                entries.append({"name": m.group(2), "kind": m.group(1).split()[0],
+                                "start": start + 1, "end": idx})
+                continue
+            depth += line.count("{") - line.count("}")
+            idx += 1
+    entries.sort(key=lambda e: (e["start"], e["end"]))
+    return entries
+
+
+def _excerpt_map_text(entries: list[dict]) -> str:
+    lines = ["File map (every class/function with its exact lines):"]
+    for e in entries:
+        lines.append(f"  - {e['name']} [{e['kind']}] (liniile {e['start']}–{e['end']})")
+    return "\n".join(lines)
+
+
+def _excerpt_header(lines: list[str], first_start: int, budget: int) -> str:
+    """Antetul fișierului (pachet/importuri/declarații înainte de prima funcție).
+
+    Întreg, dacă încape; altfel începutul + sfârșitul antetului, cu marker
+    explicit de omisiune — declarațiile de proprietăți chiar înainte de
+    prima funcție (zona reală a patch-ului eșuat la WizMusic) rămân vizibile."""
+    if first_start <= 1 or budget <= 0:
+        return ""
+    header_lines = lines[:first_start - 1]
+    text = "\n".join(header_lines)
+    if len(text) <= budget:
+        return text
+    keep = 30
+    if len(header_lines) <= 2 * keep:
+        return text
+    omitted = len(header_lines) - 2 * keep
+    return ("\n".join(header_lines[:keep])
+            + f"\n# --- [{omitted} linii de antet omise] ---\n"
+            + "\n".join(header_lines[-keep:]))
+
+
+def _touched_functions(entries: list[dict], lines: list[str],
+                       focus_text: str) -> list[dict]:
+    """Funcțiile atinse de sarcină, în ordinea relevanței (nume numit > suprapunere)."""
+    focus_ids = set(re.findall(r"[A-Za-z_]\w*", focus_text or ""))
+    if not focus_ids:
+        return []
+    scored: list[tuple[int, int, dict]] = []
+    for pos, entry in enumerate(entries):
+        if entry["kind"] != "function":
+            continue
+        body = "\n".join(lines[entry["start"] - 1:entry["end"]])
+        body_ids = set(re.findall(r"[A-Za-z_]\w*", body))
+        overlap = len((body_ids & focus_ids) - {entry["name"]})
+        name_hit = entry["name"] in focus_ids
+        if not name_hit and overlap < 3:
+            continue
+        scored.append(((10 if name_hit else 0) + min(overlap, 6), -pos, entry))
+    scored.sort(key=lambda t: (-t[0], -t[1]))
+    return [entry for _score, _negpos, entry in scored]
+
+
+def _exact_excerpt(rel: str, code: str, focus_text: str, budget: int) -> str:
+    """Excerpt exact al fișierului curent pentru o sarcină de patch (PR #33).
+
+    Harta fișierului + antetul + corpurile verbatim ale funcțiilor atinse de
+    sarcină (numite în cerințe/feedback/contract). Nicio funcție nu e tăiată
+    la jumătate: cele atinse care nu încap în buget sunt numite într-o notă,
+    ca modelul să le ceară prin NEED_FILE în loc să le ghicească. Fără funcții
+    detectate (XML/TOML/Gradle), excerptul e ferestre exacte în jurul liniilor
+    care numesc identificatorii sarcinii."""
+    lines = (code or "").replace("\r\n", "\n").split("\n")
+    entries = _file_map_entries(rel, code)
+    budget = max(1200, budget)
+    if not entries:
+        return _excerpt_windows(lines, focus_text, budget)
+    parts: list[str] = [_excerpt_map_text(entries)]
+    used = len(parts[0])
+    functions = [e for e in entries if e["kind"] == "function"]
+    first_start = min((e["start"] for e in functions), default=entries[0]["start"])
+    header = _excerpt_header(lines, first_start, min(3000, budget // 3))
+    if header:
+        parts.append(f"# --- antet (liniile 1–{first_start - 1}) ---\n{header}")
+        used += len(parts[-1]) + 2
+    touched = _touched_functions(entries, lines, focus_text)
+    if not touched and functions:
+        touched = functions[:1]
+    shown: list[str] = []
+    omitted: list[str] = []
+    for entry in touched:
+        body = "\n".join(lines[entry["start"] - 1:entry["end"]])
+        block = f"# --- {entry['name']} (liniile {entry['start']}–{entry['end']}) ---\n{body}"
+        if shown and used + len(block) + 2 > budget:
+            omitted.append(entry["name"])
+            continue
+        parts.append(block)
+        used += len(block) + 2
+        shown.append(entry["name"])
+    if omitted:
+        parts.append(
+            "# --- Touched functions not shown verbatim (budget): "
+            + ", ".join(omitted)
+            + ". Request them with NEED_FILE: <n>:<Symbol> before editing them; "
+              "never guess their text. ---")
+    return "\n\n".join(parts)
+
+
+def _excerpt_windows(lines: list[str], focus_text: str, budget: int) -> str:
+    """Ferestre exacte în jurul liniilor care numesc sarcina (fișiere fără funcții)."""
+    focus_ids = set(re.findall(r"[A-Za-z_]\w*", focus_text or ""))
+    parts: list[str] = []
+    head = "\n".join(lines[:30])
+    parts.append(f"# --- început (liniile 1–{min(30, len(lines))}) ---\n{head}")
+    used = len(parts[0])
+    if focus_ids:
+        hits = [i for i, line in enumerate(lines)
+                if any(re.search(rf"\b{re.escape(tok)}\b", line) for tok in focus_ids)]
+        windows: list[tuple[int, int]] = []
+        for hit in hits:
+            start, end = max(0, hit - 6), min(len(lines), hit + 7)
+            if windows and start <= windows[-1][1]:
+                windows[-1] = (windows[-1][0], max(windows[-1][1], end))
+            else:
+                windows.append((start, end))
+        for start, end in windows:
+            if start < 30:
+                continue
+            block = (f"# --- liniile {start + 1}–{end} ---\n"
+                     + "\n".join(lines[start:end]))
+            if used + len(block) + 2 > budget:
+                break
+            parts.append(block)
+            used += len(block) + 2
+    return "\n\n".join(parts)
+
+
+def _excerpt_for_failed_search(rel: str, code: str, search_block: str,
+                               budget: int = 6000) -> str:
+    """Excerptul exact al zonei vizate de un SEARCH eșuat (PR #33).
+
+    Zona e funcția cu cea mai mare suprapunere de linii cu SEARCH-ul eșuat
+    (la egalitate, funcția numită în SEARCH; altfel prima funcție). Modelul
+    primește textul adevărat al zonei și copiază SEARCH-ul din el, în loc să
+    ghicească din nou."""
+    lines = (code or "").replace("\r\n", "\n").split("\n")
+    entries = _file_map_entries(rel, code)
+    functions = [e for e in entries if e["kind"] == "function"]
+    if not functions:
+        return _excerpt_windows(lines, search_block, budget)
+    search_lines = {ln.rstrip() for ln in (search_block or "").split("\n") if ln.strip()}
+    best: Optional[dict] = None
+    best_key: tuple[int, int] = (-1, -1)
+    for pos, entry in enumerate(functions):
+        body_lines = {ln.rstrip() for ln in lines[entry["start"] - 1:entry["end"]] if ln.strip()}
+        overlap = len(body_lines & search_lines)
+        named = 1 if re.search(rf"\b{re.escape(entry['name'])}\b", search_block or "") else 0
+        key = (overlap, named)
+        if key > best_key:
+            best_key = key
+            best = entry
+    assert best is not None
+    parts = [_excerpt_map_text(entries)]
+    first_start = min(e["start"] for e in functions)
+    header = _excerpt_header(lines, first_start, min(2000, budget // 3))
+    if header:
+        parts.append(f"# --- antet (liniile 1–{first_start - 1}) ---\n{header}")
+    body = "\n".join(lines[best["start"] - 1:best["end"]])
+    parts.append(f"# --- {best['name']} (liniile {best['start']}–{best['end']}) ---\n{body}")
+    return "\n\n".join(parts)
+
+
+def _mismatch_retry_note(exc: PatchMismatchError) -> str:
+    """Nota de reîncercare după un SEARCH nepotrivit: excerptul exact decide."""
+    if exc.kind == "ambiguous":
+        return (
+            f"Your SEARCH block matched the current file more than once ({exc}). "
+            "The EXACT current text of the zone you tried to edit is shown below. "
+            "Copy SEARCH lines ONLY from that exact text, character for character, "
+            "and include enough surrounding exact lines to make the block unique. "
+            "Return ONLY SEARCH/REPLACE blocks.")
+    return (
+        f"Your SEARCH block did not match the current file ({exc}). "
+        "Do NOT guess the file content. The EXACT current text of the zone you "
+        "tried to edit is shown below — copy SEARCH lines ONLY from that exact "
+        "text, character for character, including indentation. "
+        "Return ONLY SEARCH/REPLACE blocks.")
+
+
 def _increment_file_view(rel: str, code: str, current_symbol: str, limit: int = 18000) -> str:
     """Fișierul curent pentru promptul de increment — modelul îl recitește înainte de fiecare piesă.
 
@@ -3346,14 +3858,202 @@ def _increment_file_view(rel: str, code: str, current_symbol: str, limit: int = 
                 continue
         if not sig_lines and len(header) < 40:
             header.append(line)
-    parts: list[str] = []
-    if header:
-        parts.append("\n".join(header))
-    if sig_lines:
-        parts.append("# --- semnături (părți deja scrise) ---\n" + "\n".join(sig_lines))
-    if stub_block:
-        parts.append("# --- stub-ul simbolului curent ---\n" + "\n".join(stub_block))
-    return _clip_middle("\n\n".join(parts), limit)
+    # Stub-ul simbolului curent intră ÎNTREG (PR #33): tăierea din mijloc l-ar
+    # face pe model să ghicească exact textul pe care trebuie să-l înlocuiască.
+    # La depășirea bugetului se renunță la semnături de la coadă, nu la stub.
+    header_text = "\n".join(header)
+    stub_text = "\n".join(stub_block)
+    sigs = list(sig_lines)
+    while True:
+        parts: list[str] = []
+        if header_text:
+            parts.append(header_text)
+        if sigs:
+            parts.append("# --- semnături (părți deja scrise) ---\n" + "\n".join(sigs))
+        if stub_text:
+            parts.append("# --- stub-ul simbolului curent ---\n" + stub_text)
+        text = "\n\n".join(parts)
+        if len(text) <= limit or not sigs:
+            return text
+        sigs.pop()
+
+
+# --------------------------------------------------------------------------- #
+# Memoria gândirii distilate (PR #34, ideea lui Liviu: „atunci cand gandeste,
+# sa salveze ceea ce a gandit si sa se foloseasca de ceea ce a gandit")
+# --------------------------------------------------------------------------- #
+# Gândirea internă a modelului local se arunca după fiecare apel: încercarea
+# următoare re-deriva aceleași decizii (structura fișierului, metodele vecine
+# folosite, ordinea legăturilor) și uneori ghicea ce deja stabilise. Fabrica
+# salvează acum un plan scurt de decizii distilat din gândire, per fișier, și
+# îl reinjectează la încercările următoare. Gândirea brută NU se salvează și
+# NU se reinjectează: doar deciziile, plafonate, cu igienă — deciziile
+# contrazise de review sau de plasele locale se marchează respinse și nu se
+# mai reinjectează; semnăturile reale și review-ul bat planul.
+
+THINKING_PLAN_MAX_DECISIONS = 12
+THINKING_PLAN_CHAR_LIMIT = 1500
+
+_PLAN_LINE_RE = re.compile(r"^\s*(?:PLAN|Plan|DECIZIE|Decizie|DECISION|Decision)\s*[:\-]\s*(.+)$")
+_DECISION_VERB_RE = re.compile(
+    r"\b(use|using|call|calls|wire|connect|set|add|implement|create|invoke|"
+    r"wrap|handle|guard|protect|comes|get|fetch|load|show|display|must|should|"
+    r"folosesc|folosim|chem|cheama|leg|conectez|adaug|pun|implementez|creez|"
+    r"trebuie|vine|iau|arat)\b",
+    re.IGNORECASE)
+_IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+|[A-Z][A-Za-z0-9]+[A-Z][A-Za-z0-9]*|`[^`]{2,60}`")
+_LIST_ITEM_RE = re.compile(r"^\s*(?:[-*•]|\d{1,2}[.)])\s+(.+)$")
+_NOT_CALL_RE = re.compile(r"Do NOT call\s+`?([A-Za-z_][A-Za-z0-9_.]*)", re.IGNORECASE)
+_NOT_EXIST_RE = re.compile(
+    r"`?([A-Za-z_][A-Za-z0-9_.]*)\s*(?:\(\))?\s*(?:does not exist|nu exist[ăa]|inexistent)",
+    re.IGNORECASE)
+_PEER_CALL_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]*)\.([a-zA-Z_][A-Za-z0-9_]*)\s*\(")
+
+
+def _clean_decision(text: str) -> str:
+    cleaned = re.sub(r"\s+", " ", str(text or "")).strip(" \t-*•`")
+    return cleaned[:180].strip()
+
+
+def _decision_key(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", str(text or "").lower())[:60]
+
+
+def distill_thinking_plan(thinking: str, limit: int = THINKING_PLAN_MAX_DECISIONS) -> list[str]:
+    """Distilează deciziile din gândirea brută a modelului (determinist).
+
+    Preferă liniile marcate PLAN:/Decizie:; altfel ia propozițiile de decizie
+    (verb de decizie + identificator) și itemii de listă cu identificatori.
+    Fără gândire (model fără câmp thinking) întoarce [] — comportamentul
+    rămâne cel de azi."""
+    text = str(thinking or "")
+    if not text.strip():
+        return []
+    marked: list[str] = []
+    derived: list[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m = _PLAN_LINE_RE.match(line)
+        if m:
+            marked.append(_clean_decision(m.group(1)))
+            continue
+        item = _LIST_ITEM_RE.match(line)
+        candidate = _clean_decision(item.group(1) if item else line)
+        if not (15 <= len(candidate) <= 200):
+            continue
+        if _IDENTIFIER_RE.search(candidate) and (item or _DECISION_VERB_RE.search(candidate)):
+            derived.append(candidate)
+    decisions: list[str] = []
+    seen: set[str] = set()
+    for cand in marked + derived:
+        if not cand or len(cand) < 8:
+            continue
+        key = _decision_key(cand)
+        if key in seen:
+            continue
+        seen.add(key)
+        decisions.append(cand)
+        if len(decisions) >= limit:
+            break
+    return decisions
+
+
+def plan_contradicted_identifiers(feedback: str) -> set[str]:
+    """Identificatorii declarați greșiți de review/plase („Do NOT call X",
+    „X does not exist") — deciziile care îi numesc nu se mai reinjectează."""
+    text = str(feedback or "")
+    names: set[str] = set()
+    for pattern in (_NOT_CALL_RE, _NOT_EXIST_RE):
+        for m in pattern.finditer(text):
+            name = m.group(1).strip("`")
+            names.add(name)
+            names.add(name.rsplit(".", 1)[-1])
+    return {n for n in names if n}
+
+
+def _decision_mentions(decision: str, identifiers: set[str]) -> bool:
+    if not identifiers:
+        return False
+    tokens = set(re.findall(r"[A-Za-z_][A-Za-z0-9_.]*", decision or ""))
+    tokens |= {t.rsplit(".", 1)[-1] for t in list(tokens)}
+    return bool(tokens & identifiers)
+
+
+def merge_thinking_plan(plan: Optional[dict], new_decisions: list[str],
+                        source: str = "thinking", attempt: int = 1,
+                        contradicted: Optional[set[str]] = None,
+                        rel: str = "") -> dict:
+    """Îmbină decizii noi în planul fișierului, cu igienă și plafon.
+
+    Deciziile contrazise se marchează respinse (rămân în istoric, nu se
+    reinjectează); deciziile noi identice cu unele respinse nu reînvie."""
+    merged = dict(plan or {})
+    entries: list[dict] = [dict(e) for e in (merged.get("decisions") or []) if isinstance(e, dict)]
+    contradicted = contradicted or set()
+    for entry in entries:
+        if entry.get("status") == "active" and _decision_mentions(str(entry.get("text", "")), contradicted):
+            entry["status"] = "rejected"
+    known = {_decision_key(str(e.get("text", ""))): e for e in entries}
+    for text in new_decisions or []:
+        cleaned = _clean_decision(text)
+        if not cleaned:
+            continue
+        key = _decision_key(cleaned)
+        if key in known:
+            continue
+        status = "rejected" if _decision_mentions(cleaned, contradicted) else "active"
+        entry = {"text": cleaned, "status": status, "source": source, "attempt": int(attempt or 1)}
+        entries.append(entry)
+        known[key] = entry
+    # Plafon: păstrăm cele mai recente decizii active + istoricul respins scurt.
+    active = [e for e in entries if e.get("status") == "active"]
+    rejected = [e for e in entries if e.get("status") != "active"]
+    entries = rejected[-6:] + active[-THINKING_PLAN_MAX_DECISIONS:]
+    merged.update({"file": rel or merged.get("file", ""), "attempt": int(attempt or 1),
+                   "decisions": entries})
+    return merged
+
+
+def render_thinking_plan(plan: Optional[dict], focus_text: str = "",
+                         char_limit: int = THINKING_PLAN_CHAR_LIMIT) -> str:
+    """Textul planului pentru prompt: doar decizii active, cele despre zona
+    atinsă întâi, plafonat ca mărime. Gol dacă planul nu are decizii active."""
+    entries = [e for e in ((plan or {}).get("decisions") or [])
+               if isinstance(e, dict) and e.get("status") == "active" and str(e.get("text", "")).strip()]
+    if not entries:
+        return ""
+    focus_tokens = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", focus_text or ""))
+    def _relevant(entry: dict) -> int:
+        tokens = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", str(entry.get("text", ""))))
+        return 0 if tokens & focus_tokens else 1
+    ordered = sorted(entries, key=_relevant)
+    lines: list[str] = []
+    total = 0
+    for entry in ordered:
+        line = f"- {entry['text']}"
+        if total + len(line) + 1 > char_limit and lines:
+            break
+        lines.append(line)
+        total += len(line) + 1
+    return "\n".join(lines)
+
+
+def decisions_from_code(code: str, limit: int = 8) -> list[str]:
+    """Decizii extrase determinist dintr-o reparație acceptată (ex. Gemini):
+    chemările reale către vecini devin decizii ale planului."""
+    decisions: list[str] = []
+    seen: set[str] = set()
+    for m in _PEER_CALL_RE.finditer(code or ""):
+        call = f"{m.group(1)}.{m.group(2)}"
+        if call in seen:
+            continue
+        seen.add(call)
+        decisions.append(f"Folosește {call}(...) — din reparația acceptată")
+        if len(decisions) >= limit:
+            break
+    return decisions
 
 
 class QwenWorker:
@@ -3386,6 +4086,15 @@ class QwenWorker:
         self.last_looped = False
         self.last_empty = False
         self._installed_cache: Optional[list[str]] = None  # None = încă neinterogat
+        # PR #34 — memoria gândirii distilate: gândirea ultimului apel (brută,
+        # doar în memorie) și cârligele de stocare per fișier, setate de worker
+        # (app.py le leagă de .autodev/thinking/). Fără cârlige, planurile trăiesc
+        # în memoria procesului — comportamentul de azi rămâne neschimbat.
+        self.last_thinking = ""
+        self._thinking_parts: list[str] = []
+        self.plan_load: Optional[Callable[[str], Optional[dict]]] = None
+        self.plan_save: Optional[Callable[[str, dict], None]] = None
+        self._plans_memory: dict[str, dict] = {}
 
     def _label(self, model: Optional[str] = None) -> str:
         """Eticheta modelului pentru texte vizibile: cel efectiv folosit."""
@@ -3470,7 +4179,10 @@ class QwenWorker:
                      allow_need_file: bool = True,
                      allow_ask_gemini: bool = True,
                      force_full: bool = False,
-                     contract: Optional[dict] = None) -> tuple[str, str]:
+                     contract: Optional[dict] = None,
+                     extra_excerpt: Optional[str] = None,
+                     thinking_plan: Optional[str] = None,
+                     easy_help: Optional[str] = None) -> tuple[str, str]:
         """Construiește (system, prompt) încadrat în QWEN_PROMPT_CHAR_BUDGET."""
         is_edit = use_patch_mode(previous_code) and not force_full
         system_prompt = QWEN_EDIT_SYSTEM if is_edit else QWEN_SYSTEM
@@ -3495,7 +4207,7 @@ class QwenWorker:
                 f"{index_text}\n"
             )
         if project_map:
-            head += f"\nProject signatures map (other files):\n{_clip(project_map, 2500)}\n"
+            head += f"\nProject signatures map (other files):\n{_clip_signature_blocks(project_map, 2500)}\n"
         head += (
             "\nCross-file ground truth: the real signatures in the context files and the "
             "project signatures map OVERRIDE any peer method name mentioned in the "
@@ -3503,6 +4215,28 @@ class QwenWorker:
             "the real method that fulfills the intent — never call the absent name. "
             "Your OWN exports from the contract remain mandatory, with exact signatures.\n"
         )
+        # PR #35: fișa de fapte API a bibliotecilor externe atinse de sarcină
+        # intră în fiecare prompt (generare, reparație, audit) — faptele din
+        # promptul inițial nu ajungeau în sarcinile de reparație, iar modelul
+        # inventa parametri (stringCallback pe YoutubeDL.execute).
+        api_facts = external_api_facts_for(
+            rel, previous_code or "", requirements, description, contract_text)
+        if api_facts:
+            head += f"\n{api_facts}\n"
+        # PR #39: ajutorul ușor (exemplu confirmat + schelet preumplut +
+        # dicționar de nume), în engleză, plafonat — munca de arhitect o
+        # face fabrica, muncitorul doar scrie.
+        if easy_help:
+            head += f"\n{_clip(easy_help, 6000)}\n"
+        # PR #40: lecția școlii (limbajul fișierului) + micro-contractul
+        # operațional (G6) + Gotcha Cards relevante (G7), în engleză.
+        school_bits = [b for b in (lesson_block(rel, project_type),
+                                   micro_contract(rel, requirements),
+                                   gotcha_cards_for(rel, requirements,
+                                                    previous_code or ""))
+                       if b]
+        if school_bits:
+            head += "\n" + "\n\n".join(school_bits) + "\n"
 
         no_need_note = (
             ""
@@ -3522,14 +4256,42 @@ class QwenWorker:
             budget -= len(feedback_text)
         previous_text = ""
         if previous_code:
-            label = ("Current version of the file:" if is_edit else
-                     "Previous version (faulty). Rewrite the WHOLE file from scratch and fix the issues. "
-                     "Do NOT output a diff or SEARCH/REPLACE blocks:")
             # Fișierul curent întreg cât timp încape în 75% din bugetul rămas (esențial pentru patch).
             prev_limit = max(1000, int(budget * 0.75))
-            prev_body = previous_code if len(previous_code) <= prev_limit else _clip_middle(previous_code, prev_limit)
+            if is_edit and len(previous_code) > prev_limit:
+                # PR #33: în modul patch nu tăiem fișierul din mijloc (modelul
+                # ghicea zona lipsă — cazul real onCreate). Excerptul exact
+                # arată harta + antetul + funcțiile atinse, verbatim, cu liniile.
+                focus_text = requirements + "\n" + (feedback or "") + "\n" + contract_text
+                prev_body = _exact_excerpt(rel, previous_code, focus_text, prev_limit)
+                label = ("Current version of the file (EXACT excerpt: the map lists every "
+                         "function with its lines; copy SEARCH text ONLY from the verbatim "
+                         "blocks below — never guess file content you cannot see):")
+            else:
+                label = ("Current version of the file:" if is_edit else
+                         "Previous version (faulty). Rewrite the WHOLE file from scratch and fix the issues. "
+                         "Do NOT output a diff or SEARCH/REPLACE blocks:")
+                prev_body = previous_code if len(previous_code) <= prev_limit else _clip_middle(previous_code, prev_limit)
             previous_text = f"\n{label}\n```\n{prev_body}\n```\n"
             budget -= len(previous_text)
+        excerpt_text = ""
+        if extra_excerpt:
+            excerpt_text = (
+                "\nExact current text of the zone to edit (copy SEARCH lines ONLY from here):\n"
+                f"```\n{extra_excerpt}\n```\n")
+            budget -= len(excerpt_text)
+        # PR #34: planul de gândire salvat intră DUPĂ excerptul exact (excerptul
+        # are prioritate în buget); planul se scurtează la ce rămâne, plafonat.
+        plan_text = ""
+        if thinking_plan:
+            plan_body = _clip(thinking_plan, max(0, min(THINKING_PLAN_CHAR_LIMIT, budget - 400)))
+            if len(plan_body.strip()) >= 40:
+                plan_text = (
+                    "\nYour saved thinking plan for this file (decisions you already "
+                    "made — start from them and write the code directly; real "
+                    "signatures and review notes override the plan):\n"
+                    f"{plan_body}\n")
+                budget -= len(plan_text)
         context_text = ""
         for path, code in (context or {}).items():
             if budget < 400:
@@ -3538,7 +4300,7 @@ class QwenWorker:
             chunk = f"\nOther project file {path}:\n```\n{_clip(code, part_limit)}\n```\n"
             context_text += chunk
             budget -= len(chunk)
-        return system_prompt, head + context_text + previous_text + feedback_text + footer
+        return system_prompt, head + context_text + previous_text + excerpt_text + plan_text + feedback_text + footer
     # ----- generare -------------------------------------------------------- #
     def generate(self, system: str, prompt: str, on_token: Optional[Callable[[str], None]] = None,
                  cancel: Optional[threading.Event] = None,
@@ -3579,6 +4341,15 @@ class QwenWorker:
         est_tokens = (len(system) + len(prompt)) // 3
         if est_tokens + num_predict > num_ctx:
             num_ctx = profile.num_ctx
+        # PR #40 (C3): bugetul de context verificat la fiecare apel —
+        # tokeni per secțiune, plafoane, num_ctx verificat tare, ca
+        # Ollama să nu taie promptul în tăcere.
+        audit = context_budget_audit(
+            {"system": system, "task": prompt}, num_ctx, num_predict)
+        self.last_context_audit = audit
+        for warning in audit["warnings"]:
+            if self.on_log is not None:
+                self.on_log(warning)
         url = f"{self.base_url}/api/generate"
 
         def _think_value(effort: Optional[str], think_on: bool):
@@ -3606,7 +4377,7 @@ class QwenWorker:
                 "temperature": temperature,
                 "top_p": 0.9,
                 "top_k": 40,
-                "repeat_penalty": 1.05,
+                "repeat_penalty": CODE_REPEAT_PENALTY,  # PR #40: neutru la cod
                 "repeat_last_n": 256,
             }
             if self.num_thread > 0:
@@ -3674,6 +4445,7 @@ class QwenWorker:
                 threading.Thread(target=watchdog, daemon=True).start()
 
             chunks: list[str] = []
+            thinking_chunks: list[str] = []
             try:
                 for raw in response.iter_lines():
                     _check_cancel(cancel)
@@ -3701,6 +4473,14 @@ class QwenWorker:
                                 on_token(recovered)
                             break
                         raise AgentError(f"Ollama: {data['error']}")
+                    # PR #34: gândirea internă vine în câmpul separat
+                    # `thinking` (Ollama, la modelele cu gândire pornită).
+                    # O captăm pentru distilarea planului; codul rămâne doar
+                    # din `response`, ca până acum. Fără câmp, nimic nu se
+                    # schimbă.
+                    thought = data.get("thinking", "")
+                    if thought:
+                        thinking_chunks.append(str(thought))
                     piece = data.get("response", "")
                     if piece:
                         chunks.append(piece)
@@ -3727,6 +4507,8 @@ class QwenWorker:
                 except Exception:  # noqa: BLE001
                     pass
             _check_cancel(cancel)
+            if thinking_chunks:
+                self._thinking_parts.append("".join(thinking_chunks))
             return "".join(chunks)
 
         def _log(message: str) -> None:
@@ -3742,6 +4524,7 @@ class QwenWorker:
 
         think_on = profile.think is True
         effort = profile.reasoning_effort if think_on else None
+        self._thinking_parts = []
         text = _generate_once(effort, think_on, num_predict)
 
         def _budget_failed(current: str) -> bool:
@@ -3781,7 +4564,57 @@ class QwenWorker:
                     _log(f"⚠ {_failure_label()}: bugetul nu poate crește în contextul "
                          "curent (prompt + ieșire ar depăși fereastra).")
         self.last_empty = not text.strip()
+        self.last_thinking = "\n".join(self._thinking_parts)
         return text
+
+    # ----- memoria gândirii distilate (PR #34) ---------------------------- #
+    def _load_plan(self, rel: str) -> dict:
+        plan = None
+        loader = getattr(self, "plan_load", None)
+        if loader is not None:
+            try:
+                plan = loader(rel)
+            except Exception:  # noqa: BLE001 — planul e optimizare, nu oprește fabrica
+                plan = None
+        if not isinstance(plan, dict):
+            plan = (getattr(self, "_plans_memory", None) or {}).get(rel) or {}
+        return dict(plan) if isinstance(plan, dict) else {}
+
+    def _save_plan(self, rel: str, plan: dict) -> None:
+        memory = getattr(self, "_plans_memory", None)
+        if memory is None:
+            memory = self._plans_memory = {}
+        memory[rel] = plan
+        saver = getattr(self, "plan_save", None)
+        if saver is not None:
+            try:
+                saver(rel, plan)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _plan_prompt_text(self, rel: str, focus_text: str = "",
+                          feedback: str = "") -> str:
+        """Textul planului salvat pentru prompt, cu igiena contradicțiilor."""
+        plan = self._load_plan(rel)
+        contradicted = plan_contradicted_identifiers(feedback)
+        if contradicted:
+            plan = merge_thinking_plan(plan, [], contradicted=contradicted, rel=rel)
+            self._save_plan(rel, plan)
+        return render_thinking_plan(plan, focus_text=focus_text)
+
+    def _capture_thinking_plan(self, rel: str, attempt: int = 1,
+                               on_log: Optional[Callable[[str], None]] = None) -> None:
+        """Distilează gândirea ultimului apel în planul fișierului și o salvează."""
+        decisions = distill_thinking_plan(getattr(self, "last_thinking", ""))
+        if not decisions:
+            return
+        plan = merge_thinking_plan(self._load_plan(rel), decisions,
+                                   source="thinking", attempt=attempt, rel=rel)
+        self._save_plan(rel, plan)
+        active = sum(1 for e in plan.get("decisions", []) if e.get("status") == "active")
+        log = on_log or self.on_log
+        if log is not None:
+            log(f"🧠 Plan de gândire salvat pentru {rel} ({active} decizii).")
 
     def _satisfy_need_files(self, requested_files: list[str], rel: str,
                             project_files: Optional[list[str]], project_type: str,
@@ -3846,13 +4679,15 @@ class QwenWorker:
                    project_map: Optional[str] = None,
                    on_need_file: Optional[Callable[[str], Optional[str]]] = None,
                    on_ask_gemini: Optional[Callable[[str], str]] = None,
+                   on_need_func: Optional[Callable[[str], Optional[str]]] = None,
                    previous_code: Optional[str] = None,
                    feedback: Optional[str] = None,
                    on_token: Optional[Callable[[str], None]] = None,
                    cancel: Optional[threading.Event] = None,
                    contract: Optional[dict] = None,
                    attempt: int = 1,
-                   force_full: bool = False) -> str:
+                   force_full: bool = False,
+                   on_log: Optional[Callable[[str], None]] = None) -> str:
         """Generează conținutul unui fișier, cu suport pentru NEED_FILE multiplu și ASK_GEMINI.
 
         Cu force_full=True, modul patch e dezactivat: modelul rescrie fișierul
@@ -3865,8 +4700,27 @@ class QwenWorker:
         raw = ""
         file_asks = 0
         gemini_asks = 0
+        # PR #34: planul de gândire salvat pornește încercarea de la deciziile
+        # deja luate; contradicțiile din feedback se marchează respinse întâi.
+        plan_text = self._plan_prompt_text(
+            rel, focus_text=f"{requirements}\n{current_feedback}", feedback=current_feedback)
+        easy_help = ""
+        loader = getattr(self, "easy_help_load", None)
+        if loader is not None:
+            try:
+                easy_help = loader(rel, requirements, previous_code) or ""
+            except Exception:
+                easy_help = ""
+        if plan_text:
+            log = on_log or self.on_log
+            if log is not None:
+                n = plan_text.count("\n- ") + (1 if plan_text.startswith("- ") else 0)
+                log(f"🧠 Refolosesc planul de gândire salvat pentru {rel} ({n} decizii).")
 
-        for _ in range(8):  # maxim 4 runde NEED_FILE + 2 runde ASK_GEMINI + generarea finală
+        # PR #37: cererile la bibliotecar (NEED_FUNC) sunt gratuite și nu
+        # ard încercări — muncitorul cere o funcție, scrie cod, cere alta.
+        # Bucla are plafon de siguranță, nu de zgârcenie: timpul nu contează.
+        for _ in range(24):  # NEED_FILE + ASK_GEMINI + NEED_FUNC + generarea finală
             allow_need = (on_need_file is not None) and (file_asks < 4)
             allow_ask = (on_ask_gemini is not None) and (gemini_asks < 2)
 
@@ -3878,6 +4732,8 @@ class QwenWorker:
                 allow_ask_gemini=allow_ask,
                 force_full=force_full,
                 contract=contract,
+                thinking_plan=plan_text or None,
+                easy_help=easy_help or None,
             )
             is_patch = use_patch_mode(previous_code) and not force_full
             model = self._pick_model(
@@ -3910,6 +4766,70 @@ class QwenWorker:
                 current_feedback = (current_feedback + "\n" + note).strip()
                 continue
 
+            # 1b) Verifică dacă modelul cere o fișă bibliotecarului (PR #37)
+            func_requests = parse_need_func(raw)
+            if func_requests:
+                answers: list[str] = []
+                for request in func_requests:
+                    if request in provided:
+                        continue
+                    answer = on_need_func(request) if on_need_func else None
+                    if answer:
+                        provided.add(request)
+                        answers.append(answer)
+                if answers:
+                    current_feedback = (
+                        current_feedback + "\n\nBibliotecarul ți-a adus:\n"
+                        + "\n\n".join(answers)
+                        + "\nContinuă să scrii codul; cere altă funcție dacă ai nevoie."
+                    ).strip()
+                else:
+                    current_feedback = (
+                        current_feedback
+                        + "\nBiblioteca nu are fișa cerută. Scrie codul cu harta "
+                          "compactă și semnăturile primite, sau cere altă funcție."
+                    ).strip()
+                continue
+
+            # 1c) PR #40 (G12): cere fără rușine fapte externe (NEED_FACT).
+            # Fabrica răspunde din fișele de fapte verificate; dacă lipsește
+            # fișa, cererea urcă la Gemini prin ASK_GEMINI, nu se ghicește.
+            fact_requests = parse_need_fact(raw)
+            if fact_requests:
+                answers = []
+                for request in fact_requests:
+                    if request in provided:
+                        continue
+                    facts = external_api_facts_for(rel, request, requirements)
+                    if facts:
+                        provided.add(request)
+                        answers.append(facts)
+                if answers:
+                    current_feedback = (
+                        current_feedback + "\n\nVerified external facts:\n"
+                        + "\n\n".join(answers)
+                        + "\nContinue writing the code now.").strip()
+                elif allow_ask and on_ask_gemini is not None:
+                    gemini_asks += 1
+                    hint = on_ask_gemini(
+                        "External library fact needed: " + "; ".join(fact_requests))
+                    current_feedback = (
+                        current_feedback + f"\n\nGemini clarification:\n{hint}").strip()
+                else:
+                    current_feedback = (
+                        current_feedback
+                        + "\nNo verified fact sheet for that library. Use "
+                          "only APIs you are sure of and keep the call simple.").strip()
+                continue
+
+            # 1d) PR #40: testele proprii ale muncitorului se anunță în
+            # jurnal (Liviu: „dacă vrea își face singur teste, doar să mă
+            # anunțe") — nu sunt poartă, nu blochează nimic.
+            for own_test in parse_own_tests(raw):
+                log = on_log or self.on_log
+                if log is not None:
+                    log(f"🎓 Muncitorul și-a făcut un test propriu: {own_test}")
+
             # 2) Verifică dacă modelul local pune o întrebare lui Gemini
             question = parse_ask_gemini(raw)
             if question:
@@ -3925,17 +4845,63 @@ class QwenWorker:
             # 3) A generat cod
             break
 
-        if parse_need_files(raw) or parse_ask_gemini(raw):
+        # PR #34: gândirea apelului se distilează în plan chiar și când
+        # încercarea eșuează — deciziile bune nu se pierd cu eșecul.
+        self._capture_thinking_plan(rel, attempt=attempt, on_log=on_log)
+        if parse_need_files(raw) or parse_ask_gemini(raw) or parse_need_func(raw):
             raise AgentError(f"{self._label(model)} nu a generat cod după clarificări.")
         if self.last_looped:
             raise AgentError(f"{self._label(model)} a intrat în buclă repetitivă în timpul generării.")
         if self.last_truncated:
             raise AgentError(f"Răspunsul {self._label(model)} a fost trunchiat (limită num_predict atinsă).")
 
+        # PR #40 (C4+G1): editare pe simbol — modelul a scris doar corpul
+        # funcției, fabrica îmbină determinist. Patch-ul SEARCH rămâne
+        # rezervă unde editarea pe simbol nu se aplică.
+        symbol_body = parse_symbol_body(raw) if previous_code else None
+        if symbol_body is not None:
+            spliced = apply_symbol_body(previous_code, rel,
+                                        symbol_body[0], symbol_body[1])
+            if spliced is not None:
+                if on_log:
+                    on_log(f"🧩 {rel}: corpul lui {symbol_body[0]} îmbinat "
+                           "determinist (semnătura și importurile păstrate).")
+                self._capture_thinking_plan(rel, attempt=attempt, on_log=on_log)
+                return spliced
         if use_patch_mode(previous_code) and not force_full:
+            code = None
+            patch_exc: Optional[PatchError] = None
             try:
                 code = apply_patches(previous_code, raw, rel=rel)
+            except PatchMismatchError as exc:
+                # PR #33: SEARCH-ul ghicit nu arde încercarea pe orb. O singură
+                # reîncercare cu excerptul exact al zonei vizate; abia eșecul
+                # ei contează ca încercare eșuată (rescrierea completă de rezervă).
+                if on_log:
+                    on_log("⚠ Patch-ul nu se potrivește cu fișierul curent — "
+                           "reîncerc cu excerptul exact al zonei.")
+                zone = _excerpt_for_failed_search(rel, previous_code, exc.search_block, 6000)
+                note = f"{current_feedback}\n{_mismatch_retry_note(exc)}".strip()
+                system, prompt = self.build_prompt(
+                    rel, description, requirements, project_type, project_files, ctx, project_map,
+                    previous_code, note, allow_need_file=False, allow_ask_gemini=False,
+                    contract=contract, extra_excerpt=zone, thinking_plan=plan_text or None)
+                retry_raw = self.generate(system, prompt, on_token, cancel,
+                                          model=model, **self._mode_kwargs(True, model=model))
+                refusal = refusal_problem(retry_raw)
+                if refusal:
+                    raise ModelRefusalError(f"{self._label(model)}: {refusal}")
+                if self.last_looped or self.last_truncated or self.last_empty:
+                    patch_exc = exc
+                else:
+                    try:
+                        code = apply_patches(previous_code, retry_raw, rel=rel)
+                    except PatchError as retry_exc:
+                        patch_exc = retry_exc
             except PatchError as exc:
+                patch_exc = exc
+            if code is None:
+                exc = patch_exc
                 note = (
                     f"{current_feedback}\n"
                     f"The SEARCH/REPLACE attempt failed ({exc}). Return the complete file instead."
@@ -3943,7 +4909,7 @@ class QwenWorker:
                 system, prompt = self.build_prompt(
                     rel, description, requirements, project_type, project_files, ctx, project_map,
                     previous_code, note, allow_need_file=False, allow_ask_gemini=False, force_full=True,
-                    contract=contract)
+                    contract=contract, thinking_plan=plan_text or None)
                 # Rescrierea completă de rezervă rămâne mereu pe modelul principal.
                 fallback_raw = self.generate(system, prompt, on_token, cancel,
                                              model=self.model, **self._mode_kwargs(False))
@@ -3963,6 +4929,9 @@ class QwenWorker:
             raise IdenticalCodeError(
                 f"{self._label(model)} a produs cod identic cu versiunea anterioară pentru `{rel}`."
             )
+        # Reîmprospătăm planul cu gândirea apelului care a produs codul final
+        # (reîncercarea de patch / rescrierea de rezervă au gândirea lor).
+        self._capture_thinking_plan(rel, attempt=attempt, on_log=on_log)
         return code
 
     # ----- generare incrementală (Faza 3): schelet + loturi ---------------- #
@@ -3999,6 +4968,7 @@ class QwenWorker:
                 feedback=current_feedback or None,
                 allow_need_file=allow_need, allow_ask_gemini=allow_ask,
                 force_full=True, contract=contract,
+                thinking_plan=self._plan_prompt_text(rel, focus_text=requirements) or None,
             )
             # Scheletul rămâne mereu pe modelul principal, cu opțiuni de scriere completă.
             raw = self.generate(system, prompt, on_token, cancel,
@@ -4045,6 +5015,7 @@ class QwenWorker:
         code = extract_code(raw, rel=rel)
         if not code.strip():
             raise AgentError(f"{self._label(self.model)} a returnat un schelet gol.")
+        self._capture_thinking_plan(rel, attempt=1)
         return code
 
     def implement_increment(self, rel: str, batch: list[str], current_code: str, project_type: str,
@@ -4057,7 +5028,8 @@ class QwenWorker:
                             cancel: Optional[threading.Event] = None,
                             attempt: int = 1,
                             done_symbols: Optional[list[str]] = None,
-                            remaining_symbols: Optional[list[str]] = None) -> str:
+                            remaining_symbols: Optional[list[str]] = None,
+                            on_log: Optional[Callable[[str], None]] = None) -> str:
         """Implementează simbolurile din lot (1–3) prin patch pe placeholder, cu recitire + liste gata/rămas.
 
         Promptul arată explicit ce e deja scris (nu se rescrie/repetă) și ce a rămas,
@@ -4085,6 +5057,12 @@ class QwenWorker:
         remaining_text = "\n".join(remaining_lines) or "  (none)"
         batch_text = ", ".join(f"`{_export_symbol_name(b)}`" for b in batch_items) or "`?`"
         feedback_text = f"\nFixes to apply:\n{feedback}\n" if feedback else ""
+        plan_body = self._plan_prompt_text(
+            rel, focus_text=f"{batch_text}\n{feedback or ''}", feedback=feedback or "")
+        plan_block = (
+            "\nYour saved thinking plan for this file (decisions already made — "
+            "start from them; real signatures and review notes override the plan):\n"
+            f"{plan_body}\n" if plan_body else "")
         files_text = format_file_index(build_file_index(project_files or [], project_type)) or "(none)"
         prompt = f"""Implement the CURRENT SYMBOL(S) {batch_text} in `{rel}` ({project_type}) — one small piece at a time, complete bodies only.
 
@@ -4095,11 +5073,11 @@ ALREADY WRITTEN (finished and verified — do NOT rewrite, repeat, or modify the
 
 STILL TO WRITE (in order):
 {remaining_text}
-{feedback_text}
+{feedback_text}{plan_block}
 Project file index:
 {files_text}
 Peer signatures:
-{_clip(project_map or "", 2500) or "(none)"}
+{_clip_signature_blocks(project_map or "", 2500) or "(none)"}
 
 Context files:
 {_format_context(context or {})}
@@ -4108,25 +5086,54 @@ CURRENT FILE (re-read it carefully before writing — implement only the CURRENT
 ```
 {_increment_file_view(rel, current_code, current_symbol)}
 ```
-
-Return ONLY SEARCH/REPLACE blocks replacing the placeholder bodies of the CURRENT SYMBOL(S), each with its COMPLETE working implementation (no empty bodies, no stubs). Do not touch any other symbol."""
+"""
+        final_instruction = (
+            "\nReturn ONLY SEARCH/REPLACE blocks replacing the placeholder bodies of the "
+            "CURRENT SYMBOL(S), each with its COMPLETE working implementation (no empty "
+            "bodies, no stubs). Do not touch any other symbol.")
         model = self._pick_model(
             is_patch=True, attempt=attempt,
             estimated_lines=len(current_code.splitlines()),
             has_dependencies=bool(context),
         )
-        raw = self.generate(QWEN_INCREMENT_SYSTEM, prompt, on_token, cancel,
-                            model=model, **self._mode_kwargs(True, model=model))
-        refusal = refusal_problem(raw)
-        if refusal:
-            raise ModelRefusalError(f"{self._label(model)}: {refusal}")
-        if self.last_looped or self.last_truncated:
-            raise AgentError(f"Increment {self._label(model)} trunchiat sau intrat în buclă repetitivă.")
-        if self.last_empty:
-            raise AgentError(f"{self._label(model)} a returnat un răspuns gol la increment (după scara anti-trunchiere).")
-        code = apply_patches(current_code, raw, rel=rel)
+
+        def _generate_checked(full_prompt: str) -> str:
+            raw = self.generate(QWEN_INCREMENT_SYSTEM, full_prompt, on_token, cancel,
+                                model=model, **self._mode_kwargs(True, model=model))
+            refusal = refusal_problem(raw)
+            if refusal:
+                raise ModelRefusalError(f"{self._label(model)}: {refusal}")
+            if self.last_looped or self.last_truncated:
+                raise AgentError(f"Increment {self._label(model)} trunchiat sau intrat în buclă repetitivă.")
+            if self.last_empty:
+                raise AgentError(f"{self._label(model)} a returnat un răspuns gol la increment (după scara anti-trunchiere).")
+            return raw
+
+        raw = _generate_checked(prompt + final_instruction)
+        try:
+            code = apply_patches(current_code, raw, rel=rel)
+        except PatchMismatchError as exc:
+            # PR #33: o singură reîncercare cu textul exact al stub-ului curent.
+            if on_log:
+                on_log("⚠ Patch-ul nu se potrivește cu fișierul curent — "
+                       "reîncerc cu excerptul exact al zonei.")
+            stub_text = ""
+            for name, body, _start in _function_bodies(current_code, rel):
+                if name == current_symbol:
+                    stub_text = body
+                    break
+            if not stub_text:
+                stub_text = _excerpt_for_failed_search(rel, current_code, exc.search_block, 6000)
+            retry_prompt = (
+                prompt
+                + f"\n{_mismatch_retry_note(exc)}\n"
+                + "Exact current text of the CURRENT SYMBOL placeholder (copy SEARCH lines ONLY from here):\n"
+                + f"```\n{stub_text}\n```\n"
+                + final_instruction)
+            code = apply_patches(current_code, _generate_checked(retry_prompt), rel=rel)
         if sanitize_code_output(code, rel) == sanitize_code_output(current_code, rel):
             raise IdenticalCodeError(f"Incrementul nu a modificat nimic în `{rel}`.")
+        self._capture_thinking_plan(rel, attempt=attempt, on_log=on_log)
         return code
 
     def implement_xml_section(self, rel: str, batch: list[str], current_code: str, project_type: str,
@@ -4153,7 +5160,7 @@ CURRENT BATCH (fill ONLY these view IDs):
 Project file index:
 {files_text}
 Peer signatures:
-{_clip(project_map or "", 2500) or "(none)"}
+{_clip_signature_blocks(project_map or "", 2500) or "(none)"}
 
 Context files:
 {_format_context(context or {})}
@@ -4192,13 +5199,31 @@ Return ONLY SEARCH/REPLACE blocks replacing the <!-- SECTION: <id> --> marker + 
                           project_files: Optional[list[str]] = None,
                           on_token: Optional[Callable[[str], None]] = None,
                           cancel: Optional[threading.Event] = None,
-                          attempt: int = 1) -> str:
+                          attempt: int = 1,
+                          on_log: Optional[Callable[[str], None]] = None) -> str:
         """Corecție punctuală pe erorile Gradle ale unui fișier, prin patch SEARCH/REPLACE."""
         contract_text = format_contract_compact(contract) if contract else ""
         errors_text = "\n".join(f"- {e}" for e in errors[:12])
+        # PR #39: erorile se traduc în sarcini simple, una câte una, în
+        # engleză, cu linia exactă și reparația numită — nu zidul de erori.
+        from munca_usoara import repair_tasks_block
+        tasks_block = repair_tasks_block(errors)
         index_text = format_file_index(build_file_index(project_files or [], "Android"))
         index_block = f"\nProject file index:\n{index_text}\n" if index_text else ""
-        prompt = f"""Fix the Gradle compilation errors in `{rel}`.
+        # PR #33: fișierul curent intră întreg sau ca excerpt exact pe zonele
+        # erorilor — niciodată tăiat din mijloc (modelul ghicea textul lipsă).
+        if len(current_code) <= 20000:
+            file_block = f"Current file:\n```\n{current_code}\n```"
+        else:
+            file_block = ("Current file (EXACT excerpt: the map lists every function "
+                          "with its lines; copy SEARCH text ONLY from the verbatim blocks):\n"
+                          f"```\n{_exact_excerpt(rel, current_code, errors_text, 20000)}\n```")
+        plan_body = self._plan_prompt_text(rel, focus_text=errors_text)
+        plan_block = (
+            "\nYour saved thinking plan for this file (decisions already made — "
+            "start from them; real signatures and the errors above override the plan):\n"
+            f"{_clip(plan_body, THINKING_PLAN_CHAR_LIMIT)}\n" if plan_body else "")
+        prompt_head = f"""Fix the Gradle compilation errors in `{rel}`.
 
 Android spec (immutable):
 {json.dumps(android_spec, ensure_ascii=False, indent=2)}
@@ -4207,34 +5232,53 @@ Android spec (immutable):
 
 Gradle errors for this file:
 {errors_text}
+{tasks_block}
 {index_block}
 Peer signatures:
-{_clip(project_map, 2500) or "(none)"}
+{_clip_signature_blocks(project_map, 2500) or "(none)"}
+{external_api_facts_for(rel, current_code, errors_text, contract_text)}
 
 Context files:
 {_format_context(context or {})}
 
-Current file:
-```
-{_clip_middle(current_code, 20000)}
-```
-
-Return ONLY SEARCH/REPLACE blocks fixing the listed errors."""
+{file_block}
+{plan_block}"""
+        final_line = "\nReturn ONLY SEARCH/REPLACE blocks fixing the listed errors."
         model = self._pick_model(
             is_patch=True, attempt=attempt,
             estimated_lines=len(current_code.splitlines()),
             has_dependencies=bool(context),
         )
-        raw = self.generate(QWEN_GRADLE_FIX_SYSTEM, prompt, on_token, cancel,
-                            model=model, **self._mode_kwargs(True, model=model))
-        refusal = refusal_problem(raw)
-        if refusal:
-            raise ModelRefusalError(f"{self._label(model)}: {refusal}")
-        if self.last_looped or self.last_truncated:
-            raise AgentError(f"Corecția Gradle {self._label(model)} a fost trunchiată sau a intrat în buclă.")
-        if self.last_empty:
-            raise AgentError(f"{self._label(model)} a returnat un răspuns gol la corecția Gradle (după scara anti-trunchiere).")
-        code = apply_patches(current_code, raw, rel=rel)
+
+        def _generate_checked(prompt: str) -> str:
+            raw = self.generate(QWEN_GRADLE_FIX_SYSTEM, prompt, on_token, cancel,
+                                model=model, **self._mode_kwargs(True, model=model))
+            refusal = refusal_problem(raw)
+            if refusal:
+                raise ModelRefusalError(f"{self._label(model)}: {refusal}")
+            if self.last_looped or self.last_truncated:
+                raise AgentError(f"Corecția Gradle {self._label(model)} a fost trunchiată sau a intrat în buclă.")
+            if self.last_empty:
+                raise AgentError(f"{self._label(model)} a returnat un răspuns gol la corecția Gradle (după scara anti-trunchiere).")
+            return raw
+
+        raw = _generate_checked(prompt_head + final_line)
+        try:
+            code = apply_patches(current_code, raw, rel=rel)
+        except PatchMismatchError as exc:
+            # PR #33: o singură reîncercare cu excerptul exact al zonei vizate.
+            if on_log:
+                on_log("⚠ Patch-ul nu se potrivește cu fișierul curent — "
+                       "reîncerc cu excerptul exact al zonei.")
+            zone = _excerpt_for_failed_search(rel, current_code, exc.search_block, 6000)
+            retry_prompt = (
+                prompt_head
+                + f"\n{_mismatch_retry_note(exc)}\n"
+                + "Exact current text of the zone to edit (copy SEARCH lines ONLY from here):\n"
+                + f"```\n{zone}\n```\n"
+                + final_line)
+            code = apply_patches(current_code, _generate_checked(retry_prompt), rel=rel)
         if sanitize_code_output(code, rel) == sanitize_code_output(current_code, rel):
             raise IdenticalCodeError(f"Corecția Gradle nu a modificat `{rel}`.")
+        self._capture_thinking_plan(rel, attempt=attempt, on_log=on_log)
         return code
