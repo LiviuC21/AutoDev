@@ -1,1 +1,7 @@
 yt-dlp
+# Bibliotecarul semantic al fabricii (PR #37) — piesă centrală, nu decor:
+# ChromaDB ține hărțile per fișier și fișele de funcții; embeddings-urile
+# se calculează pe GPU prin Ollama (model mic, ex. nomic-embed-text).
+# Fără el fabrica nu se oprește (plasă deterministă pe fișele text), dar
+# drumul principal e cu ChromaDB instalat în venv-ul fabricii.
+chromadb
