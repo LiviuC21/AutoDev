@@ -26,7 +26,8 @@ from model_rules import (
     RULE_PATCH_EXACT,
     RULE_PATCH_EXCERPT,
     RULE_PATCH_FORMAT,
-    RULE_ROMANIAN_COMMENTS,
+    RULE_EASY_HELP,
+    RULE_ENGLISH_COMMENTS,
     RULE_RUNTIME_SAFETY,
     local_model_label,
     lower_effort,
@@ -1584,13 +1585,14 @@ Rules (mandatory):
 {RULE_EXTERNAL_API}
 {RULE_HONEST_DOWNLOAD}
 {RULE_PROGRESS_ONCE}
-{RULE_ROMANIAN_COMMENTS}
+{RULE_ENGLISH_COMMENTS}
 - If a previous version and review notes are provided, apply EVERY correction and return the whole corrected file.
 - For Python: put executable code under if __name__ == "__main__": in entry files; auxiliary modules must not run loops, GUI, servers, or input() at import time.
 - For Android/Web/C++/Java: follow the contract's package, asset names, DOM ids, headers, and class names exactly.
 {RULE_RUNTIME_SAFETY}
 {RULE_THINKING_PLAN}
 {RULE_LIBRARIAN}
+{RULE_EASY_HELP}
 {rule_need_file("code")}
 {RULE_ASK_GEMINI}
 - Output format: return ONLY the complete file code in one fenced code block. No explanations, no markdown prose outside the code block. Never output diffs, SEARCH/REPLACE blocks or partial files.
@@ -1608,7 +1610,7 @@ Rules:
 - Do NOT implement business logic yet. Do NOT add extra public exports.
 {RULE_NO_INVENTED_APIS}
 - The skeleton MUST be syntactically valid and compile/parse cleanly.
-{RULE_ROMANIAN_COMMENTS}
+{RULE_ENGLISH_COMMENTS}
 {rule_need_file("code")}
 {RULE_ASK_GEMINI}"""
 
@@ -1625,7 +1627,7 @@ Rules:
 - Keep every requirement R1, R2, ... for the current symbol satisfied.
 {RULE_COMPLETE_BODIES}
 {RULE_RUNTIME_SAFETY}
-{RULE_ROMANIAN_COMMENTS}
+{RULE_ENGLISH_COMMENTS}
 {RULE_WIRE_CAPABILITIES}
 {RULE_REACHABILITY}
 {RULE_EXTERNAL_API}
@@ -1633,6 +1635,7 @@ Rules:
 {RULE_PROGRESS_ONCE}
 {RULE_THINKING_PLAN}
 {RULE_LIBRARIAN}
+{RULE_EASY_HELP}
 {RULE_NO_EXPLANATIONS}"""
 
 QWEN_XML_SKELETON_SYSTEM = f"""You are an expert Android engineer creating the SKELETON of a large XML layout file.
@@ -1753,7 +1756,7 @@ Rules (mandatory):
 - Keep every requirement R1, R2, ... satisfied after your edit, and keep all contract exports/signatures exact.
 {RULE_NO_INVENTED_APIS}
 {RULE_RUNTIME_SAFETY}
-{RULE_ROMANIAN_COMMENTS}
+{RULE_ENGLISH_COMMENTS}
 {RULE_PATCH_FORMAT}
 {RULE_WIRE_CAPABILITIES}
 {RULE_REACHABILITY}
@@ -1764,6 +1767,7 @@ Rules (mandatory):
 {RULE_PATCH_EXCERPT}
 {RULE_THINKING_PLAN}
 {RULE_LIBRARIAN}
+{RULE_EASY_HELP}
 {rule_need_file("SEARCH/REPLACE blocks")}
 {RULE_ASK_GEMINI}
 - No explanations, no full-file rewrite, no markdown prose outside SEARCH/REPLACE blocks.
@@ -4158,7 +4162,8 @@ class QwenWorker:
                      force_full: bool = False,
                      contract: Optional[dict] = None,
                      extra_excerpt: Optional[str] = None,
-                     thinking_plan: Optional[str] = None) -> tuple[str, str]:
+                     thinking_plan: Optional[str] = None,
+                     easy_help: Optional[str] = None) -> tuple[str, str]:
         """Construiește (system, prompt) încadrat în QWEN_PROMPT_CHAR_BUDGET."""
         is_edit = use_patch_mode(previous_code) and not force_full
         system_prompt = QWEN_EDIT_SYSTEM if is_edit else QWEN_SYSTEM
@@ -4199,6 +4204,11 @@ class QwenWorker:
             rel, previous_code or "", requirements, description, contract_text)
         if api_facts:
             head += f"\n{api_facts}\n"
+        # PR #39: ajutorul ușor (exemplu confirmat + schelet preumplut +
+        # dicționar de nume), în engleză, plafonat — munca de arhitect o
+        # face fabrica, muncitorul doar scrie.
+        if easy_help:
+            head += f"\n{_clip(easy_help, 6000)}\n"
 
         no_need_note = (
             ""
@@ -4657,6 +4667,13 @@ class QwenWorker:
         # deja luate; contradicțiile din feedback se marchează respinse întâi.
         plan_text = self._plan_prompt_text(
             rel, focus_text=f"{requirements}\n{current_feedback}", feedback=current_feedback)
+        easy_help = ""
+        loader = getattr(self, "easy_help_load", None)
+        if loader is not None:
+            try:
+                easy_help = loader(rel, requirements, previous_code) or ""
+            except Exception:
+                easy_help = ""
         if plan_text:
             log = on_log or self.on_log
             if log is not None:
@@ -4679,6 +4696,7 @@ class QwenWorker:
                 force_full=force_full,
                 contract=contract,
                 thinking_plan=plan_text or None,
+                easy_help=easy_help or None,
             )
             is_patch = use_patch_mode(previous_code) and not force_full
             model = self._pick_model(
@@ -5097,6 +5115,10 @@ Return ONLY SEARCH/REPLACE blocks replacing the <!-- SECTION: <id> --> marker + 
         """Corecție punctuală pe erorile Gradle ale unui fișier, prin patch SEARCH/REPLACE."""
         contract_text = format_contract_compact(contract) if contract else ""
         errors_text = "\n".join(f"- {e}" for e in errors[:12])
+        # PR #39: erorile se traduc în sarcini simple, una câte una, în
+        # engleză, cu linia exactă și reparația numită — nu zidul de erori.
+        from munca_usoara import repair_tasks_block
+        tasks_block = repair_tasks_block(errors)
         index_text = format_file_index(build_file_index(project_files or [], "Android"))
         index_block = f"\nProject file index:\n{index_text}\n" if index_text else ""
         # PR #33: fișierul curent intră întreg sau ca excerpt exact pe zonele
@@ -5121,6 +5143,7 @@ Android spec (immutable):
 
 Gradle errors for this file:
 {errors_text}
+{tasks_block}
 {index_block}
 Peer signatures:
 {_clip_signature_blocks(project_map, 2500) or "(none)"}

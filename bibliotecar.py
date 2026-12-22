@@ -96,28 +96,31 @@ _NAME_RE = re.compile(
     r"\b(?:fun|def|class|interface|object|function|struct|enum(?:\s+class)?|val|var|const)\s+([A-Za-z_]\w*)")
 _CPP_NAME_RE = re.compile(r"^\s*[\w:<>\*&]+\s+(\w+)\s*\(")
 
-# Dicționar mic verb EN -> frază RO, pentru descrierea scurtă derivată din
-# nume. Descrierea nu inventează dincolo de cod: e traducerea numelui.
-_VERB_RO = {
-    "play": "redă", "pause": "pune pauză / oprește redarea", "toggle": "comută",
-    "resume": "reia", "stop": "oprește", "seek": "mută poziția de redare",
-    "next": "următoarea", "previous": "anterioara", "prev": "anterioara",
-    "rewind": "dă înapoi", "forward": "dă înainte",
-    "download": "descarcă", "search": "caută", "filter": "filtrează",
-    "delete": "șterge", "remove": "elimină", "add": "adaugă",
-    "get": "întoarce", "set": "setează", "load": "încarcă", "save": "salvează",
-    "update": "actualizează", "init": "inițializează", "extract": "extrage",
-    "create": "creează", "build": "construiește", "check": "verifică",
-    "show": "afișează", "hide": "ascunde", "open": "deschide", "close": "închide",
-    "start": "pornește", "refresh": "reîmprospătează", "persist": "persistă",
-    "parse": "parsează", "format": "formatează", "handle": "tratează",
-    "setup": "configurează", "wire": "leagă", "bind": "leagă",
-    "duration": "durata", "progress": "progresul", "playlist": "lista de redare",
-    "song": "melodia", "songs": "melodiile", "library": "biblioteca",
-    "engine": "motorul", "stream": "fluxul audio", "url": "adresa",
-    "file": "fișierul", "state": "starea", "listener": "ascultătorul",
-    "change": "schimbarea", "current": "curentă", "all": "toate",
+# Descrierea scurtă derivată din nume, în ENGLEZĂ (PR #39: modelele sunt
+# antrenate pe engleză; jurnalul pentru Liviu rămâne românesc). Descrierea
+# nu inventează dincolo de cod: e numele, spus ca frază.
+_VERB_EN = {
+    "play": "plays", "pause": "pauses playback", "toggle": "toggles",
+    "resume": "resumes", "stop": "stops", "seek": "moves the playback position",
+    "next": "next", "previous": "previous", "prev": "previous",
+    "rewind": "rewinds", "forward": "forwards",
+    "download": "downloads", "search": "searches", "filter": "filters",
+    "delete": "deletes", "remove": "removes", "add": "adds",
+    "get": "returns", "set": "sets", "load": "loads", "save": "saves",
+    "update": "updates", "init": "initializes", "extract": "extracts",
+    "create": "creates", "build": "builds", "check": "checks",
+    "show": "shows", "hide": "hides", "open": "opens", "close": "closes",
+    "start": "starts", "refresh": "refreshes", "persist": "persists",
+    "parse": "parses", "format": "formats", "handle": "handles",
+    "setup": "sets up", "wire": "wires", "bind": "binds",
+    "duration": "the duration", "progress": "the progress",
+    "playlist": "the playlist", "song": "the song", "songs": "the songs",
+    "library": "the library", "engine": "the engine",
+    "stream": "the audio stream", "url": "the URL", "file": "the file",
+    "state": "the state", "listener": "the listener",
+    "change": "the change", "current": "current", "all": "all",
 }
+_VERB_RO = _VERB_EN  # alias istoric
 
 
 def _name_words(name: str) -> list[str]:
@@ -137,9 +140,9 @@ def _summary_from_name(name: str) -> str:
     if not words:
         return ""
     if words[0] == "toggle" and len(words) > 1:
-        rest = " ".join(_VERB_RO.get(w, w) for w in words[1:])
-        return f"Comută {rest} (pornește/oprește)"
-    parts = [_VERB_RO.get(w, w) for w in words]
+        rest = " ".join(words[1:])
+        return f"Toggles {rest} (start/stop)"
+    parts = [_VERB_EN.get(w, w) for w in words]
     text = " ".join(parts)
     return text[:1].upper() + text[1:]
 
@@ -223,17 +226,18 @@ def function_cards(rel: str, code: str, requirements: str = "") -> list[dict]:
 
 def render_file_card(rel: str, cards: list[dict]) -> str:
     """Fișa text a unui fișier (harta lui): nume, semnătură, ce face pe scurt."""
-    out = [f"# Fișa funcțiilor — {rel}", ""]
+    out = [f"# Function cards — {rel}", ""]
     if not cards:
-        out.append("(nicio funcție publică încă)")
+        out.append("(no public functions yet)")
     for card in cards:
         out.append(f"## {card['name']}")
-        out.append(f"- semnătură: `{card['signature']}`")
+        out.append(f"- signature: `{card['signature']}`")
         if card.get("summary"):
-            out.append(f"- ce face: {card['summary']}")
+            out.append(f"- what it does: {card['summary']}")
         status = card.get("status") or STATUS_PROVISIONAL
         source = f" ({card['source']})" if card.get("source") else ""
-        out.append(f"- stare: {status}{source}")
+        status_en = {"confirmată": "confirmed", "provizorie": "provisional", "respinsă": "rejected"}.get(status, status)
+        out.append(f"- status: {status_en}{source}")
         out.append("")
     return "\n".join(out).rstrip() + "\n"
 
@@ -248,16 +252,16 @@ def parse_file_card(text: str, rel: str = "") -> list[dict]:
                        "file": rel, "private": False,
                        "status": STATUS_PROVISIONAL, "source": ""}
             cards.append(current)
-        elif current is not None and line.startswith("- semnătură:"):
+        elif current is not None and line.startswith(("- semnătură:", "- signature:")):
             current["signature"] = line.split(":", 1)[1].strip().strip("`")
             current["private"] = bool(re.search(r"\bprivate\b", current["signature"]))
-        elif current is not None and line.startswith("- ce face:"):
+        elif current is not None and line.startswith(("- ce face:", "- what it does:")):
             current["summary"] = line.split(":", 1)[1].strip()
-        elif current is not None and line.startswith("- stare:"):
+        elif current is not None and line.startswith(("- stare:", "- status:")):
             raw = line.split(":", 1)[1].strip()
-            m = re.match(r"(confirmată|provizorie|respinsă)\s*(?:\(([^)]*)\))?", raw)
+            m = re.match(r"(confirmată|provizorie|respinsă|confirmed|provisional|rejected)\s*(?:\(([^)]*)\))?", raw)
             if m:
-                current["status"] = m.group(1)
+                current["status"] = {"confirmed": STATUS_CONFIRMED, "provisional": STATUS_PROVISIONAL, "rejected": STATUS_REJECTED}.get(m.group(1), m.group(1))
                 current["source"] = (m.group(2) or "").strip()
     return [c for c in cards if c["name"]]
 
@@ -280,7 +284,7 @@ def compact_map(cards_by_file: dict[str, list[dict]],
         block_lines = [f"{rel}:"]
         for card in cards:
             summary = (card.get("summary") or "").strip()
-            mark = " (neconfirmată)" if card.get("status") != STATUS_CONFIRMED else ""
+            mark = " (unconfirmed)" if card.get("status") != STATUS_CONFIRMED else ""
             block_lines.append(f"  {card['name']}{mark}" + (f" — {summary}" if summary else ""))
         block = "\n".join(block_lines)
         if used + len(block) > budget:
@@ -290,22 +294,22 @@ def compact_map(cards_by_file: dict[str, list[dict]],
         used += len(block) + 1
     if omitted:
         parts.append(
-            f"({len(omitted)} fișier(e) omise din hartă pentru buget — "
-            f"cere fișa funcției pe nume: NEED_FUNC: <nume>; omise: {', '.join(omitted[:8])})")
+            f"({len(omitted)} file(s) omitted from the map for budget — "
+            f"ask for a function card by name: NEED_FUNC: <name>; omitted: {', '.join(omitted[:8])})")
     if not parts:
         return ""
-    return ("[harta compactă — funcțiile vecinilor și ce fac pe scurt; "
-            "semnătura exactă se cere cu NEED_FUNC: <nume>]\n" + "\n".join(parts))
+    return ("[compact map — neighbor functions and briefly what they do; "
+            "ask for the exact signature with NEED_FUNC: <name>]\n" + "\n".join(parts))
 
 
 def render_card_answer(card: dict, budget: int = CARD_ANSWER_BUDGET) -> str:
     """Răspunsul bibliotecarului: doar fișa cerută, esențialul."""
-    lines = [f"[fișa funcției {card['name']} din {card['file']}]",
-             f"semnătură: {card['signature']}"]
+    lines = [f"[function card {card['name']} from {card['file']}]",
+             f"signature: {card['signature']}"]
     if card.get("summary"):
-        lines.append(f"ce face: {card['summary']}")
+        lines.append(f"what it does: {card['summary']}")
     if card.get("status") and card["status"] != STATUS_CONFIRMED:
-        lines.append(f"stare: {card['status']} — încă neconfirmată, nu e adevăr din bibliotecă")
+        lines.append("status: provisional — not confirmed yet, not library truth")
     return "\n".join(lines)[:budget]
 
 
@@ -320,7 +324,8 @@ def _fold(text: str) -> str:
 
 
 _STOPWORDS = {"cum", "care", "unde", "cand", "când", "pentru", "vreau",
-              "the", "how", "what", "where", "when", "with", "from"}
+              "the", "how", "what", "where", "when", "with", "from",
+              "does", "can", "this", "that", "into", "your"}
 
 
 def _tokens(text: str) -> list[str]:
@@ -340,6 +345,18 @@ def _token_match(a: str, b: str) -> bool:
     return common >= 4
 
 
+# Întrebarea poate veni în română („cum opresc melodia?"), fișele sunt în
+# engleză (PR #39): sinonimele traduc intenția, nu ghicesc funcția.
+_QUERY_SYNONYMS = {
+    "opresc": ("pause", "stop", "toggle"), "opreste": ("pause", "stop"),
+    "melodia": ("song", "play"), "melodie": ("song",),
+    "caut": ("search",), "cauta": ("search",),
+    "descarc": ("download",), "descarca": ("download",),
+    "sterg": ("delete", "remove"), "urmatoarea": ("next",),
+    "anterioara": ("previous",), "biblioteca": ("library",),
+}
+
+
 def deterministic_search(cards: list[dict], query: str,
                          limit: int = SEARCH_TOP_K) -> list[dict]:
     """Căutare pe nume exact + cuvinte-cheie din nume/descriere/semnătură."""
@@ -351,6 +368,8 @@ def deterministic_search(cards: list[dict], query: str,
     if exact:
         return exact[:limit]
     q_tokens = _tokens(query)
+    q_tokens = q_tokens + [syn for tok in list(q_tokens)
+                           for syn in _QUERY_SYNONYMS.get(tok, ())]
     if not q_tokens:
         return []
     scored: list[tuple[int, dict]] = []
@@ -388,7 +407,8 @@ class Librarian:
     def __init__(self, project_dir: str,
                  ollama_url: Optional[str] = None,
                  embed_model: Optional[str] = None,
-                 use_chroma: Optional[bool] = None) -> None:
+                 use_chroma: Optional[bool] = None,
+                 global_dir: Optional[str] = None) -> None:
         self.project_dir = Path(project_dir)
         self.ollama_url = (ollama_url or os.environ.get("AUTODEV_OLLAMA_URL")
                            or DEFAULT_OLLAMA_URL).rstrip("/")
@@ -403,6 +423,13 @@ class Librarian:
         self.last_confirmed: list[str] = []
         self.last_provisional: list[str] = []
         self._collection = None
+        self._global_collection = None
+        # PR #39: biblioteca între proiecte — fișele confirmate din toate
+        # proiectele lui Liviu, căutate semantic la sarcini noi. Rezultatele
+        # din alte proiecte sunt exemple, nu adevăr al proiectului curent.
+        self.global_dir = Path(
+            global_dir or os.environ.get("AUTODEV_GLOBAL_LIBRARY")
+            or (Path.home() / ".autodev" / "biblioteca-globala"))
         self._chroma_failed = False
         self.last_backend = "determinist"
 
@@ -600,7 +627,7 @@ class Librarian:
     @staticmethod
     def _card_text(card: dict) -> str:
         return (f"{card['name']} ({card['file']}): {card.get('summary', '')} "
-                f"Semnătură: {card['signature']}")
+                f"Signature: {card['signature']}")
 
     def _index_cards(self, rel: str, cards: list[dict]) -> None:
         """Sincronizează indexul cu adevărul confirmat al fișierului.
@@ -609,10 +636,13 @@ class Librarian:
         respinse sau dispărute se șterg din ChromaDB (fără dubluri, fără
         greșeli învățate) — aceeași igienă ca planul de gândire (PR #34).
         """
+        confirmed = [c for c in cards if c.get("status") == STATUS_CONFIRMED]
+        # PR #39: confirmatul intră în biblioteca între proiecte chiar și
+        # fără ChromaDB (registrul determinist), ca exemplele să existe.
+        self._index_global(rel, confirmed)
         collection = self._chroma_collection()
         if collection is None:
             return
-        confirmed = [c for c in cards if c.get("status") == STATUS_CONFIRMED]
         wanted_ids = {f"{rel}::{c['name']}" for c in confirmed}
         stale_ids = {f"{rel}::{c['name']}" for c in cards} - wanted_ids
         stale_ids |= self._indexed_ids.get(rel, set()) - wanted_ids
@@ -643,6 +673,108 @@ class Librarian:
             )
         except Exception:
             self._chroma_failed = True
+
+    # -- biblioteca între proiecte (PR #39) ------------------------------ #
+    def _global_chroma(self):
+        if not self.use_chroma or self._chroma_failed:
+            return None
+        if self._global_collection is not None:
+            return self._global_collection
+        try:
+            import chromadb
+            client = chromadb.PersistentClient(path=str(self.global_dir / "chroma"))
+            self._global_collection = client.get_or_create_collection(
+                "autodev-globala", metadata={"hnsw:space": "cosine"})
+        except Exception:
+            return None
+        return self._global_collection
+
+    def _global_cards_path(self) -> Path:
+        return self.global_dir / "fise-confirmate.json"
+
+    def _index_global(self, rel: str, confirmed: list[dict]) -> None:
+        """Doar fișele confirmate intră în colecția globală (PR #38+#39)."""
+        confirmed = [c for c in confirmed
+                     if c.get("status") == STATUS_CONFIRMED]
+        if not confirmed:
+            return
+        project = self.project_dir.name
+        # Plasa deterministă: registru JSON al fișelor confirmate globale.
+        try:
+            path = self._global_cards_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            registry = {}
+            if path.is_file():
+                registry = json.loads(path.read_text(encoding="utf-8"))
+            for card in confirmed:
+                registry[f"{project}::{rel}::{card['name']}"] = {
+                    "name": card["name"], "signature": card["signature"],
+                    "summary": card.get("summary", ""), "file": rel,
+                    "project": project, "status": STATUS_CONFIRMED,
+                    "source": card.get("source", "")}
+            path.write_text(json.dumps(registry, ensure_ascii=False),
+                            encoding="utf-8")
+        except (OSError, ValueError):
+            pass
+        collection = self._global_chroma()
+        if collection is None:
+            return
+        texts = [self._card_text(c) for c in confirmed]
+        vectors = self._embed(texts)
+        if vectors is None:
+            return
+        try:
+            collection.upsert(
+                ids=[f"{project}::{rel}::{c['name']}" for c in confirmed],
+                embeddings=vectors, documents=texts,
+                metadatas=[{"file": rel, "name": c["name"],
+                            "signature": c["signature"],
+                            "summary": c.get("summary", ""),
+                            "project": project,
+                            "status": STATUS_CONFIRMED,
+                            "source": c.get("source", "")}
+                           for c in confirmed])
+        except Exception:
+            pass
+
+    def search_global(self, query: str,
+                      limit: int = SEARCH_TOP_K) -> list[dict]:
+        """Căutare semantică în biblioteca între proiecte.
+
+        Rezultatele poartă `project` și sunt exemple din alte proiecte,
+        nu adevăr al proiectului curent. Fără ChromaDB, căutarea
+        deterministă pe registrul JSON aduce același esențial.
+        """
+        collection = self._global_chroma()
+        if collection is not None:
+            vectors = self._embed([query])
+            if vectors is not None:
+                try:
+                    result = collection.query(
+                        query_embeddings=vectors, n_results=max(1, limit))
+                    metadatas = (result.get("metadatas") or [[]])[0]
+                    cards = [{
+                        "name": str(m.get("name", "")),
+                        "signature": str(m.get("signature", "")),
+                        "summary": str(m.get("summary", "")),
+                        "file": str(m.get("file", "")),
+                        "project": str(m.get("project", "")),
+                        "private": False, "status": STATUS_CONFIRMED,
+                        "source": str(m.get("source", "")),
+                    } for m in metadatas if m and m.get("name")]
+                    if cards:
+                        self.last_backend = "chromadb"
+                        return cards[:limit]
+                except Exception:
+                    pass
+        try:
+            registry = json.loads(
+                self._global_cards_path().read_text(encoding="utf-8"))
+            cards = list(registry.values())
+        except (OSError, ValueError):
+            cards = []
+        self.last_backend = "determinist"
+        return deterministic_search(cards, query, limit)
 
     def index_text(self, doc_id: str, text: str, kind: str = "nota") -> None:
         """Indexează un text liber (plan de gândire, eroare + reparație)."""
@@ -767,11 +899,11 @@ class Librarian:
                                 end = idx + 1
                                 break
                     text = code[start:end].rstrip()
-            header = (f"[funcția ta {name} din {rel}, verbatim din cea mai "
-                      f"bună versiune de pe disc]")
+            header = (f"[your own function {name} from {rel}, verbatim "
+                      f"from the best version on disk]")
             answer = header + "\n" + text
             if len(answer) > budget:
-                answer = answer[:budget] + "\n… (plafonat de bibliotecar)"
+                answer = answer[:budget] + "\n... (clipped by the librarian)"
             self.last_backend = "determinist"
             return answer
         return None
