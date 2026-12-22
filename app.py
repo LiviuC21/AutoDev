@@ -64,6 +64,10 @@ from bibliotecar import Librarian
 from munca_usoara import (
     easy_help_block, emulator_smoke, name_dictionary, name_problems,
 )
+from scoala import (
+    School, extract_magic_keys, group_requirements, lesson_from_confirmed,
+    magic_keys_block, pure_logic_problems,
+)
 
 TEXT_SUFFIXES = {
     ".py", ".kt", ".java", ".xml", ".json", ".txt", ".gradle", ".kts", ".md",
@@ -640,30 +644,14 @@ _REQ_CLUSTERS = (
 
 
 def _requirement_groups(reqs: list[dict], max_group: int = 2) -> list[list[dict]]:
-    """Grupează cerințele în grupuri mici înrudite (căutare/player/descărcare/...).
+    """Grupare după înrudire semantică, plafon mic (PR #40, G8).
 
-    Ordinea primei apariții se păstrează; un grup are maxim `max_group`
-    cerințe. Cerințele fără cluster cunoscut formează grupuri proprii."""
-    groups: list[list[dict]] = []
-    by_cluster: dict[str, list[dict]] = {}
-    for req in reqs or []:
-        desc = str((req or {}).get("desc", "")).lower()
-        cluster = None
-        for name, keys in _REQ_CLUSTERS:
-            if any(k in desc for k in keys):
-                cluster = name
-                break
-        if cluster is None:
-            groups.append([req])
-            continue
-        bucket = by_cluster.get(cluster)
-        if bucket is None or len(bucket) >= max_group:
-            bucket = []
-            by_cluster[cluster] = bucket
-            groups.append(bucket)
-        bucket.append(req)
-    return [g for g in groups if g]
-
+    Decis cu Liviu: înrudirea întâi, mărime mică mereu — 2 cerințe de
+    regulă, 3 doar când a treia e lipită de celelalte două
+    (producător/consumator, deschidere/închidere gândite împreună).
+    `max_group` rămâne pentru compatibilitate; plafonul real e în
+    scoala.group_requirements."""
+    return group_requirements(reqs)
 
 def _requirement_satisfied(rel: str, desc: str, code: str) -> tuple[bool, str]:
     """Cerința e îndeplinită în cod? (verificare locală, deterministă)
@@ -3912,6 +3900,16 @@ class PipelineWorker(QThread):
                 lib.index_text(f"plan::{rel}", render_thinking_plan(plan),
                                kind="plan de gândire")
             if confirmed and lib.last_confirmed:
+                # PR #40 (școala lui Liviu): din ce face confirmat,
+                # muncitorul învață și notează în notițele lui, indexate
+                # în ChromaDB ca să le găsească ușor după sens.
+                note = lesson_from_confirmed(rel, lib.last_confirmed, source)
+                school = School(self.project_dir,
+                                index_text=lambda doc_id, text: lib.index_text(
+                                    doc_id, text, kind="notiță școală"))
+                if note and school.learn(note, confirmed=True):
+                    self.agent_log.emit(
+                        f"🎓 Notiță nouă în școală: {note}", "info")
                 self.agent_log.emit(
                     f"📚 Fișa lui {rel}: {', '.join(lib.last_confirmed[:8])} "
                     f"confirmate ({source or 'verificare'}) și indexate "
@@ -3987,6 +3985,17 @@ class PipelineWorker(QThread):
             block = easy_help_block(
                 rel, requirements, previous_code, candidates, neighbors,
                 name_dictionary(lib.all_cards()))
+            # PR #40 (G11): cheile magice exacte + notițele școlii relevante.
+            magic = []
+            for cand in candidates:
+                for key in extract_magic_keys(cand.get("code", "")):
+                    if key not in magic:
+                        magic.append(key)
+            extras = [b for b in (magic_keys_block(magic),
+                                  School(self.project_dir).recall_block(
+                                      f"{rel} {requirements}")) if b]
+            if extras:
+                block = (block + "\n\n" + "\n\n".join(extras)).strip()
             if block:
                 self.agent_log.emit(
                     f"🧩 {rel}: ajutor ușor în prompt (exemplu confirmat / "
@@ -6960,6 +6969,13 @@ class MainWindow(QMainWindow):
         bar2.addSpacing(14)
         bar2.addWidget(self.api_check)
         bar2.addWidget(self.studio_check)
+        # PR #40 (regula lui Liviu): VRAM doar dacă există și cu bifă.
+        self.vram_check = QCheckBox("🎮 Folosește VRAM (dacă există)")
+        self.vram_check.setToolTip(
+            "Modelul și embeddings-ul bibliotecarului trec pe placa "
+            "grafică doar dacă există VRAM liber ȘI bifa e pusă de tine. "
+            "Fără bifă, totul rămâne pe RAM/CPU.")
+        bar2.addWidget(self.vram_check)
         bar2.addStretch(1)
         bar2.addWidget(self.temp_label)
         root.addLayout(bar2)
@@ -7119,6 +7135,7 @@ class MainWindow(QMainWindow):
         self.reset_profile_btn.clicked.connect(self._reset_model_panel)
         self.hybrid_check.toggled.connect(self._persist_choice)
         self.studio_check.toggled.connect(self._persist_choice)
+        self.vram_check.toggled.connect(self._persist_choice)
         self.gemini_combo.currentTextChanged.connect(self._persist_choice)
         self.threads_spin.valueChanged.connect(self._persist_choice)
         self.api_check.toggled.connect(self._toggle_api)
@@ -7154,6 +7171,10 @@ class MainWindow(QMainWindow):
         self.studio_check.blockSignals(True)
         self.studio_check.setChecked(self.settings.open_android_studio)
         self.studio_check.blockSignals(False)
+        if getattr(self, "vram_check", None) is not None:
+            self.vram_check.blockSignals(True)
+            self.vram_check.setChecked(self.settings.use_vram)
+            self.vram_check.blockSignals(False)
         self.gemini_combo.setCurrentText(self.settings.gemini_model)
         self.threads_spin.setValue(self.settings.ollama_threads)
         self.type_combo.setCurrentText(self.settings.last_type)
@@ -7305,6 +7326,8 @@ class MainWindow(QMainWindow):
             self.settings.ollama_model = self.ollama_combo.currentText()
         self.settings.hybrid_fast_model = self.hybrid_check.isChecked()
         self.settings.open_android_studio = self.studio_check.isChecked()
+        if getattr(self, "vram_check", None) is not None:
+            self.settings.use_vram = self.vram_check.isChecked()
         if self.gemini_combo.currentText():
             self.settings.gemini_model = self.gemini_combo.currentText()
         self.settings.ollama_threads = self.threads_spin.value()

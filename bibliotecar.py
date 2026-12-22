@@ -592,7 +592,12 @@ class Librarian:
         """Embeddings prin Ollama (model mic, pe GPU). None la orice eșec."""
         vectors: list[list[float]] = []
         for text in texts:
-            payload = json.dumps({"model": self.embed_model, "prompt": text}).encode()
+            # PR #40 (regula lui Liviu): embeddings pe VRAM doar dacă
+            # există și bifa USE_VRAM e pusă; altfel pe CPU (num_gpu=0).
+            embed_payload = {"model": self.embed_model, "prompt": text}
+            if os.environ.get("USE_VRAM", "1").strip().lower() not in ("1", "true", "yes"):
+                embed_payload["options"] = {"num_gpu": 0}
+            payload = json.dumps(embed_payload).encode()
             request = urllib.request.Request(
                 f"{self.ollama_url}/api/embeddings", data=payload,
                 headers={"Content-Type": "application/json"})

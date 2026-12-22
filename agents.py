@@ -34,7 +34,11 @@ from model_rules import (
     profile_for,
     rule_need_file,
 )
-from model_rules import RULE_COMPLETE_BODIES, RULE_EXTERNAL_API, RULE_HONEST_DOWNLOAD, RULE_LIBRARIAN, RULE_PROGRESS_ONCE, RULE_REACHABILITY, RULE_THINKING_PLAN, RULE_WIRE_CAPABILITIES
+from model_rules import RULE_COMPLETE_BODIES, RULE_EXTERNAL_API, RULE_HONEST_DOWNLOAD, RULE_LIBRARIAN, RULE_NEED_FACT, RULE_OWN_TESTS, RULE_PROGRESS_ONCE, RULE_PURE_LOGIC, RULE_REACHABILITY, RULE_SCHOOL, RULE_SYMBOL_BODY, RULE_THINKING_PLAN, RULE_WIRE_CAPABILITIES
+from scoala import (CODE_REPEAT_PENALTY, apply_symbol_body, context_budget_audit,
+                    expire_thinking_plan, lesson_block, micro_contract,
+                    gotcha_cards_for, parse_need_fact, parse_own_tests,
+                    parse_symbol_body, route_effort)
 
 MAX_HISTORY_PAIRS = 8  # perechi (utilizator, Gemini) păstrate în conversație
 TRANSIENT_MARKERS = ("429", "500", "503", "unavailable", "resource_exhausted", "overloaded", "deadline")
@@ -1592,6 +1596,11 @@ Rules (mandatory):
 {RULE_RUNTIME_SAFETY}
 {RULE_THINKING_PLAN}
 {RULE_LIBRARIAN}
+{RULE_SCHOOL}
+{RULE_SYMBOL_BODY}
+{RULE_NEED_FACT}
+{RULE_OWN_TESTS}
+{RULE_PURE_LOGIC}
 {RULE_EASY_HELP}
 {rule_need_file("code")}
 {RULE_ASK_GEMINI}
@@ -1635,6 +1644,11 @@ Rules:
 {RULE_PROGRESS_ONCE}
 {RULE_THINKING_PLAN}
 {RULE_LIBRARIAN}
+{RULE_SCHOOL}
+{RULE_SYMBOL_BODY}
+{RULE_NEED_FACT}
+{RULE_OWN_TESTS}
+{RULE_PURE_LOGIC}
 {RULE_EASY_HELP}
 {RULE_NO_EXPLANATIONS}"""
 
@@ -1767,6 +1781,11 @@ Rules (mandatory):
 {RULE_PATCH_EXCERPT}
 {RULE_THINKING_PLAN}
 {RULE_LIBRARIAN}
+{RULE_SCHOOL}
+{RULE_SYMBOL_BODY}
+{RULE_NEED_FACT}
+{RULE_OWN_TESTS}
+{RULE_PURE_LOGIC}
 {RULE_EASY_HELP}
 {rule_need_file("SEARCH/REPLACE blocks")}
 {RULE_ASK_GEMINI}
@@ -4209,6 +4228,15 @@ class QwenWorker:
         # face fabrica, muncitorul doar scrie.
         if easy_help:
             head += f"\n{_clip(easy_help, 6000)}\n"
+        # PR #40: lecția școlii (limbajul fișierului) + micro-contractul
+        # operațional (G6) + Gotcha Cards relevante (G7), în engleză.
+        school_bits = [b for b in (lesson_block(rel, project_type),
+                                   micro_contract(rel, requirements),
+                                   gotcha_cards_for(rel, requirements,
+                                                    previous_code or ""))
+                       if b]
+        if school_bits:
+            head += "\n" + "\n\n".join(school_bits) + "\n"
 
         no_need_note = (
             ""
@@ -4313,6 +4341,15 @@ class QwenWorker:
         est_tokens = (len(system) + len(prompt)) // 3
         if est_tokens + num_predict > num_ctx:
             num_ctx = profile.num_ctx
+        # PR #40 (C3): bugetul de context verificat la fiecare apel —
+        # tokeni per secțiune, plafoane, num_ctx verificat tare, ca
+        # Ollama să nu taie promptul în tăcere.
+        audit = context_budget_audit(
+            {"system": system, "task": prompt}, num_ctx, num_predict)
+        self.last_context_audit = audit
+        for warning in audit["warnings"]:
+            if self.on_log is not None:
+                self.on_log(warning)
         url = f"{self.base_url}/api/generate"
 
         def _think_value(effort: Optional[str], think_on: bool):
@@ -4340,7 +4377,7 @@ class QwenWorker:
                 "temperature": temperature,
                 "top_p": 0.9,
                 "top_k": 40,
-                "repeat_penalty": 1.05,
+                "repeat_penalty": CODE_REPEAT_PENALTY,  # PR #40: neutru la cod
                 "repeat_last_n": 256,
             }
             if self.num_thread > 0:
@@ -4754,6 +4791,45 @@ class QwenWorker:
                     ).strip()
                 continue
 
+            # 1c) PR #40 (G12): cere fără rușine fapte externe (NEED_FACT).
+            # Fabrica răspunde din fișele de fapte verificate; dacă lipsește
+            # fișa, cererea urcă la Gemini prin ASK_GEMINI, nu se ghicește.
+            fact_requests = parse_need_fact(raw)
+            if fact_requests:
+                answers = []
+                for request in fact_requests:
+                    if request in provided:
+                        continue
+                    facts = external_api_facts_for(rel, request, requirements)
+                    if facts:
+                        provided.add(request)
+                        answers.append(facts)
+                if answers:
+                    current_feedback = (
+                        current_feedback + "\n\nVerified external facts:\n"
+                        + "\n\n".join(answers)
+                        + "\nContinue writing the code now.").strip()
+                elif allow_ask and on_ask_gemini is not None:
+                    gemini_asks += 1
+                    hint = on_ask_gemini(
+                        "External library fact needed: " + "; ".join(fact_requests))
+                    current_feedback = (
+                        current_feedback + f"\n\nGemini clarification:\n{hint}").strip()
+                else:
+                    current_feedback = (
+                        current_feedback
+                        + "\nNo verified fact sheet for that library. Use "
+                          "only APIs you are sure of and keep the call simple.").strip()
+                continue
+
+            # 1d) PR #40: testele proprii ale muncitorului se anunță în
+            # jurnal (Liviu: „dacă vrea își face singur teste, doar să mă
+            # anunțe") — nu sunt poartă, nu blochează nimic.
+            for own_test in parse_own_tests(raw):
+                log = on_log or self.on_log
+                if log is not None:
+                    log(f"🎓 Muncitorul și-a făcut un test propriu: {own_test}")
+
             # 2) Verifică dacă modelul local pune o întrebare lui Gemini
             question = parse_ask_gemini(raw)
             if question:
@@ -4779,6 +4855,19 @@ class QwenWorker:
         if self.last_truncated:
             raise AgentError(f"Răspunsul {self._label(model)} a fost trunchiat (limită num_predict atinsă).")
 
+        # PR #40 (C4+G1): editare pe simbol — modelul a scris doar corpul
+        # funcției, fabrica îmbină determinist. Patch-ul SEARCH rămâne
+        # rezervă unde editarea pe simbol nu se aplică.
+        symbol_body = parse_symbol_body(raw) if previous_code else None
+        if symbol_body is not None:
+            spliced = apply_symbol_body(previous_code, rel,
+                                        symbol_body[0], symbol_body[1])
+            if spliced is not None:
+                if on_log:
+                    on_log(f"🧩 {rel}: corpul lui {symbol_body[0]} îmbinat "
+                           "determinist (semnătura și importurile păstrate).")
+                self._capture_thinking_plan(rel, attempt=attempt, on_log=on_log)
+                return spliced
         if use_patch_mode(previous_code) and not force_full:
             code = None
             patch_exc: Optional[PatchError] = None
