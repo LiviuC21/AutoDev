@@ -35,10 +35,11 @@ from model_rules import (
     rule_need_file,
 )
 from model_rules import RULE_COMPLETE_BODIES, RULE_EXTERNAL_API, RULE_HONEST_DOWNLOAD, RULE_LIBRARIAN, RULE_NEED_FACT, RULE_OWN_TESTS, RULE_PROGRESS_ONCE, RULE_PURE_LOGIC, RULE_REACHABILITY, RULE_SCHOOL, RULE_SYMBOL_BODY, RULE_THINKING_PLAN, RULE_WIRE_CAPABILITIES
-from scoala import (CODE_REPEAT_PENALTY, apply_symbol_body, context_budget_audit,
-                    expire_thinking_plan, lesson_block, micro_contract,
-                    gotcha_cards_for, parse_need_fact, parse_own_tests,
-                    parse_symbol_body, route_effort)
+from scoala import (CODE_REPEAT_PENALTY, apply_symbol_body, brake_requests,
+                    context_budget_audit, expire_thinking_plan, lesson_block,
+                    micro_contract, gotcha_cards_for, parse_need_fact,
+                    parse_own_tests, parse_symbol_body, route_effort,
+                    trim_context_sections)
 
 MAX_HISTORY_PAIRS = 8  # perechi (utilizator, Gemini) păstrate în conversație
 TRANSIENT_MARKERS = ("429", "500", "503", "unavailable", "resource_exhausted", "overloaded", "deadline")
@@ -3398,6 +3399,24 @@ def parse_need_func(raw: str) -> list[str]:
     return out[:4]
 
 
+_NEED_ANY_RE = re.compile(
+    r"^\s*(NEED_FUNC|NEED_FILE|NEED_FACT):\s*([^\n\r`]+)", re.I)
+
+
+def parse_need_requests_raw(raw: str) -> list[str]:
+    """Toate liniile de cerere din răspuns, CU duplicate (PR #41).
+
+    Frâna are nevoie de rafala întreagă ca să numere duplicatele tăiate;
+    parserele obișnuite deduplică și plafonează deja, dar în tăcere.
+    """
+    out: list[str] = []
+    for line in (raw or "").replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        match = _NEED_ANY_RE.match(line)
+        if match:
+            out.append(match.group(2).strip().strip("`'\""))
+    return [r for r in out if r]
+
+
 def recover_need_file_text(error_text: str) -> Optional[str]:
     """Recuperează cererea NEED_FILE dintr-o eroare Ollama de parsare tool call.
 
@@ -3436,7 +3455,11 @@ def recover_need_file_text(error_text: str) -> Optional[str]:
             .replace("\\n", "\n").replace("\\r", "\r").replace("\\t", "\t")
             .replace("\\'", "'").replace('\\"', '"')
             .replace("\0", "\\"))
-    if not parse_need_files(text):
+    # PR #41: rafala NEED_FUNC/NEED_FACT emisă ca tool call se recuperează
+    # la fel — cererea e legitimă, frâna o taie la duplicate + plafon,
+    # încercarea nu se arde pe o eroare de parsare Ollama.
+    if not (parse_need_files(text) or parse_need_func(text)
+            or parse_need_fact(text)):
         return None
     return text
 
@@ -4344,11 +4367,33 @@ class QwenWorker:
         # PR #40 (C3): bugetul de context verificat la fiecare apel —
         # tokeni per secțiune, plafoane, num_ctx verificat tare, ca
         # Ollama să nu taie promptul în tăcere.
+        # PR #41: bugetul se taie determinist, nu doar avertizează.
+        # System-ul se reduce la plafon; promptul își păstrează sarcina
+        # exactă întreagă la final (coada), tăierea lovește mijlocul
+        # (context/exemplu), iar avertismentul numește sacrificiul.
+        # Promptul întreg poartă context + codul curent, deci plafonul lui
+        # efectiv e fereastra rămasă (num_ctx - ieșire - system), nu
+        # plafonul sarcinii exacte; coada (sarcina + instrucțiunea finală)
+        # rămâne întreagă, mijlocul se taie.
+        prompt_cap = max(1500, num_ctx - num_predict - 2500)
+        trimmed = trim_context_sections(
+            {"system": system, "task": prompt},
+            caps={"system": 2500, "task": prompt_cap}, preserve=("task",))
+        if trimmed["sacrificed"]:
+            system = trimmed["sections"]["system"]
+            prompt = trimmed["sections"]["task"]
+            if self.on_log is not None:
+                self.on_log(
+                    "✂ Buget context: secțiunea "
+                    + ", ".join(trimmed["sacrificed"])
+                    + " tăiată la plafon — atenția muncitorului păzită.")
         audit = context_budget_audit(
             {"system": system, "task": prompt}, num_ctx, num_predict)
         self.last_context_audit = audit
         for warning in audit["warnings"]:
-            if self.on_log is not None:
+            # Avertismentul de secțiune peste plafon nu se mai repetă la
+            # fiecare apel după tăiere; rămâne doar cel de num_ctx.
+            if "num_ctx" in warning and self.on_log is not None:
                 self.on_log(warning)
         url = f"{self.base_url}/api/generate"
 
@@ -4766,28 +4811,45 @@ class QwenWorker:
                 current_feedback = (current_feedback + "\n" + note).strip()
                 continue
 
-            # 1b) Verifică dacă modelul cere o fișă bibliotecarului (PR #37)
+            # 1b) Verifică dacă modelul cere o fișă bibliotecarului (PR #37).
+            # PR #41: frâna pe rafala de cereri — duplicatele se taie,
+            # distinctele per sarcină și totalul per apel au plafon;
+            # peste plafon muncitorul scrie cod cu ce are deja.
             func_requests = parse_need_func(raw)
             if func_requests:
+                raw_requests = [r for r in parse_need_requests_raw(raw)]
+                braked = brake_requests(raw_requests, provided)
+                log = on_log or self.on_log
+                if log is not None and (braked["duplicates"] or braked["over_cap"]):
+                    log(f"📚 Frână cereri: {braked['duplicates']} duplicate "
+                        f"tăiate, {len(braked['serve'])} cereri servite"
+                        + (f", {len(braked['over_cap'])} peste plafon"
+                           if braked["over_cap"] else "") + ".")
                 answers: list[str] = []
-                for request in func_requests:
-                    if request in provided:
-                        continue
+                for request in braked["serve"]:
                     answer = on_need_func(request) if on_need_func else None
+                    provided.add(request)
                     if answer:
-                        provided.add(request)
                         answers.append(answer)
                 if answers:
                     current_feedback = (
-                        current_feedback + "\n\nBibliotecarul ți-a adus:\n"
+                        current_feedback + "\n\nThe librarian brought:\n"
                         + "\n\n".join(answers)
-                        + "\nContinuă să scrii codul; cere altă funcție dacă ai nevoie."
+                        + "\nContinue writing the code; ask for another "
+                          "function only if you truly need it."
+                    ).strip()
+                elif braked["over_cap"]:
+                    current_feedback = (
+                        current_feedback
+                        + "\nRequest limit reached for this task. Write the "
+                          "code now with what you already received."
                     ).strip()
                 else:
                     current_feedback = (
                         current_feedback
-                        + "\nBiblioteca nu are fișa cerută. Scrie codul cu harta "
-                          "compactă și semnăturile primite, sau cere altă funcție."
+                        + "\nThe library has no card for that. Write the code "
+                          "with the compact map and signatures you received, "
+                          "or ask for a different function."
                     ).strip()
                 continue
 
@@ -4796,13 +4858,16 @@ class QwenWorker:
             # fișa, cererea urcă la Gemini prin ASK_GEMINI, nu se ghicește.
             fact_requests = parse_need_fact(raw)
             if fact_requests:
+                braked = brake_requests(parse_need_requests_raw(raw), provided)
+                log = on_log or self.on_log
+                if log is not None and (braked["duplicates"] or braked["over_cap"]):
+                    log(f"📚 Frână cereri: {braked['duplicates']} duplicate "
+                        f"tăiate, {len(braked['serve'])} cereri servite.")
                 answers = []
-                for request in fact_requests:
-                    if request in provided:
-                        continue
+                for request in braked["serve"]:
                     facts = external_api_facts_for(rel, request, requirements)
+                    provided.add(request)
                     if facts:
-                        provided.add(request)
                         answers.append(facts)
                 if answers:
                     current_feedback = (

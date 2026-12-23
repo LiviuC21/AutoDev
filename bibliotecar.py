@@ -43,6 +43,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 import unicodedata
 import urllib.request
 from pathlib import Path
@@ -432,6 +433,9 @@ class Librarian:
             or (Path.home() / ".autodev" / "biblioteca-globala"))
         self._chroma_failed = False
         self.last_backend = "determinist"
+        # PR #41: starea de sănătate pentru bulina verde din interfață.
+        self._health_cache: Optional[dict] = None
+        self._health_at: float = 0.0
 
     # -- fișe pe disc ---------------------------------------------------- #
     def card_path(self, rel: str) -> Path:
@@ -588,7 +592,7 @@ class Librarian:
         return compact_map({rel: self._cards.get(rel, []) for rel in rels}, budget)
 
     # -- ChromaDB (drumul principal) ------------------------------------- #
-    def _embed(self, texts: list[str]) -> Optional[list[list[float]]]:
+    def _embed(self, texts: list[str], timeout: float = 30) -> Optional[list[list[float]]]:
         """Embeddings prin Ollama (model mic, pe GPU). None la orice eșec."""
         vectors: list[list[float]] = []
         for text in texts:
@@ -602,7 +606,7 @@ class Librarian:
                 f"{self.ollama_url}/api/embeddings", data=payload,
                 headers={"Content-Type": "application/json"})
             try:
-                with urllib.request.urlopen(request, timeout=30) as response:
+                with urllib.request.urlopen(request, timeout=timeout) as response:
                     data = json.loads(response.read().decode("utf-8", errors="replace"))
             except Exception:
                 return None
@@ -611,6 +615,41 @@ class Librarian:
                 return None
             vectors.append([float(v) for v in vector])
         return vectors
+
+    def health(self, force: bool = False, ttl: float = 60.0) -> dict:
+        """Starea reală a bibliotecarului, pentru bulina verde (PR #41).
+
+        Cerința lui Liviu (2026-12-23): „trebuia facut pe aplicatie o
+        bulina, care se face verde daca aplicatia vede chroma db, ca sa
+        fim siguri". Verde doar când ChromaDB e instalat ȘI modelul de
+        embeddings răspunde la o probă reală — nu doar import reușit.
+        Altfel gri, cu motivul scurt în română. Rezultatul se cache-uiește
+        `ttl` secunde, ca verificarea periodică să nu blocheze fluxul.
+        """
+        now = time.monotonic()
+        if (not force and self._health_cache is not None
+                and now - self._health_at < ttl):
+            return dict(self._health_cache)
+        result = {"active": False, "backend": "determinist",
+                  "reason": "", "embed_model": self.embed_model}
+        if not self.use_chroma:
+            result["reason"] = "ChromaDB dezactivat"
+        else:
+            try:
+                import chromadb  # noqa: F401
+            except Exception:
+                result["reason"] = "chromadb neinstalat"
+            else:
+                if self._chroma_collection() is None:
+                    result["reason"] = "indexul ChromaDB nu se deschide"
+                elif self._embed(["autodev health check"], timeout=5) is None:
+                    result["reason"] = "embeddings nu răspunde"
+                else:
+                    result.update(active=True, backend="chromadb", reason="")
+        self.last_backend = result["backend"]
+        self._health_cache = dict(result)
+        self._health_at = now
+        return result
 
     def _chroma_collection(self):
         """Colecția ChromaDB persistentă, creată la nevoie. None = plasă deterministă."""
