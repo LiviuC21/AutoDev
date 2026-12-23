@@ -65,8 +65,9 @@ from munca_usoara import (
     easy_help_block, emulator_smoke, name_dictionary, name_problems,
 )
 from scoala import (
-    School, extract_magic_keys, group_requirements, lesson_from_confirmed,
-    magic_keys_block, pure_logic_problems,
+    School, evidence_lines_exist, extract_magic_keys, group_requirements,
+    lesson_from_confirmed, magic_keys_block, parse_already_implemented,
+    pure_logic_problems,
 )
 
 TEXT_SUFFIXES = {
@@ -682,12 +683,17 @@ def _requirement_satisfied(rel: str, desc: str, code: str) -> tuple[bool, str]:
         return False, f"apelul {owner}.{method}(...) lipsește încă"
     low = text.lower()
     if any(k in low for k in ("magnifier", "lupă", "lupa", "search button", "buton de căutare", "ime")):
-        if re.search(r"search_button|btn_search|searchButton|IME_ACTION_SEARCH|imeOptions|ic_menu_search|ic_search", scrubbed):
+        if re.search(r"search_?button|btn_?search|searchButton|fab_?search|magnifier|IME_ACTION_SEARCH|imeOptions|ic_menu_search|ic_search|setOnEditorActionListener", scrubbed, re.I):
             return True, "declanșator explicit de căutare prezent"
         return False, "declanșatorul explicit de căutare (lupă/IME) lipsește încă"
+    # Referința de metodă (::playSong) și numele în backticks sunt
+    # semne la fel de bune ca apelul direct (fals-negative, PR #44).
     named_calls = re.findall(r"\b([a-z]\w{3,})\s*\(", text)
+    named_calls += re.findall(r"::([a-z]\w{3,})\b", text)
+    named_calls += [n for n in re.findall(r"`([a-z]\w{3,})`", text)
+                    if n not in named_calls]
     for name in named_calls:
-        if re.search(rf"\b{re.escape(name)}\s*\(", scrubbed):
+        if re.search(rf"\b{re.escape(name)}\s*\(|::{re.escape(name)}\b", scrubbed):
             return True, f"{name}(...) prezent"
     if named_calls:
         return False, f"apelurile numite în cerință ({', '.join(named_calls[:3])}) lipsesc încă"
@@ -4626,7 +4632,15 @@ class PipelineWorker(QThread):
                     f"with a real method: {p}" for p in new_cross]
             evidences: list[str] = []
             reasons: list[str] = []
+            already = getattr(self.qwen, "last_already_implemented", {}) or {}
             for req in group:
+                rid = str(req.get("id", ""))
+                proof = already.get(rid) or []
+                if proof and evidence_lines_exist(candidate, proof):
+                    # PR #44: dovada există în cod — cerința deja bună
+                    # e recunoscută, codul identic corect nu e eșec.
+                    evidences.append(f"{rid}: deja implementată, dovada verificată în cod")
+                    continue
                 ok_req, evidence = _requirement_satisfied(rel, str(req.get("desc", "")), candidate)
                 if ok_req:
                     evidences.append(f"{req.get('id')}: {evidence}")
@@ -4649,13 +4663,26 @@ class PipelineWorker(QThread):
                 f"🧩 {rel}: grupul {group_idx}/{len(groups)} — cerințele {group_ids}.", "task")
             group_done = False
             group_reasons: list[str] = []
+            # PR #44: verificare înainte de grup — cerințele deja bune
+            # în codul curent nu mai intră în sarcină (ipoteza lui
+            # Liviu, confirmată: erau salvate din trecut).
+            pre_ok = [str(r["id"]) for r in group
+                      if _requirement_satisfied(rel, str(r.get("desc", "")), code)[0]]
+            if len(pre_ok) == len(group):
+                for rid in pre_ok:
+                    self.agent_log.emit(
+                        f"✔ Cerința {rid} îndeplinită (deja în cod, verificată înainte de grup)", "ok")
+                continue
             for try_no in (1, 2):
                 self._check()
                 feedback = (
                     f"Implement ONLY these requirements in the current file: {group_ids}. "
                     "Keep everything else unchanged. Write complete working bodies (no empty "
                     "bodies, no stubs) and call the real neighbor methods named in the "
-                    "requirements.\n" + group_text
+                    "requirements. If a requirement is already implemented "
+                    "in the current file, answer ALREADY_IMPLEMENTED: R# | "
+                    "<exact existing line> instead of changing correct code.\n"
+                    + group_text
                 )
                 if group_reasons:
                     feedback += "\nPrevious try left these unmet:\n" + "\n".join(f"- {r}" for r in group_reasons)
@@ -4727,6 +4754,16 @@ class PipelineWorker(QThread):
                 unmet.extend(group_reasons or [f"{group_ids}: escaladare eșuată"])
                 continue
             if not candidate.strip() or candidate == code:
+                # PR #44: candidat identic + dovezi ALREADY_IMPLEMENTED
+                # verificate în cod = cerințe deja bune, nu eșec.
+                already = parse_already_implemented(ref_fix)
+                proven = [str(r["id"]) for r in group
+                          if evidence_lines_exist(code, already.get(str(r["id"]), []))]
+                if len(proven) == len(group):
+                    for rid in proven:
+                        self.agent_log.emit(
+                            f"✔ Cerința {rid} îndeplinită după escaladare (deja implementată, dovada verificată)", "ok")
+                    continue
                 unmet.extend(group_reasons or [f"{group_ids}: corecția Gemini nu a schimbat nimic"])
                 continue
             ok_group, evidences, reasons = _verify_group(candidate, group)
