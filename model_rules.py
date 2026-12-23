@@ -153,19 +153,13 @@ RULE_RUNTIME_SAFETY = (
 def rule_need_file(before: str) -> str:
     """Blocul NEED_FILE canonic; `before` = ce urmează după cereri (code/patch/XML)."""
     return (
-        "- If a required file or symbol is truly missing from the context, "
-        "request it BY ITS NUMBER from the project file index in the prompt, "
-        "outputting ONLY lines like:\n"
+        "- Missing file/symbol? Request BY NUMBER from the file index:\n"
         "NEED_FILE: 3\n"
-        "- You may also request a single symbol from a numbered file:\n"
         "NEED_FILE: 3:SymbolName\n"
-        "- A real relative path also works (e.g. "
-        "NEED_FILE: gradle/libs.versions.toml:libs), but the NUMBER is "
-        "preferred — never invent paths.\n"
-        "- Use at most 4 such request lines. Do NOT ask for files already "
-        f"provided. Put NEED_FILE lines FIRST, before any {before}. "
-        "Ask WHILE you write: one request, then code, then the next "
-        "request — never a burst of requests with no code between them."
+        "- A real relative path also works (e.g. gradle/libs.versions.toml:libs); never invent paths. Max 4 "
+        f"request lines, FIRST, before any {before}. Do not ask for files "
+        "already provided. Ask WHILE you write: one request, then code, "
+        "then the next — never a burst with no code between."
     )
 
 
@@ -253,31 +247,17 @@ RULE_THINKING_PLAN = (
 )
 
 RULE_LIBRARIAN = (
-    "- The factory librarian (ChromaDB) keeps a compact map of every "
-    "neighbor file: each function name and, briefly, what it does. The "
-    "map in the prompt is the table of contents — it tells you what "
-    "exists so you know what to ask for. If you do not know a function, "
-    "ASK for its card by name; guessing is forbidden, asking is free. "
-    "Output ONLY lines like:\n"
+    "- Librarian map = table of contents of neighbor functions. Unknown "
+    "function? Ask, never guess — asking is free:\n"
     "NEED_FUNC: togglePlayPause\n"
-    "- You may also ask semantically, in your own words:\n"
     "NEED_FUNC: ?how do I stop the song\n"
-    "- The librarian brings ONLY the essential card (exact signature + "
-    "what it does), never whole files. THE RHYTHM IS MANDATORY: ask "
-    "for ONE function, WRITE CODE with it, ask for the next one, "
-    "write more code, continue until you finish. Never list requests "
-    "without code between them — no request bursts, no asking for "
-    "everything up front. You ask WHILE you write, so your attention "
-    "stays on the function in front of you. After a few requests "
-    "with no code between them the factory closes requests until "
-    "you produce code or a patch. Time does not matter; attention "
-    "and correctness do. Never invent a neighbor method you could "
-    "have asked for. "
-    "- At repair time, ask for YOUR OWN function from the current file "
-    "first (NEED_FUNC: performSearch) and read what you actually wrote, "
-    "verbatim, before rewriting it from memory. The map marks "
-    "unconfirmed functions: only confirmed functions are library truth; "
-    "a provisional one may still be wrong — verify it, do not trust it."
+    "- You get ONLY the essential card (exact signature + purpose), never "
+    "whole files. THE RHYTHM IS MANDATORY: ask for ONE function, WRITE CODE, ask next, "
+    "write more. Never list requests without code between them; ask WHILE "
+    "you write. After a few requests with no code, requests close until "
+    "you produce code/patch. At repair, first ask for YOUR OWN function "
+    "(NEED_FUNC: performSearch) and read it verbatim. unconfirmed map "
+    "entries may be wrong — verify, do not trust."
 )
 
 
@@ -432,7 +412,8 @@ class ModelProfile:
         custom_txt = " (cu setările tale din panou)" if custom else ""
         return (f"🧭 Profil model {local_model_label(model)}: {think_txt}, "
                 f"temperatură {self.temp_full}/{self.temp_patch}, "
-                f"patch {self.patch_num_predict} tokeni{custom_txt}. {self.note}")
+                f"patch {self.patch_num_predict} tokeni, "
+                f"context efectiv {self.num_ctx}{custom_txt}. {self.note}")
 
     def with_overrides(self, overrides: Optional[dict]) -> "ModelProfile":
         """Profil nou cu setările utilizatorului peste profilul de bază.
@@ -477,6 +458,11 @@ class ModelProfile:
         if not changes:
             return self
         merged = replace(self, **changes)
+        # PR #47: Contextul ales de utilizator guvernează și patch-ul.
+        # Înainte, num_ctx=24576 lăsa patch_num_ctx la profil (8192),
+        # deci apelurile de patch/grupuri lucrau tot pe fereastra mică.
+        if "num_ctx" in changes and "patch_num_ctx" not in changes:
+            merged = replace(merged, patch_num_ctx=merged.num_ctx)
         # Invariant: contextul de patch nu depășește contextul complet.
         if merged.patch_num_ctx > merged.num_ctx:
             merged = replace(merged, patch_num_ctx=merged.num_ctx)

@@ -3599,6 +3599,7 @@ class PipelineWorker(QThread):
             on_log=self.console.emit,
             hybrid_enabled=settings.hybrid_fast_model,
             model_overrides=settings.model_overrides,
+            model_overrides_provider=lambda: settings.model_overrides,
         )
         # PR #34 — planurile de gândire distilate trăiesc per fișier în
         # .autodev/thinking/ (lângă contracte), ca reluarea să pornească de
@@ -4621,9 +4622,13 @@ class PipelineWorker(QThread):
             # un grup nevinovat.
             cand_cross, _ = _cross_file_call_problems(
                 self.project_dir, rel, candidate)
-            base_cross, _ = _cross_file_call_problems(
-                self.project_dir, rel, code) if code else ([], [])
-            new_cross = [p for p in cand_cross if p not in base_cross]
+            # PR #47 (dovada 23:28): metodele inventate preexistente
+            # (MusicPlayerManager.next()/play(), updateEngine() fără
+            # context, downloadSong(song)) treceau grupul pentru că nu
+            # erau NOI față de bază. Orice chemare inventată/greșită pe
+            # vecin blochează grupul — și candidatul de escaladare,
+            # verificat prin aceeași funcție.
+            new_cross = cand_cross
             if new_cross:
                 atomic_write_verified(target, code)
                 group_ids = ", ".join(str(r["id"]) for r in group)
