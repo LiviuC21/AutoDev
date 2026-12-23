@@ -57,6 +57,11 @@ COMPACT_MAP_BUDGET = 2500       # harta compactă (cuprinsul) per sarcină
 CARD_ANSWER_BUDGET = 1500       # răspunsul bibliotecarului la o cerere
 SEARCH_ANSWER_BUDGET = 1500     # rezultatele unei căutări semantice
 SEARCH_TOP_K = 3                # maxim 3 fișe aduse la o căutare
+# PR #46: prag de distanță semantică (ChromaDB, spațiu L2 pe vectori
+# normalizați: 0 = identic, ~2 = opus). Peste prag, fișa cea mai
+# apropiată NU se servește ca adevăr — „nu există fișă" e răspunsul
+# cinstit pentru un nume inventat.
+SEMANTIC_DISTANCE_MAX = 1.0
 
 # Starea unei funcții în registru (PR #38).
 STATUS_CONFIRMED = "confirmată"
@@ -872,6 +877,7 @@ class Librarian:
                     result = collection.query(
                         query_embeddings=vectors, n_results=max(1, limit))
                     metadatas = (result.get("metadatas") or [[]])[0]
+                    distances = (result.get("distances") or [[]])[0]
                     cards = [{
                         "name": str(m.get("name", "")),
                         "signature": str(m.get("signature", "")),
@@ -927,6 +933,7 @@ class Librarian:
                     result = collection.query(
                         query_embeddings=vectors, n_results=max(1, limit))
                     metadatas = (result.get("metadatas") or [[]])[0]
+                    distances = (result.get("distances") or [[]])[0]
                     cards = [{
                         "name": str(meta.get("name", "")),
                         "signature": str(meta.get("signature", "")),
@@ -935,9 +942,11 @@ class Librarian:
                         "private": False,
                         "status": STATUS_CONFIRMED,
                         "source": str(meta.get("source", "")),
-                    } for meta in metadatas
+                    } for meta, dist in zip(metadatas,
+                                            distances + [0.0] * len(metadatas))
                         if meta and meta.get("name")
-                        and meta.get("status") == STATUS_CONFIRMED]
+                        and meta.get("status") == STATUS_CONFIRMED
+                        and (dist is None or dist <= SEMANTIC_DISTANCE_MAX)]
                     if cards:
                         self.last_backend = "chromadb"
                         return cards[:limit]
@@ -948,17 +957,35 @@ class Librarian:
         self.last_backend = "determinist"
         return deterministic_search(self.all_cards(), query, limit)
 
-    def card_for(self, name: str) -> Optional[dict]:
-        """Fișa unei funcții cerute pe nume (exact, apoi semantic)."""
+    def card_for(self, name: str, owner: str = "") -> Optional[dict]:
+        """Fișa unei funcții cerute pe nume (exact, apoi semantic).
+
+        PR #46: proprietarul e respectat (două clase cu aceeași metodă
+        nu se amestecă), iar fișa provizorie nu se servește ca adevăr
+        pe nume exact — regula fișei-adevăr (PR #38) ține pe toate
+        drumurile, nu doar în indexul semantic.
+        """
         name = (name or "").strip()
         if not name:
             return None
-        for card in self.all_cards():
-            if card["name"].lower() == name.lower():
-                if card.get("status") == STATUS_REJECTED:
-                    return None  # respinsă: nu se aduce alta în locul ei
-                self.last_backend = "determinist"
-                return card
+        exact = [c for c in self.all_cards()
+                 if c["name"].lower() == name.lower()]
+        if owner:
+            owned = [c for c in exact
+                     if Path(c.get("file", "")).stem.lower() == owner.lower()]
+            if owned:
+                exact = owned
+            elif exact:
+                return None  # există, dar la alt proprietar — nu ghicim
+        for card in exact:
+            if card.get("status") == STATUS_REJECTED:
+                return None  # respinsă: nu se aduce alta în locul ei
+            if card.get("status") != STATUS_CONFIRMED:
+                continue  # provizorie: nu e adevăr de bibliotecă
+            self.last_backend = "exact"
+            return card
+        if exact:
+            return None  # doar provizorii/respinse: cinstit „nu există"
         found = self.search(name, limit=1)
         return found[0] if found else None
 
@@ -1059,7 +1086,8 @@ class Librarian:
             own = self.own_function(rel, func, budget=budget)
             if own:
                 return own
-        card = self.card_for(func_name if owner else request)
+        card = self.card_for(func_name if owner else request,
+                             owner=owner if owner else "")
         if card is None:
             return None
         return render_card_answer(card, budget)

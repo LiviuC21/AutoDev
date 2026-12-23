@@ -34,8 +34,10 @@ from model_rules import (
     profile_for,
     rule_need_file,
 )
-from model_rules import RULE_COMPLETE_BODIES, RULE_EXTERNAL_API, RULE_HONEST_DOWNLOAD, RULE_LIBRARIAN, RULE_NEED_FACT, RULE_OWN_TESTS, RULE_PROGRESS_ONCE, RULE_PURE_LOGIC, RULE_REACHABILITY, RULE_SCHOOL, RULE_SYMBOL_BODY, RULE_THINKING_PLAN, RULE_WIRE_CAPABILITIES
-from scoala import (CODE_REPEAT_PENALTY, RHYTHM_REFUSAL, RequestRhythm,
+from model_rules import RULE_COMPLETE_BODIES, RULE_EXTERNAL_API, RULE_HONEST_DOWNLOAD, RULE_ALREADY_IMPLEMENTED, RULE_LIBRARIAN, RULE_NEED_FACT, RULE_OWN_TESTS, RULE_PROGRESS_ONCE, RULE_PURE_LOGIC, RULE_REACHABILITY, RULE_SCHOOL, RULE_SYMBOL_BODY, RULE_THINKING_PLAN, RULE_WIRE_CAPABILITIES
+from scoala import (CODE_REPEAT_PENALTY, EMPTY_KIND_RO, RHYTHM_REFUSAL, RequestRhythm,
+                    canonical_request_key, classify_empty_response,
+                    parse_already_implemented,
                     apply_symbol_body, brake_requests,
                     context_budget_audit, expire_thinking_plan, lesson_block,
                     micro_contract, gotcha_cards_for, parse_need_fact,
@@ -1598,6 +1600,7 @@ Rules (mandatory):
 {RULE_RUNTIME_SAFETY}
 {RULE_THINKING_PLAN}
 {RULE_LIBRARIAN}
+{RULE_ALREADY_IMPLEMENTED}
 {RULE_SCHOOL}
 {RULE_SYMBOL_BODY}
 {RULE_NEED_FACT}
@@ -1646,6 +1649,7 @@ Rules:
 {RULE_PROGRESS_ONCE}
 {RULE_THINKING_PLAN}
 {RULE_LIBRARIAN}
+{RULE_ALREADY_IMPLEMENTED}
 {RULE_SCHOOL}
 {RULE_SYMBOL_BODY}
 {RULE_NEED_FACT}
@@ -1683,6 +1687,7 @@ Rules:
 {RULE_PATCH_EXCERPT}
 {RULE_THINKING_PLAN}
 {RULE_LIBRARIAN}
+{RULE_ALREADY_IMPLEMENTED}
 - Respect the Android spec exactly: package_name/namespace/applicationId, UI_MODE (COMPOSE vs XML are mutually exclusive), SDK and pinned versions. Never change the package name.
 - Use ONLY symbols from the FILE CONTRACT, context, peer signatures, and Android spec.
 - No explanations, no full-file rewrite."""
@@ -1783,6 +1788,7 @@ Rules (mandatory):
 {RULE_PATCH_EXCERPT}
 {RULE_THINKING_PLAN}
 {RULE_LIBRARIAN}
+{RULE_ALREADY_IMPLEMENTED}
 {RULE_SCHOOL}
 {RULE_SYMBOL_BODY}
 {RULE_NEED_FACT}
@@ -4435,7 +4441,16 @@ class QwenWorker:
                 self.on_log(
                     "✂ Buget context: secțiunea "
                     + ", ".join(trimmed["sacrificed"])
-                    + " tăiată la plafon — atenția muncitorului păzită.")
+                    + " tăiată pe blocuri întregi — regulile obligatorii "
+                      "(SEARCH exact, cereri, ritm, ALREADY_IMPLEMENTED) "
+                      "păstrate întregi.")
+            if trimmed.get("overflow") and self.on_log is not None:
+                self.on_log(
+                    "⚠ Buget context: blocurile obligatorii singure "
+                    "depășesc plafonul în secțiunea "
+                    + ", ".join(trimmed["overflow"])
+                    + " — le păstrez întregi (muncitorul fără ele "
+                      "răspunde gol); mărește contextul dacă se repetă.")
         audit = context_budget_audit(
             {"system": system, "task": prompt}, num_ctx, num_predict)
         self.last_context_audit = audit
@@ -4451,7 +4466,10 @@ class QwenWorker:
             if profile.think is None:
                 return None
             if not think_on:
-                return False
+                # gpt-oss în Ollama acceptă doar low/medium/high;
+                # false e ignorat (verificarea în trei, Claude) —
+                # „gândire oprită" înseamnă efort low real.
+                return "low" if profile.family == "gpt-oss" else False
             if profile.family == "gpt-oss" and effort:
                 # gpt-oss acceptă efortul ca string în parametrul think.
                 return effort
@@ -4462,6 +4480,9 @@ class QwenWorker:
             self.last_truncated = False
             self.last_looped = False
             self.last_empty = False
+            self.last_done_reason = ""
+            self.last_eval_count = None
+            self.last_prompt_eval_count = None
             system_text = system
             if think_on and effort:
                 system_text = f"{system}\nReasoning: {effort}"
@@ -4586,6 +4607,9 @@ class QwenWorker:
                         if on_token is not None:
                             on_token(piece)
                     if data.get("done"):
+                        self.last_done_reason = str(data.get("done_reason") or "")
+                        self.last_eval_count = data.get("eval_count")
+                        self.last_prompt_eval_count = data.get("prompt_eval_count")
                         self.last_truncated = data.get("done_reason") == "length"
                         break
             except (Cancelled, AgentError):
@@ -4647,7 +4671,8 @@ class QwenWorker:
                 # Treapta finală: gândire oprită (dacă era pornită) + buget mărit.
                 bigger = _grown_budget(num_predict)
                 if think_on:
-                    _log(f"⚠ {_failure_label()}: reîncerc cu gândirea oprită și buget "
+                    _log(f"⚠ {_failure_label()}: reîncerc cu gândire minimă "
+                         f"({'efort low — modelul nu oprește gândirea' if profile.family == 'gpt-oss' else 'oprită'}) și buget "
                          f"mărit la {bigger} tokeni (fără arderea încercării).")
                     text = _generate_once(None, False, bigger)
                 elif bigger > num_predict:
@@ -4659,6 +4684,19 @@ class QwenWorker:
                          "curent (prompt + ieșire ar depăși fereastra).")
         self.last_empty = not text.strip()
         self.last_thinking = "\n".join(self._thinking_parts)
+        if self.last_empty:
+            # Răspunsul gol clasificat după cauză (PR #43): eroare de
+            # infrastructură numită, nu „gol" generic repetat identic.
+            self.last_empty_kind = classify_empty_response(
+                text, getattr(self, "last_done_reason", ""),
+                getattr(self, "last_eval_count", None), self.last_thinking)
+            _log(f"⚠ Răspuns gol clasificat: "
+                 f"{EMPTY_KIND_RO.get(self.last_empty_kind, self.last_empty_kind)} "
+                 f"(done_reason={getattr(self, 'last_done_reason', '') or '?'}, "
+                 f"eval_count={getattr(self, 'last_eval_count', None)}, "
+                 f"prompt_eval_count={getattr(self, 'last_prompt_eval_count', None)}).")
+        else:
+            self.last_empty_kind = ""
         return text
 
     # ----- memoria gândirii distilate (PR #34) ---------------------------- #
@@ -4736,7 +4774,7 @@ class QwenWorker:
             canonical = req
             if resolved is not None:
                 canonical = f"{resolved[0]}:{resolved[1]}" if resolved[1] else resolved[0]
-            if canonical in provided:
+            if canonical in provided or canonical in ctx:
                 if canonical not in repeated:
                     repeated.append(canonical)
                 continue
@@ -4875,7 +4913,10 @@ class QwenWorker:
         folosit după eșecuri repetate de patch (bucle/trunchieri)."""
         ctx = dict(context or {})
         unavailable: set[str] = set()
-        provided: set[str] = set(ctx)  # cereri canonice deja furnizate în această încercare
+        # PR #45: contextul inițial NU numără în plafonul de cereri —
+        # cu ≥12 intrări de context, toate cererile noi cădeau peste
+        # plafon din prima rundă. `provided` = doar cereri servite.
+        provided: set[str] = set()
         current_feedback = feedback or ""
         raw = ""
         file_asks = 0
@@ -4902,7 +4943,12 @@ class QwenWorker:
         # Bucla are plafon de siguranță, nu de zgârcenie: timpul nu contează.
         # PR #41 (precizarea lui Liviu): ritmul e impus mecanic — cererile
         # se fac în timpul scrisului, nu în rafală înainte.
-        rhythm = RequestRhythm()
+        # PR #45: ritmul e per fișier, nu per apel — cerere → cod →
+        # cerere se ține minte între încercările aceluiași fișier.
+        rhythms = getattr(self, "_rhythms_by_file", None)
+        if rhythms is None:
+            rhythms = self._rhythms_by_file = {}
+        rhythm = rhythms.setdefault(rel, RequestRhythm())
         for _ in range(24):  # NEED_FILE + ASK_GEMINI + NEED_FUNC + generarea finală
             allow_need = (on_need_file is not None) and (file_asks < 4)
             allow_ask = (on_ask_gemini is not None) and (gemini_asks < 2)
@@ -5095,6 +5141,17 @@ class QwenWorker:
         if self.last_truncated:
             raise AgentError(f"Răspunsul {self._label(model)} a fost trunchiat (limită num_predict atinsă).")
 
+        # PR #44: ALREADY_IMPLEMENTED cu dovezi, fără cod nou = codul
+        # curent rămâne; grupul verifică liniile-dovadă în cod.
+        self.last_already_implemented = parse_already_implemented(raw)
+        if (self.last_already_implemented and previous_code
+                and "<<<<<<< SEARCH" not in raw and "```" not in raw):
+            log = on_log or self.on_log
+            if log is not None:
+                log(f"✔ {rel}: muncitorul declară cerințe deja "
+                    "implementate, cu linii-dovadă — verific dovezile, "
+                    "nu cer schimbarea codului bun.")
+            return previous_code
         # PR #40 (C4+G1): editare pe simbol — modelul a scris doar corpul
         # funcției, fabrica îmbină determinist. Patch-ul SEARCH rămâne
         # rezervă unde editarea pe simbol nu se aplică.
@@ -5164,8 +5221,16 @@ class QwenWorker:
         else:
             code = extract_code(raw, rel=rel)
         if not code.strip():
-            raise AgentError(f"{self._label(model)} a returnat un răspuns gol.")
+            kind = classify_empty_response(raw)
+            raise AgentError(
+                f"{self._label(model)} a returnat un răspuns gol "
+                f"({EMPTY_KIND_RO.get(kind, kind)}).")
+        self.last_already_implemented = parse_already_implemented(raw)
         if previous_code and sanitize_code_output(code, rel) == sanitize_code_output(previous_code, rel):
+            if self.last_already_implemented:
+                # PR #44: cod identic corect + dovezi = cerință deja
+                # bună, nu eșec. Verificarea dovezilor e în grup.
+                return previous_code
             raise IdenticalCodeError(
                 f"{self._label(model)} a produs cod identic cu versiunea anterioară pentru `{rel}`."
             )
@@ -5187,7 +5252,10 @@ class QwenWorker:
         """Generare schelet compilat (Apelul 0) pentru fișiere mari: semnături + placeholder-e valide."""
         ctx = dict(context or {})
         unavailable: set[str] = set()
-        provided: set[str] = set(ctx)  # cereri canonice deja furnizate în această încercare
+        # PR #45: contextul inițial NU numără în plafonul de cereri —
+        # cu ≥12 intrări de context, toate cererile noi cădeau peste
+        # plafon din prima rundă. `provided` = doar cereri servite.
+        provided: set[str] = set()
         current_feedback = ""
         raw = ""
         file_asks = 0

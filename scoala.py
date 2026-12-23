@@ -236,55 +236,154 @@ _TRIM_PRIORITY = ("example", "skeleton", "dictionary", "map", "context",
                   "feedback", "contract", "rules", "system")
 
 
-def _trim_text_to_tokens(text: str, cap_tokens: int) -> str:
-    """Taie textul la plafon păstrând începutul și sfârșitul (coada = sarcina)."""
+#: Blocuri obligatorii în system (PR #43): formatul de ieșire și
+#: protocolul de cereri nu se taie niciodată — tăierea din mijloc le
+#: ștergea 100% (verificarea în trei, 2026-12-23) și muncitorul
+#: răspundea gol, fără ieșire validă.
+_MANDATORY_MARKERS = ("NEED_FUNC", "NEED_FILE", "NEED_FACT", "SEARCH",
+                      "ALREADY_IMPLEMENTED", "RHYTHM IS MANDATORY",
+                      "ask WHILE you write", "one request, then code")
+
+
+def _split_blocks(text: str) -> list[str]:
+    """Blocuri întregi: paragrafe separate de linie goală; liniile
+    unei liste rămân cu blocul lor."""
+    blocks: list[str] = []
+    current: list[str] = []
+    for line in (text or "").splitlines():
+        if not line.strip() and current:
+            blocks.append("\n".join(current))
+            current = []
+        elif line.strip() or current:
+            current.append(line)
+    if current:
+        blocks.append("\n".join(current))
+    return blocks
+
+
+def _is_mandatory_block(block: str) -> bool:
+    return any(marker in block for marker in _MANDATORY_MARKERS)
+
+
+def _trim_text_to_tokens(text: str, cap_tokens: int,
+                         mandatory: bool = False) -> tuple[str, bool]:
+    """Taie la plafon pe blocuri întregi. Întoarce (text, depășire).
+
+    Blocurile obligatorii (format SEARCH, cereri, ritm,
+    ALREADY_IMPLEMENTED) rămân întregi chiar peste plafon — depășirea
+    se raportează, nu se taie tăcut. Restul cade bloc cu bloc, de la
+    coadă spre cap, până încape. Capul și coada sarcinii se păstrează.
+    """
     limit = max(0, cap_tokens) * 3
     if len(text or "") <= limit:
-        return text or ""
-    if limit <= 0:
-        return ""
-    marker = "\n[... trimmed by the context budget ...]\n"
-    keep = max(0, limit - len(marker))
-    head = keep * 2 // 3
-    tail = keep - head
-    return (text[:head] + marker + (text[-tail:] if tail else ""))[:limit]
+        return text or "", False
+    blocks = _split_blocks(text)
+    if not blocks:
+        return "", False
+    if len(blocks) == 1 and len(blocks[0]) > limit:
+        if mandatory and _is_mandatory_block(blocks[0]):
+            return blocks[0], True
+        marker = "\n[... trimmed by the context budget ...]\n"
+        keep = max(0, limit - len(marker))
+        head = keep * 2 // 3
+        return (blocks[0][:head] + marker
+                + blocks[0][-(keep - head):])[:limit], False
+    if mandatory:
+        keep = [b for b in blocks if _is_mandatory_block(b)]
+        optional = [b for b in blocks if not _is_mandatory_block(b)]
+        # Capul (identitatea sarcinii) rămâne; opționalele intră doar
+        # cât încap după obligatorii.
+        head = blocks[0] if blocks[0] not in keep else ""
+        chosen = ([head] if head else []) + keep
+        size = len("\n\n".join(chosen))
+        for block in optional:
+            if block == head:
+                continue
+            if size + len(block) + 2 <= limit:
+                chosen.append(block)
+                size += len(block) + 2
+        # Ordinea originală se păstrează (prefix stabil).
+        chosen_set = set(id(b) for b in chosen)
+        out = "\n\n".join(b for b in blocks if id(b) in chosen_set)
+        return out, len(out) > limit
+    # Sarcina: capul (cerințe+contract+hartă) și coada (instrucțiunea
+    # exactă) rămân; mijlocul poartă tăierea, bloc cu bloc.
+    marker = "[... trimmed by the context budget: middle context omitted ...]"
+    head_budget = limit * 2 // 5
+    tail_budget = limit - head_budget - len(marker) - 4
+    head_blocks: list[str] = []
+    size = 0
+    for block in blocks:
+        if size + len(block) + 2 > head_budget:
+            if not head_blocks and head_budget > 0:
+                head_blocks.append(block[:head_budget])
+            break
+        head_blocks.append(block)
+        size += len(block) + 2
+    tail_blocks: list[str] = []
+    size = 0
+    for block in reversed(blocks[len(head_blocks):]):
+        if size + len(block) + 2 > tail_budget:
+            if not tail_blocks and tail_budget > 0:
+                tail_blocks.insert(0, block[-tail_budget:])
+            break
+        tail_blocks.insert(0, block)
+        size += len(block) + 2
+    if not tail_blocks and blocks:
+        tail_blocks = [blocks[-1][-max(0, tail_budget):]]
+    out = "\n\n".join(head_blocks + [marker] + tail_blocks)
+    return out, len(out) > limit
 
 
 def trim_context_sections(sections: dict[str, str],
                           caps: Optional[dict[str, int]] = None,
                           preserve: tuple[str, ...] = ("task",)) -> dict:
-    """Reduce secțiunile la plafoane înainte de apel (PR #41).
+    """Reduce secțiunile la plafoane pe blocuri întregi (PR #43).
 
-    Înainte bugetul doar avertiza la fiecare apel (system ~3784 peste
-    2500, task ~6344 peste 1500, jurnalul WizMusic 2026-12-23). Acum
-    tăierea e deterministă: secțiunile opționale se scurtează întâi
-    (exemplu, schelet, dicționar, hartă), sarcina exactă (`task`) se
-    păstrează întreagă la final. `sacrificed` numește ce s-a tăiat, ca
-    avertismentul să rămână doar când s-a sacrificat ceva numit.
+    Înainte (PR #41) tăierea păstra începutul și sfârșitul textului:
+    mijlocul system-ului cădea, inclusiv regula bibliotecarului și
+    SEARCH exact (măsurat 100%), iar muncitorul răspundea gol. Acum:
+    blocurile obligatorii nu se taie niciodată, ajutorul opțional
+    cade întâi, sarcina își păstrează capul și coada, iar dacă
+    obligatoriile singure depășesc plafonul, `overflow` o spune tare
+    în jurnal în loc de tăiere tăcută.
     """
     caps = dict(SECTION_CAPS if caps is None else caps)
     out = dict(sections or {})
     sacrificed: list[str] = []
+    overflow: list[str] = []
     for name in _TRIM_PRIORITY + tuple(out):
         if name not in out:
             continue
         cap = caps.get(name)
-        if cap is None:
+        if cap is None or estimate_tokens(out[name]) <= cap:
             continue
-        if estimate_tokens(out[name]) > cap:
-            if name in preserve:
-                # Sarcina exactă stă la final: coada rămâne întreagă,
-                # mijlocul (context/exemplu) poartă tăierea.
-                limit = cap * 3
-                marker = "\n[... trimmed by the context budget ...]\n"
-                tail = out[name][-(limit - len(marker)):]
-                out[name] = (marker + tail)[:limit]
-            else:
-                out[name] = _trim_text_to_tokens(out[name], cap)
-            sacrificed.append(name)
+        trimmed, over = _trim_text_to_tokens(
+            out[name], cap, mandatory=name in ("system", "rules"))
+        out[name] = trimmed
+        sacrificed.append(name)
+        if over:
+            overflow.append(name)
     per_section = {n: estimate_tokens(t) for n, t in out.items()}
     return {"sections": out, "per_section": per_section,
-            "total": sum(per_section.values()), "sacrificed": sacrificed}
+            "total": sum(per_section.values()), "sacrificed": sacrificed,
+            "overflow": overflow}
+
+
+def canonical_request_key(request: str) -> str:
+    """Cheia canonică a unei cereri (PR #45).
+
+    `togglePlayPause` și `MusicPlayerManager.togglePlayPause` sunt
+    aceeași cerere; căile de fișier își păstrează forma întreagă.
+    """
+    req = " ".join(str(request or "").strip().split())
+    low = req.lower()
+    if "/" in req or "\\" in req or re.search(r"\.[a-z0-9]{1,5}(:|$)", low):
+        return low
+    leaf = req.rsplit(".", 1)[-1].strip()
+    if re.fullmatch(r"[A-Za-z_]\w*", leaf):
+        return leaf.lower()
+    return low
 
 
 #: Plafoane de cereri (PR #41): distincte per sarcină + totale per apel.
@@ -303,7 +402,7 @@ def brake_requests(requests: list[str], already_served: set[str],
     per sarcină și totalul per apel au plafon. Ce trece de plafon nu
     se servește: modelul scrie cod cu ce are deja.
     """
-    served_before = {str(r).strip().lower() for r in (already_served or set())}
+    served_before = {canonical_request_key(r) for r in (already_served or set())}
     seen: set[str] = set()
     to_serve: list[str] = []
     duplicates = 0
@@ -313,7 +412,7 @@ def brake_requests(requests: list[str], already_served: set[str],
         req = str(raw or "").strip()
         if not req:
             continue
-        key = req.lower()
+        key = canonical_request_key(req)
         if key in seen or key in served_before:
             duplicates += 1
             continue
@@ -325,6 +424,66 @@ def brake_requests(requests: list[str], already_served: set[str],
         distinct_so_far += 1
     return {"serve": to_serve, "duplicates": duplicates,
             "over_cap": over_cap}
+
+
+def classify_empty_response(text: str, done_reason: str = "",
+                            eval_count: Optional[int] = None,
+                            thinking: str = "") -> str:
+    """Clasificarea răspunsului gol (PR #43, consens Gemini+Claude).
+
+    Golul nu e o singură eroare: 0 tokeni generați (context/stop),
+    gândire fără conținut final (buget/instrucțiuni), text fără bloc
+    valid (parser) sau bloc valid respins de verificator se repară
+    diferit și se jurnalizează diferit.
+    """
+    if (text or "").strip():
+        return "text_without_valid_block"
+    if eval_count == 0:
+        return "zero_tokens"
+    if (thinking or "").strip():
+        return "thinking_without_content"
+    if done_reason == "length":
+        return "budget_exhausted"
+    return "empty_stop"
+
+
+EMPTY_KIND_RO = {
+    "zero_tokens": "0 tokeni generați (context plin sau stop prematur)",
+    "thinking_without_content": "gândire fără conținut final (bugetul/instrucțiunile au lăsat muncitorul fără ieșire validă)",
+    "budget_exhausted": "buget epuizat înainte de cod",
+    "empty_stop": "oprire goală fără cauză numită de Ollama",
+    "text_without_valid_block": "text generat fără bloc valid (parser)",
+}
+
+
+_ALREADY_RE = re.compile(
+    r"^\s*ALREADY_IMPLEMENTED\s*:\s*(R\d+)\s*(?:\|\s*(.+))?$",
+    re.I | re.M)
+
+
+def parse_already_implemented(raw: str) -> dict[str, list[str]]:
+    """`ALREADY_IMPLEMENTED: R1 | linia-dovadă exactă` (PR #44).
+
+    Ieșirea validă pentru cerința deja bună: muncitorul nu mai e
+    silit să schimbe cod corect ca să fie crezut; dovada e linia
+    existentă, verificată determinist în cod.
+    """
+    out: dict[str, list[str]] = {}
+    for match in _ALREADY_RE.finditer(raw or ""):
+        rid = match.group(1).upper()
+        evidence = (match.group(2) or "").strip().strip("`")
+        out.setdefault(rid, [])
+        if evidence and evidence not in out[rid]:
+            out[rid].append(evidence)
+    return out
+
+
+def evidence_lines_exist(code: str, evidence: list[str]) -> bool:
+    """Liniile-dovadă există cu adevărat în cod (normalizat pe spații)."""
+    if not evidence:
+        return False
+    haystack = " ".join((code or "").split())
+    return all(" ".join(str(e).split()) in haystack for e in evidence if str(e).strip())
 
 
 #: Ritm cerere–cod (PR #41, precizarea lui Liviu 2026-12-23 14:21):

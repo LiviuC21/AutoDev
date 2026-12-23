@@ -281,6 +281,16 @@ RULE_LIBRARIAN = (
 )
 
 
+RULE_ALREADY_IMPLEMENTED = (
+    "- If a numbered requirement is ALREADY implemented in the current "
+    "file, do NOT change correct code just to prove it. Answer ONLY "
+    "with one line per such requirement, quoting the exact existing "
+    "line as evidence:\n"
+    "ALREADY_IMPLEMENTED: R1 | <exact existing line from the file>\n"
+    "- The factory verifies the evidence line really exists. Use this "
+    "only when the requirement truly is done; otherwise write the code."
+)
+
 RULE_SCHOOL = (
     "- You have a school: short lessons per language and your own notes "
     "of what already worked. When a school lesson or your notes are in "
@@ -336,6 +346,7 @@ FACTORY_RULES: dict[str, str] = {
     "reachability": RULE_REACHABILITY,
     "external_api": RULE_EXTERNAL_API,
     "librarian": RULE_LIBRARIAN,
+    "already_implemented": RULE_ALREADY_IMPLEMENTED,
     "school": RULE_SCHOOL,
     "symbol_body": RULE_SYMBOL_BODY,
     "need_fact": RULE_NEED_FACT,
