@@ -1403,13 +1403,18 @@ def _cross_file_call_problems(project_dir: str, rel: str,
         return [], []
     peers: dict[str, dict] = {}  # cheie: nume clasă/modul, minuscule
     peer_types: dict[str, dict] = {}  # PR #33: nume tip (minuscule) -> {kind, rel, display}
-    # Metode definite oriunde în proiect (inclusiv extensii Kotlin din
-    # fișierul candidat: `fun Vecin.metodă(...)`) nu se semnalează.
+    # Extensii Kotlin reale (`fun Vecin.metodă(...)`) nu se semnalează.
+    # PR #41 (precizare): scutirea veche „definit oriunde în proiect"
+    # masca metode inventate pe singletoni — `MusicPlayerManager.play()`
+    # trecea pentru că un `play` exista în altă clasă. Doar extensia
+    # pe receptor scutește acum.
     global_defined: set[str] = set()
     for sig in _extract_signatures(rel, code):
         ext = re.search(r"\bfun\s+(?:[\w<>]+\.)(\w+)\s*\(", sig)
         if ext:
             global_defined.add(ext.group(1))
+    for ext in re.finditer(r"\bfun\s+(?:[\w<>]+\.)(\w+)\s*\(", code):
+        global_defined.add(ext.group(1))
     for peer_rel in list_project_files(project_dir, limit=300):
         if peer_rel == rel or Path(peer_rel).suffix.lower() not in (
                 ".kt", ".java", ".py", ".js", ".ts", ".cpp", ".cc", ".cxx", ".h", ".hpp"):
@@ -1421,8 +1426,8 @@ def _cross_file_call_problems(project_dir: str, rel: str,
             text = path.read_text(encoding="utf-8", errors="replace")
         except (OSError, ValueError):
             continue
-        defined = _defined_symbol_names(peer_rel, text)
-        global_defined |= defined
+        for ext in re.finditer(r"\bfun\s+(?:[\w<>]+\.)(\w+)\s*\(", text):
+            global_defined.add(ext.group(1))
         for decl in _type_declarations(peer_rel, text):
             peer_types.setdefault(decl["name"].lower(),
                                   {"kind": decl["kind"], "rel": peer_rel,
@@ -4601,6 +4606,24 @@ class PipelineWorker(QThread):
                 atomic_write_verified(target, code)
                 return False, [], [f"Sintaxă invalidă după patch: {result.as_log(800)}"]
             changed = sanitize_code_output(candidate, rel) != sanitize_code_output(code, rel)
+            # PR #41 (precizare, jurnalul 2026-12-23 14:18): plasa între
+            # fișiere rulează ÎN verificarea de grup, nu doar după toate
+            # grupurile — altfel R1 se bifa „patch aplicat, sintaxă OK"
+            # cu MusicPlayerManager.play()/next() inventate, iar fișa
+            # se confirma în bibliotecă. Doar problemele NOI față de
+            # baza grupului blochează; cele preexistente nu pedepsesc
+            # un grup nevinovat.
+            cand_cross, _ = _cross_file_call_problems(
+                self.project_dir, rel, candidate)
+            base_cross, _ = _cross_file_call_problems(
+                self.project_dir, rel, code) if code else ([], [])
+            new_cross = [p for p in cand_cross if p not in base_cross]
+            if new_cross:
+                atomic_write_verified(target, code)
+                group_ids = ", ".join(str(r["id"]) for r in group)
+                return False, [], [
+                    f"{group_ids}: invented cross-file call — fix it "
+                    f"with a real method: {p}" for p in new_cross]
             evidences: list[str] = []
             reasons: list[str] = []
             for req in group:
@@ -6818,6 +6841,8 @@ class SettingsDialog(QDialog):
 # Fereastra principală
 # --------------------------------------------------------------------------- #
 class MainWindow(QMainWindow):
+    chroma_health_ready = pyqtSignal(dict)  # PR #41: bulina ChromaDB
+
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("AutoDev Studio")
@@ -6853,7 +6878,9 @@ class MainWindow(QMainWindow):
         self._last_run_ok: Optional[bool] = None
         self._last_run_summary = ""
         self._build_ui()
+        self.chroma_health_ready.connect(self._on_chroma_health)
         self._restore()
+        self._check_chroma_health()  # PR #41: bulina + jurnal la pornire
         # PR #20: serverul API pornește automat la fiecare lansare, fără
         # bifare manuală. Debifarea îl oprește doar pentru sesiunea curentă.
         self._start_api_at_launch()
@@ -6976,6 +7003,15 @@ class MainWindow(QMainWindow):
             "grafică doar dacă există VRAM liber ȘI bifa e pusă de tine. "
             "Fără bifă, totul rămâne pe RAM/CPU.")
         bar2.addWidget(self.vram_check)
+        # PR #41 (cerința lui Liviu): bulina ChromaDB — verde doar când
+        # aplicația vede ChromaDB și embeddings răspunde, gri cu motivul
+        # când bibliotecarul merge pe plasa deterministă.
+        self.chroma_label = QLabel("● ChromaDB")
+        self.chroma_label.setToolTip("Se verifică bibliotecarul ChromaDB…")
+        self.chroma_label.setStyleSheet("color: #9aa7b8; font-weight: bold;")
+        self._chroma_health: dict = {"active": False, "backend": "determinist",
+                                     "reason": "neverificat încă"}
+        bar2.addWidget(self.chroma_label)
         bar2.addStretch(1)
         bar2.addWidget(self.temp_label)
         root.addLayout(bar2)
@@ -7679,6 +7715,9 @@ class MainWindow(QMainWindow):
 
     def _tick_api_status(self) -> None:
         """Tick la 2 s: butonul Continuă + statusul serverului rămân proaspete."""
+        self._chroma_tick = getattr(self, "_chroma_tick", 0) + 1
+        if self._chroma_tick % 30 == 0:  # ~60 s: bulina rămâne adevărată
+            self._check_chroma_health()
         self._update_resume_button()
         self._maybe_consume_queued_resume()
         self._sync_api_health()
@@ -7874,6 +7913,42 @@ class MainWindow(QMainWindow):
             self._on_console(f"✘ Repornirea API a eșuat ({reason}). Reîncerc peste 30 s.")
         self._refresh_api_tooltip()
 
+    # ----- bulina ChromaDB (PR #41) --------------------------------------- #
+    def _check_chroma_health(self) -> None:
+        """Verifică bibliotecarul în fundal; bulina nu blochează interfața."""
+        project_dir = self.dir_edit.text().strip() or str(Path.home())
+
+        def probe() -> None:
+            try:
+                health = Librarian(project_dir).health(force=True)
+            except Exception as exc:  # noqa: BLE001
+                health = {"active": False, "backend": "determinist",
+                          "reason": f"verificare eșuată: {exc}"}
+            self.chroma_health_ready.emit(health)
+
+        threading.Thread(target=probe, daemon=True).start()
+
+    def _on_chroma_health(self, health: dict) -> None:
+        """Bulina verde/gri + jurnal la schimbare + status pentru telefon."""
+        previous = getattr(self, "_chroma_health", {}) or {}
+        self._chroma_health = dict(health or {})
+        active = bool(self._chroma_health.get("active"))
+        reason = str(self._chroma_health.get("reason") or "")
+        if getattr(self, "chroma_label", None) is not None:
+            self.chroma_label.setStyleSheet(
+                "color: #3fb950; font-weight: bold;" if active
+                else "color: #9aa7b8; font-weight: bold;")
+            self.chroma_label.setToolTip(
+                "Bibliotecar activ: ChromaDB + embeddings răspunde."
+                if active else
+                f"Bibliotecar pe plasa deterministă: {reason or 'ChromaDB inactiv'}.")
+        if previous.get("active") != active or not previous:
+            self._on_console(
+                "📚 Bibliotecar: ChromaDB activ (embeddings răspunde)."
+                if active else
+                f"📚 Bibliotecar: plasă deterministă ({reason or 'ChromaDB inactiv'}).")
+        self._sync_api_status()
+
     def _sync_api_status(self) -> None:
         project_dir = self.dir_edit.text().strip()
         state = load_state(project_dir)
@@ -7908,6 +7983,9 @@ class MainWindow(QMainWindow):
             build_ok=live.get("build_ok"),
             build_summary=live.get("build_summary", ""),
             repair_round=live.get("repair_round", 0),
+            chroma_active=bool((getattr(self, "_chroma_health", {}) or {}).get("active")),
+            chroma_backend=str((getattr(self, "_chroma_health", {}) or {}).get("backend", "determinist")),
+            chroma_reason=str((getattr(self, "_chroma_health", {}) or {}).get("reason", "")),
             pending_feedback=(self._remote_feedback_queue.qsize()
                               if getattr(self, "_remote_feedback_queue", None) is not None else 0),
         )

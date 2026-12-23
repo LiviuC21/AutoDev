@@ -222,7 +222,154 @@ def context_budget_audit(sections: dict[str, str], num_ctx: int,
             f"⚠ Buget context: prompt ~{total} + ieșire {num_predict} "
             f"depășesc num_ctx={num_ctx} — Ollama ar tăia promptul în "
             "tăcere; mărește contextul sau scurtează secțiunile.")
+
     return {"per_section": per_section, "total": total, "warnings": warnings}
+
+
+# --------------------------------------------------------------------------- #
+# PR #41: bugetul tăiat determinist + frâna pe cereri
+# --------------------------------------------------------------------------- #
+
+#: Ordinea sacrificiului la tăiere: ajutorul opțional pleacă întâi,
+#: sarcina exactă nu pleacă niciodată.
+_TRIM_PRIORITY = ("example", "skeleton", "dictionary", "map", "context",
+                  "feedback", "contract", "rules", "system")
+
+
+def _trim_text_to_tokens(text: str, cap_tokens: int) -> str:
+    """Taie textul la plafon păstrând începutul și sfârșitul (coada = sarcina)."""
+    limit = max(0, cap_tokens) * 3
+    if len(text or "") <= limit:
+        return text or ""
+    if limit <= 0:
+        return ""
+    marker = "\n[... trimmed by the context budget ...]\n"
+    keep = max(0, limit - len(marker))
+    head = keep * 2 // 3
+    tail = keep - head
+    return (text[:head] + marker + (text[-tail:] if tail else ""))[:limit]
+
+
+def trim_context_sections(sections: dict[str, str],
+                          caps: Optional[dict[str, int]] = None,
+                          preserve: tuple[str, ...] = ("task",)) -> dict:
+    """Reduce secțiunile la plafoane înainte de apel (PR #41).
+
+    Înainte bugetul doar avertiza la fiecare apel (system ~3784 peste
+    2500, task ~6344 peste 1500, jurnalul WizMusic 2026-12-23). Acum
+    tăierea e deterministă: secțiunile opționale se scurtează întâi
+    (exemplu, schelet, dicționar, hartă), sarcina exactă (`task`) se
+    păstrează întreagă la final. `sacrificed` numește ce s-a tăiat, ca
+    avertismentul să rămână doar când s-a sacrificat ceva numit.
+    """
+    caps = dict(SECTION_CAPS if caps is None else caps)
+    out = dict(sections or {})
+    sacrificed: list[str] = []
+    for name in _TRIM_PRIORITY + tuple(out):
+        if name not in out:
+            continue
+        cap = caps.get(name)
+        if cap is None:
+            continue
+        if estimate_tokens(out[name]) > cap:
+            if name in preserve:
+                # Sarcina exactă stă la final: coada rămâne întreagă,
+                # mijlocul (context/exemplu) poartă tăierea.
+                limit = cap * 3
+                marker = "\n[... trimmed by the context budget ...]\n"
+                tail = out[name][-(limit - len(marker)):]
+                out[name] = (marker + tail)[:limit]
+            else:
+                out[name] = _trim_text_to_tokens(out[name], cap)
+            sacrificed.append(name)
+    per_section = {n: estimate_tokens(t) for n, t in out.items()}
+    return {"sections": out, "per_section": per_section,
+            "total": sum(per_section.values()), "sacrificed": sacrificed}
+
+
+#: Plafoane de cereri (PR #41): distincte per sarcină + totale per apel.
+MAX_DISTINCT_REQUESTS = 12
+MAX_REQUESTS_PER_CALL = 6
+
+
+def brake_requests(requests: list[str], already_served: set[str],
+                   distinct_cap: int = MAX_DISTINCT_REQUESTS,
+                   per_call_cap: int = MAX_REQUESTS_PER_CALL) -> dict:
+    """Frâna pe rafala de cereri NEED_FUNC/NEED_FILE/NEED_FACT (PR #41).
+
+    Cazul real (WizMusic, 2026-12-23): aceeași funcție cerută de zeci
+    de ori într-un răspuns, până la buclă. Duplicatele se taie
+    determinist, cererile deja servite nu se mai servesc, distinctele
+    per sarcină și totalul per apel au plafon. Ce trece de plafon nu
+    se servește: modelul scrie cod cu ce are deja.
+    """
+    served_before = {str(r).strip().lower() for r in (already_served or set())}
+    seen: set[str] = set()
+    to_serve: list[str] = []
+    duplicates = 0
+    over_cap: list[str] = []
+    distinct_so_far = len(served_before)
+    for raw in requests or []:
+        req = str(raw or "").strip()
+        if not req:
+            continue
+        key = req.lower()
+        if key in seen or key in served_before:
+            duplicates += 1
+            continue
+        seen.add(key)
+        if len(to_serve) >= per_call_cap or distinct_so_far >= distinct_cap:
+            over_cap.append(req)
+            continue
+        to_serve.append(req)
+        distinct_so_far += 1
+    return {"serve": to_serve, "duplicates": duplicates,
+            "over_cap": over_cap}
+
+
+#: Ritm cerere–cod (PR #41, precizarea lui Liviu 2026-12-23 14:21):
+#: „era vorba sa ceara acele fisere in timp ce scrie cod ca sa fie mai
+#: atent" — cere o funcție, scrie cod, cere alta. Plafonul e de runde
+#: de cereri fără cod între ele; peste el cererile se închid până la
+#: primul cod/patch.
+MAX_REQUEST_ROUNDS_WITHOUT_CODE = 3
+
+RHYTHM_REFUSAL = (
+    "Request rhythm: you asked several times without writing code "
+    "between requests. Requests are closed now. Write the code or "
+    "patch first with what you already received, then ask for the "
+    "next function while you write.")
+
+
+class RequestRhythm:
+    """Frâna de ritm: cerere → cod → cerere, impusă mecanic.
+
+    `ask()` întoarce True dacă runda de cereri se servește; după
+    plafonul de runde fără cod întoarce False (refuz, cu mesajul
+    RHYTHM_REFUSAL pentru model). `wrote_code()` resetează ritmul și
+    întoarce câte cereri au fost servite înainte de cod, pentru
+    jurnalul „ritm respectat".
+    """
+
+    def __init__(self, cap: int = MAX_REQUEST_ROUNDS_WITHOUT_CODE):
+        self.cap = cap
+        self.rounds_without_code = 0
+        self.served_without_code = 0
+        self.refusals = 0
+
+    def ask(self, served: int = 1) -> bool:
+        if self.rounds_without_code >= self.cap:
+            self.refusals += 1
+            return False
+        self.rounds_without_code += 1
+        self.served_without_code += max(0, served)
+        return True
+
+    def wrote_code(self) -> int:
+        served = self.served_without_code
+        self.rounds_without_code = 0
+        self.served_without_code = 0
+        return served
 
 
 # --------------------------------------------------------------------------- #

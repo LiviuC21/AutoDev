@@ -35,10 +35,12 @@ from model_rules import (
     rule_need_file,
 )
 from model_rules import RULE_COMPLETE_BODIES, RULE_EXTERNAL_API, RULE_HONEST_DOWNLOAD, RULE_LIBRARIAN, RULE_NEED_FACT, RULE_OWN_TESTS, RULE_PROGRESS_ONCE, RULE_PURE_LOGIC, RULE_REACHABILITY, RULE_SCHOOL, RULE_SYMBOL_BODY, RULE_THINKING_PLAN, RULE_WIRE_CAPABILITIES
-from scoala import (CODE_REPEAT_PENALTY, apply_symbol_body, context_budget_audit,
-                    expire_thinking_plan, lesson_block, micro_contract,
-                    gotcha_cards_for, parse_need_fact, parse_own_tests,
-                    parse_symbol_body, route_effort)
+from scoala import (CODE_REPEAT_PENALTY, RHYTHM_REFUSAL, RequestRhythm,
+                    apply_symbol_body, brake_requests,
+                    context_budget_audit, expire_thinking_plan, lesson_block,
+                    micro_contract, gotcha_cards_for, parse_need_fact,
+                    parse_own_tests, parse_symbol_body, route_effort,
+                    trim_context_sections)
 
 MAX_HISTORY_PAIRS = 8  # perechi (utilizator, Gemini) păstrate în conversație
 TRANSIENT_MARKERS = ("429", "500", "503", "unavailable", "resource_exhausted", "overloaded", "deadline")
@@ -3398,6 +3400,72 @@ def parse_need_func(raw: str) -> list[str]:
     return out[:4]
 
 
+_NEED_ANY_RE = re.compile(
+    r"^\s*(NEED_FUNC|NEED_FILE|NEED_FACT):\s*([^\n\r`]+)", re.I)
+
+
+def parse_need_requests_typed(raw: str) -> list[tuple[str, str]]:
+    """Liniile de cerere (tip, valoare), CU duplicate (PR #41).
+
+    Frâna are nevoie de rafala întreagă ca să numere duplicatele tăiate;
+    parserele obișnuite deduplică și plafonează deja, dar în tăcere.
+    Tipul contează: rafala NEED_FILE pentru simboluri (jurnalul
+    2026-12-23 14:18) se frânează și se redirecționează separat.
+    """
+    out: list[tuple[str, str]] = []
+    for line in (raw or "").replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        match = _NEED_ANY_RE.match(line)
+        if match:
+            value = match.group(2).strip().strip("`'\"")
+            if value:
+                out.append((match.group(1).upper(), value))
+    return out
+
+
+def parse_need_requests_raw(raw: str) -> list[str]:
+    """Toate valorile cererilor din răspuns, CU duplicate (PR #41)."""
+    return [value for _kind, value in parse_need_requests_typed(raw)]
+
+
+_CODE_SUFFIXES = (".kt", ".kts", ".java", ".py", ".js", ".ts", ".cpp",
+                  ".cc", ".cxx", ".h", ".hpp", ".cs", ".go", ".rs")
+
+
+def classify_need_file_request(request: str,
+                               index_paths: list[str]) -> dict:
+    """NEED_FILE: fișier adevărat sau simbol deghizat în fișier? (PR #41)
+
+    Cazul real (WizMusic, 2026-12-23 14:18): `NEED_FILE: 11:binding`,
+    `11:binding.miniPlayPause`, `11:setupMiniPlayer`, `11:MainActivity`
+    — zeci de linii pentru funcții, câmpuri binding și clase, în loc de
+    cod. Un simbol nu se servește ca fișier: se redirecționează la
+    NEED_FUNC (fișa funcției) sau se spune o dată că nu e în hartă.
+    Secțiunile din fișiere ne-cod (`libs.versions.toml:libs`) rămân
+    cereri de fișier legitime.
+    Întoarce {kind: file|symbol|unknown, resolved, symbol}.
+    """
+    raw = (request or "").strip().replace("\\", "/").strip("`'\"")
+    resolved = resolve_need_request(raw, index_paths)
+    if resolved is not None:
+        rel, symbol = resolved
+        # Simbolul cu punct (binding.miniPlayPause) nu trece prin
+        # resolve (regexul de simbol e un singur identificator): îl
+        # recuperăm din cererea brută, după ultimul `:`.
+        if not symbol and ":" in raw:
+            tail = raw.rpartition(":")[2].strip()
+            if tail and not tail.isdigit():
+                symbol = tail
+        if symbol and Path(rel).suffix.lower() in _CODE_SUFFIXES:
+            return {"kind": "symbol", "resolved": rel, "symbol": symbol}
+        return {"kind": "file", "resolved": rel, "symbol": symbol}
+    # Nerezolvat: cale cu extensie/bară = fișier necunoscut; nume gol
+    # sau cu punct = simbol (funcție/clasă/câmp), nu fișier.
+    head = raw.rpartition(":")[2].strip() if ":" in raw else raw
+    if "/" in raw or re.search(r"\.[A-Za-z]{1,5}$", head):
+        return {"kind": "unknown", "resolved": "", "symbol": ""}
+    return {"kind": "symbol", "resolved": "", "symbol": head or raw}
+
+
 def recover_need_file_text(error_text: str) -> Optional[str]:
     """Recuperează cererea NEED_FILE dintr-o eroare Ollama de parsare tool call.
 
@@ -3436,7 +3504,11 @@ def recover_need_file_text(error_text: str) -> Optional[str]:
             .replace("\\n", "\n").replace("\\r", "\r").replace("\\t", "\t")
             .replace("\\'", "'").replace('\\"', '"')
             .replace("\0", "\\"))
-    if not parse_need_files(text):
+    # PR #41: rafala NEED_FUNC/NEED_FACT emisă ca tool call se recuperează
+    # la fel — cererea e legitimă, frâna o taie la duplicate + plafon,
+    # încercarea nu se arde pe o eroare de parsare Ollama.
+    if not (parse_need_files(text) or parse_need_func(text)
+            or parse_need_fact(text)):
         return None
     return text
 
@@ -4344,11 +4416,33 @@ class QwenWorker:
         # PR #40 (C3): bugetul de context verificat la fiecare apel —
         # tokeni per secțiune, plafoane, num_ctx verificat tare, ca
         # Ollama să nu taie promptul în tăcere.
+        # PR #41: bugetul se taie determinist, nu doar avertizează.
+        # System-ul se reduce la plafon; promptul își păstrează sarcina
+        # exactă întreagă la final (coada), tăierea lovește mijlocul
+        # (context/exemplu), iar avertismentul numește sacrificiul.
+        # Promptul întreg poartă context + codul curent, deci plafonul lui
+        # efectiv e fereastra rămasă (num_ctx - ieșire - system), nu
+        # plafonul sarcinii exacte; coada (sarcina + instrucțiunea finală)
+        # rămâne întreagă, mijlocul se taie.
+        prompt_cap = max(1500, num_ctx - num_predict - 2500)
+        trimmed = trim_context_sections(
+            {"system": system, "task": prompt},
+            caps={"system": 2500, "task": prompt_cap}, preserve=("task",))
+        if trimmed["sacrificed"]:
+            system = trimmed["sections"]["system"]
+            prompt = trimmed["sections"]["task"]
+            if self.on_log is not None:
+                self.on_log(
+                    "✂ Buget context: secțiunea "
+                    + ", ".join(trimmed["sacrificed"])
+                    + " tăiată la plafon — atenția muncitorului păzită.")
         audit = context_budget_audit(
             {"system": system, "task": prompt}, num_ctx, num_predict)
         self.last_context_audit = audit
         for warning in audit["warnings"]:
-            if self.on_log is not None:
+            # Avertismentul de secțiune peste plafon nu se mai repetă la
+            # fiecare apel după tăiere; rămâne doar cel de num_ctx.
+            if "num_ctx" in warning and self.on_log is not None:
                 self.on_log(warning)
         url = f"{self.base_url}/api/generate"
 
@@ -4635,7 +4729,7 @@ class QwenWorker:
         repeated: list[str] = []
         failed: list[str] = []
         index_paths = [path for _, path, _ in build_file_index(project_files or [], project_type)]
-        for req in requested_files[:4]:
+        for req in requested_files[:6]:
             # Canonicalizăm cererea (cifră/cale-placeholder → cale reală), ca
             # același fișier cerut în două forme să nu intre de două ori în context.
             resolved = resolve_need_request(req, index_paths)
@@ -4658,6 +4752,92 @@ class QwenWorker:
                 unavailable.add(canonical)
                 failed.append(req)
         return ctx, added, repeated, failed
+
+    def _rhythm_gate(self, rhythm: RequestRhythm, served: int,
+                     on_log: Optional[Callable[[str], None]]) -> bool:
+        """Ritmul cerere–cod, impus mecanic (PR #41, precizarea lui Liviu).
+
+        Cere o funcție, scrie cod, cere alta — în timpul scrisului, ca
+        să fie mai atent. După plafonul de runde fără cod, cererile se
+        închid până la primul cod/patch; refuzul e scurt, în engleză.
+        """
+        if rhythm.ask(served):
+            return True
+        log = on_log or self.on_log
+        if log is not None:
+            log(f"📚 Ritm cereri frânat: {rhythm.rounds_without_code} "
+                "runde de cereri fără cod între ele — cererile se "
+                "închid până la primul cod/patch.")
+        if rhythm.refusals >= 3:
+            raise AgentError(
+                "Modelul cere încontinuu fără să scrie cod "
+                "(ritmul cerere–cod refuzat de 3 ori).")
+        return False
+
+    def _handle_need_file_burst(
+            self, raw: str, rel: str, project_files: Optional[list[str]],
+            project_type: str, ctx: dict[str, str], provided: set[str],
+            unavailable: set[str],
+            on_need_file: Callable[[str], Optional[str]],
+            on_need_func: Optional[Callable[[str], Optional[str]]],
+            on_log: Optional[Callable[[str], None]],
+            write_now: str) -> tuple[dict[str, str], str]:
+        """Rafala NEED_FILE, frânată și redirecționată (PR #41, precizare).
+
+        Aceleași duplicate tăiate și plafoane ca NEED_FUNC/NEED_FACT,
+        numărate împreună prin `provided`. NEED_FILE pentru un simbol
+        (funcție, câmp binding, clasă) nu se servește ca fișier: dacă
+        simbolul are fișă în hartă, bibliotecarul o aduce (NEED_FUNC);
+        dacă nu, modelul află o singură dată, în engleză, că nu e
+        fișier și scrie codul. Întoarce (ctx, nota_de_feedback).
+        """
+        values = [v for kind, v in parse_need_requests_typed(raw)
+                  if kind == "NEED_FILE"]
+        braked = brake_requests(values, provided)
+        log = on_log or self.on_log
+        if log is not None and (braked["duplicates"] or braked["over_cap"]):
+            log(f"📚 Frână cereri: {braked['duplicates']} duplicate "
+                f"tăiate, {len(braked['serve'])} cereri servite"
+                + (f", {len(braked['over_cap'])} peste plafon"
+                   if braked["over_cap"] else "") + ".")
+        index_paths = [p for _, p, _ in build_file_index(
+            project_files or [], project_type)]
+        file_requests: list[str] = []
+        notes: list[str] = []
+        for req in braked["serve"]:
+            info = classify_need_file_request(req, index_paths)
+            if info["kind"] in ("file", "unknown"):
+                # Fișier adevărat sau cale necunoscută: servirea de
+                # fișiere decide (conținut sau nota „unavailable").
+                file_requests.append(req)
+                continue
+            provided.add(req)  # spus o dată, nu se mai repetă
+            symbol = info["symbol"] or req
+            leaf = symbol.rsplit(".", 1)[-1]
+            answer = on_need_func(leaf) if on_need_func else None
+            if answer:
+                notes.append(
+                    f"`{symbol}` is not a file; here is its function "
+                    f"card instead (ask with NEED_FUNC next time):\n{answer}")
+            else:
+                notes.append(
+                    f"`{symbol}` is not a file and has no card in the "
+                    "map. Do not request it again — "
+                    f"{write_now} with the compact map and signatures "
+                    "you already received.")
+        repeated: list[str] = []
+        failed: list[str] = []
+        if file_requests:
+            ctx, _added, repeated, failed = self._satisfy_need_files(
+                file_requests, rel, project_files, project_type,
+                ctx, provided, unavailable, on_need_file)
+        if repeated or failed:
+            notes.append(self._need_file_note(repeated, failed, write_now))
+        if braked["over_cap"]:
+            notes.append(
+                "Request limit reached for this task. Write the code "
+                "now with what you already received.")
+        return ctx, "\n\n".join(n for n in notes if n.strip())
 
     @staticmethod
     def _need_file_note(repeated: list[str], failed: list[str], write_now: str) -> str:
@@ -4720,6 +4900,9 @@ class QwenWorker:
         # PR #37: cererile la bibliotecar (NEED_FUNC) sunt gratuite și nu
         # ard încercări — muncitorul cere o funcție, scrie cod, cere alta.
         # Bucla are plafon de siguranță, nu de zgârcenie: timpul nu contează.
+        # PR #41 (precizarea lui Liviu): ritmul e impus mecanic — cererile
+        # se fac în timpul scrisului, nu în rafală înainte.
+        rhythm = RequestRhythm()
         for _ in range(24):  # NEED_FILE + ASK_GEMINI + NEED_FUNC + generarea finală
             allow_need = (on_need_file is not None) and (file_asks < 4)
             allow_ask = (on_ask_gemini is not None) and (gemini_asks < 2)
@@ -4750,44 +4933,75 @@ class QwenWorker:
             if refusal:
                 raise ModelRefusalError(f"{self._label(model)}: {refusal}")
 
-            # 1) Verifică dacă modelul local cere fișiere
+            # 1) Verifică dacă modelul local cere fișiere. PR #41
+            # (precizare): rafala NEED_FILE se frânează la fel ca
+            # NEED_FUNC, iar simbolurile deghizate în fișiere
+            # (binding.*, funcții, clase) se redirecționează la fișă.
             requested_files = parse_need_files(raw)
             if requested_files:
-                repeated: list[str] = []
-                failed: list[str] = list(requested_files)
+                if allow_need and not self._rhythm_gate(
+                        rhythm, len(requested_files), on_log):
+                    current_feedback = (
+                        current_feedback + "\n" + RHYTHM_REFUSAL).strip()
+                    continue
                 if allow_need:
                     file_asks += 1
-                    ctx, added, repeated, failed = self._satisfy_need_files(
-                        requested_files, rel, project_files, project_type,
-                        ctx, provided, unavailable, on_need_file)
-                    if added:
-                        continue
-                note = self._need_file_note(repeated, failed, "write the code now")
+                    ctx, note = self._handle_need_file_burst(
+                        raw, rel, project_files, project_type, ctx,
+                        provided, unavailable, on_need_file, on_need_func,
+                        on_log, "write the code now")
+                    if note:
+                        current_feedback = (
+                            current_feedback + "\n\n" + note).strip()
+                    continue
+                note = self._need_file_note(
+                    [], list(requested_files), "write the code now")
                 current_feedback = (current_feedback + "\n" + note).strip()
                 continue
 
-            # 1b) Verifică dacă modelul cere o fișă bibliotecarului (PR #37)
+            # 1b) Verifică dacă modelul cere o fișă bibliotecarului (PR #37).
+            # PR #41: frâna pe rafala de cereri — duplicatele se taie,
+            # distinctele per sarcină și totalul per apel au plafon;
+            # peste plafon muncitorul scrie cod cu ce are deja.
             func_requests = parse_need_func(raw)
             if func_requests:
+                if not self._rhythm_gate(rhythm, len(func_requests), on_log):
+                    current_feedback = (
+                        current_feedback + "\n" + RHYTHM_REFUSAL).strip()
+                    continue
+                raw_requests = [r for r in parse_need_requests_raw(raw)]
+                braked = brake_requests(raw_requests, provided)
+                log = on_log or self.on_log
+                if log is not None and (braked["duplicates"] or braked["over_cap"]):
+                    log(f"📚 Frână cereri: {braked['duplicates']} duplicate "
+                        f"tăiate, {len(braked['serve'])} cereri servite"
+                        + (f", {len(braked['over_cap'])} peste plafon"
+                           if braked["over_cap"] else "") + ".")
                 answers: list[str] = []
-                for request in func_requests:
-                    if request in provided:
-                        continue
+                for request in braked["serve"]:
                     answer = on_need_func(request) if on_need_func else None
+                    provided.add(request)
                     if answer:
-                        provided.add(request)
                         answers.append(answer)
                 if answers:
                     current_feedback = (
-                        current_feedback + "\n\nBibliotecarul ți-a adus:\n"
+                        current_feedback + "\n\nThe librarian brought:\n"
                         + "\n\n".join(answers)
-                        + "\nContinuă să scrii codul; cere altă funcție dacă ai nevoie."
+                        + "\nContinue writing the code; ask for another "
+                          "function only if you truly need it."
+                    ).strip()
+                elif braked["over_cap"]:
+                    current_feedback = (
+                        current_feedback
+                        + "\nRequest limit reached for this task. Write the "
+                          "code now with what you already received."
                     ).strip()
                 else:
                     current_feedback = (
                         current_feedback
-                        + "\nBiblioteca nu are fișa cerută. Scrie codul cu harta "
-                          "compactă și semnăturile primite, sau cere altă funcție."
+                        + "\nThe library has no card for that. Write the code "
+                          "with the compact map and signatures you received, "
+                          "or ask for a different function."
                     ).strip()
                 continue
 
@@ -4796,13 +5010,20 @@ class QwenWorker:
             # fișa, cererea urcă la Gemini prin ASK_GEMINI, nu se ghicește.
             fact_requests = parse_need_fact(raw)
             if fact_requests:
+                if not self._rhythm_gate(rhythm, len(fact_requests), on_log):
+                    current_feedback = (
+                        current_feedback + "\n" + RHYTHM_REFUSAL).strip()
+                    continue
+                braked = brake_requests(parse_need_requests_raw(raw), provided)
+                log = on_log or self.on_log
+                if log is not None and (braked["duplicates"] or braked["over_cap"]):
+                    log(f"📚 Frână cereri: {braked['duplicates']} duplicate "
+                        f"tăiate, {len(braked['serve'])} cereri servite.")
                 answers = []
-                for request in fact_requests:
-                    if request in provided:
-                        continue
+                for request in braked["serve"]:
                     facts = external_api_facts_for(rel, request, requirements)
+                    provided.add(request)
                     if facts:
-                        provided.add(request)
                         answers.append(facts)
                 if answers:
                     current_feedback = (
@@ -4842,7 +5063,26 @@ class QwenWorker:
                 current_feedback = (current_feedback + "\nDo NOT ask more questions; output the code now.").strip()
                 continue
 
-            # 3) A generat cod
+            # 3) A generat cod. PR #41 (precizare): rafala de cereri
+            # lipită DUPĂ cod (jurnalul 2026-12-23 14:18: patch-uri +
+            # fișier + zeci de NEED_FILE) nu se servește și nu poluează
+            # codul; frâna o numără în jurnal, candidatul rămâne.
+            trailing = parse_need_requests_typed(raw)
+            if len(trailing) >= 2:
+                braked = brake_requests(
+                    [v for _k, v in trailing], provided)
+                log = on_log or self.on_log
+                if log is not None and braked["duplicates"]:
+                    log(f"📚 Frână cereri: {braked['duplicates']} "
+                        "duplicate tăiate, 0 cereri servite "
+                        "(rafală după cod, ignorată).")
+            served_before_code = rhythm.wrote_code()
+            if served_before_code:
+                log = on_log or self.on_log
+                if log is not None:
+                    log(f"📚 Ritm respectat: cerere → cod "
+                        f"({served_before_code} cereri servite înainte "
+                        "de cod).")
             break
 
         # PR #34: gândirea apelului se distilează în plan chiar și când
@@ -4952,6 +5192,7 @@ class QwenWorker:
         raw = ""
         file_asks = 0
         gemini_asks = 0
+        rhythm = RequestRhythm()
 
         for _ in range(8):  # maxim 4 runde NEED_FILE + 2 runde ASK_GEMINI + generarea finală
             allow_need = (on_need_file is not None) and (file_asks < 4)
@@ -4980,16 +5221,23 @@ class QwenWorker:
 
             requested_files = parse_need_files(raw)
             if requested_files:
-                repeated: list[str] = []
-                failed: list[str] = list(requested_files)
+                if allow_need and not self._rhythm_gate(
+                        rhythm, len(requested_files), None):
+                    current_feedback = (
+                        current_feedback + "\n" + RHYTHM_REFUSAL).strip()
+                    continue
                 if allow_need:
                     file_asks += 1
-                    ctx, added, repeated, failed = self._satisfy_need_files(
-                        requested_files, rel, project_files, project_type,
-                        ctx, provided, unavailable, on_need_file)
-                    if added:
-                        continue
-                note = self._need_file_note(repeated, failed, "write the skeleton now")
+                    ctx, note = self._handle_need_file_burst(
+                        raw, rel, project_files, project_type, ctx,
+                        provided, unavailable, on_need_file, None,
+                        None, "write the skeleton now")
+                    if note:
+                        current_feedback = (
+                            current_feedback + "\n\n" + note).strip()
+                    continue
+                note = self._need_file_note(
+                    [], list(requested_files), "write the skeleton now")
                 current_feedback = (current_feedback + "\n" + note).strip()
                 continue
 

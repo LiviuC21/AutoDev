@@ -123,6 +123,10 @@ class RemoteAPIServer(QObject):
             "repair_round": 0,
             "clarify_pending": False,
             "pending_feedback": 0,
+            # PR #41: bulina ChromaDB, vizibilă și pe telecomandă.
+            "chroma_active": False,
+            "chroma_backend": "determinist",
+            "chroma_reason": "neverificat încă",
         }
         # Fluxuri cu număr de secvență: clientul cere doar liniile noi.
         self._agent_logs: deque[tuple[int, str, str]] = deque(maxlen=STREAM_MAXLEN)
