@@ -45,6 +45,7 @@ import os
 import re
 import time
 import unicodedata
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Optional
@@ -69,7 +70,10 @@ CHROMA_COLLECTION = "autodev-biblioteca"
 # Modelul de embeddings: mic, rulează pe GPU prin Ollama (VRAM liber).
 # Se poate schimba din mediu fără cod: AUTODEV_EMBED_MODEL.
 DEFAULT_EMBED_MODEL = "nomic-embed-text"
-DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
+# PR #42: aceeași adresă ca restul fabricii (config.OLLAMA_URL), care
+# ajunge dovedit la Ollama pentru modelul mare. 127.0.0.1 poate rata un
+# Ollama legat doar pe IPv6 (::1), unde localhost ajunge.
+DEFAULT_OLLAMA_URL = "http://localhost:11434"
 
 # --------------------------------------------------------------------------- #
 # Fișa de funcții: nume + semnătură reală + o frază scurtă ce face
@@ -436,6 +440,9 @@ class Librarian:
         # PR #41: starea de sănătate pentru bulina verde din interfață.
         self._health_cache: Optional[dict] = None
         self._health_at: float = 0.0
+        # PR #42: motivul exact al ultimului eșec de embeddings, pentru
+        # jurnal — „embeddings nu răspunde" fără cauză nu ajută pe nimeni.
+        self.last_embed_error: str = ""
 
     # -- fișe pe disc ---------------------------------------------------- #
     def card_path(self, rel: str) -> Path:
@@ -592,28 +599,94 @@ class Librarian:
         return compact_map({rel: self._cards.get(rel, []) for rel in rels}, budget)
 
     # -- ChromaDB (drumul principal) ------------------------------------- #
-    def _embed(self, texts: list[str], timeout: float = 30) -> Optional[list[list[float]]]:
-        """Embeddings prin Ollama (model mic, pe GPU). None la orice eșec."""
-        vectors: list[list[float]] = []
-        for text in texts:
-            # PR #40 (regula lui Liviu): embeddings pe VRAM doar dacă
-            # există și bifa USE_VRAM e pusă; altfel pe CPU (num_gpu=0).
-            embed_payload = {"model": self.embed_model, "prompt": text}
-            if os.environ.get("USE_VRAM", "1").strip().lower() not in ("1", "true", "yes"):
-                embed_payload["options"] = {"num_gpu": 0}
-            payload = json.dumps(embed_payload).encode()
-            request = urllib.request.Request(
-                f"{self.ollama_url}/api/embeddings", data=payload,
-                headers={"Content-Type": "application/json"})
+    def _embed_options(self) -> dict:
+        # PR #40 (regula lui Liviu): embeddings pe VRAM doar dacă există
+        # și bifa USE_VRAM e pusă; altfel pe CPU (num_gpu=0).
+        if os.environ.get("USE_VRAM", "1").strip().lower() not in ("1", "true", "yes"):
+            return {"options": {"num_gpu": 0}}
+        return {}
+
+    def _embed_post(self, path: str, payload: dict, timeout: float) -> Optional[dict]:
+        """POST la Ollama; None la eșec, cu motivul exact în last_embed_error."""
+        request = urllib.request.Request(
+            f"{self.ollama_url}{path}",
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                return json.loads(response.read().decode("utf-8", errors="replace"))
+        except urllib.error.HTTPError as exc:
+            detail = ""
             try:
-                with urllib.request.urlopen(request, timeout=timeout) as response:
-                    data = json.loads(response.read().decode("utf-8", errors="replace"))
+                detail = exc.read().decode("utf-8", errors="replace").strip()[:120]
             except Exception:
-                return None
-            vector = data.get("embedding")
+                pass
+            self.last_embed_error = (
+                f"HTTP {exc.code} la {path}" + (f": {detail}" if detail else ""))
+        except (TimeoutError, urllib.error.URLError) as exc:
+            reason = getattr(exc, "reason", exc)
+            if isinstance(reason, TimeoutError) or "timed out" in str(reason).lower():
+                self.last_embed_error = (
+                    f"timeout după {timeout:g}s la {path} "
+                    f"(modelul de embeddings se încarcă?)")
+            else:
+                self.last_embed_error = f"nu ajung la {self.ollama_url}{path}: {reason}"
+        except Exception as exc:  # noqa: BLE001 — motivul ajunge în jurnal
+            self.last_embed_error = f"{type(exc).__name__} la {path}: {exc}"
+        return None
+
+    def _embed(self, texts: list[str], timeout: float = 30) -> Optional[list[list[float]]]:
+        """Embeddings prin Ollama (model mic, pe GPU). None la orice eșec.
+
+        PR #42: ruta curentă /api/embed (input listă, embeddings listă de
+        vectori normalizați) — aceeași pe care Liviu a dovedit-o cu curl
+        pe 2026-12-23, când fabrica spunea „embeddings nu răspunde"
+        cerând pe ruta veche /api/embeddings și înghițind excepția.
+        Ruta veche rămâne plasă doar pentru Ollama vechi (404/405).
+        """
+        if not texts:
+            return []
+        payload = {"model": self.embed_model, "input": list(texts),
+                   **self._embed_options()}
+        data = self._embed_post("/api/embed", payload, timeout)
+        if data is not None:
+            vectors = data.get("embeddings")
+            if (isinstance(vectors, list) and len(vectors) == len(texts)
+                    and all(isinstance(v, list) and v for v in vectors)):
+                self.last_embed_error = ""
+                return [[float(x) for x in v] for v in vectors]
+            self.last_embed_error = "răspuns /api/embed fără embeddings valide"
+            return None
+        if not self.last_embed_error.startswith(("HTTP 404", "HTTP 405")):
+            return None
+        # Ollama vechi, fără /api/embed: ruta veche, câte un text.
+        vectors = []
+        for text in texts:
+            old_payload = {"model": self.embed_model, "prompt": text,
+                           **self._embed_options()}
+            old = self._embed_post("/api/embeddings", old_payload, timeout)
+            vector = (old or {}).get("embedding")
             if not isinstance(vector, list) or not vector:
+                if old is not None:
+                    self.last_embed_error = (
+                        "răspuns /api/embeddings fără embedding valid")
                 return None
-            vectors.append([float(v) for v in vector])
+            vectors.append([float(x) for x in vector])
+        self.last_embed_error = ""
+        return vectors
+
+    def _embed_probe(self) -> Optional[list[list[float]]]:
+        """Proba de sănătate (PR #42): timeout realist + o reîncercare.
+
+        Prima încărcare a modelului de embeddings (274 MB, pe GPU, lângă
+        modelul mare rezident) poate depăși vechiul timeout de 5 s, deși
+        Ollama și modelul merg — curl-ul lui Liviu a răspuns imediat
+        după. 30 s + o reîncercare acoperă încărcarea; proba rulează în
+        fir de fundal, interfața nu așteaptă.
+        """
+        vectors = self._embed(["autodev health check"], timeout=30)
+        if vectors is None:
+            vectors = self._embed(["autodev health check"], timeout=30)
         return vectors
 
     def health(self, force: bool = False, ttl: float = 60.0) -> dict:
@@ -642,8 +715,10 @@ class Librarian:
             else:
                 if self._chroma_collection() is None:
                     result["reason"] = "indexul ChromaDB nu se deschide"
-                elif self._embed(["autodev health check"], timeout=5) is None:
-                    result["reason"] = "embeddings nu răspunde"
+                elif self._embed_probe() is None:
+                    # PR #42: motivul exact, nu doar „nu răspunde".
+                    detail = self.last_embed_error or "cauză necunoscută"
+                    result["reason"] = f"embeddings nu răspunde: {detail}"
                 else:
                     result.update(active=True, backend="chromadb", reason="")
         self.last_backend = result["backend"]
