@@ -1403,13 +1403,18 @@ def _cross_file_call_problems(project_dir: str, rel: str,
         return [], []
     peers: dict[str, dict] = {}  # cheie: nume clasă/modul, minuscule
     peer_types: dict[str, dict] = {}  # PR #33: nume tip (minuscule) -> {kind, rel, display}
-    # Metode definite oriunde în proiect (inclusiv extensii Kotlin din
-    # fișierul candidat: `fun Vecin.metodă(...)`) nu se semnalează.
+    # Extensii Kotlin reale (`fun Vecin.metodă(...)`) nu se semnalează.
+    # PR #41 (precizare): scutirea veche „definit oriunde în proiect"
+    # masca metode inventate pe singletoni — `MusicPlayerManager.play()`
+    # trecea pentru că un `play` exista în altă clasă. Doar extensia
+    # pe receptor scutește acum.
     global_defined: set[str] = set()
     for sig in _extract_signatures(rel, code):
         ext = re.search(r"\bfun\s+(?:[\w<>]+\.)(\w+)\s*\(", sig)
         if ext:
             global_defined.add(ext.group(1))
+    for ext in re.finditer(r"\bfun\s+(?:[\w<>]+\.)(\w+)\s*\(", code):
+        global_defined.add(ext.group(1))
     for peer_rel in list_project_files(project_dir, limit=300):
         if peer_rel == rel or Path(peer_rel).suffix.lower() not in (
                 ".kt", ".java", ".py", ".js", ".ts", ".cpp", ".cc", ".cxx", ".h", ".hpp"):
@@ -1421,8 +1426,8 @@ def _cross_file_call_problems(project_dir: str, rel: str,
             text = path.read_text(encoding="utf-8", errors="replace")
         except (OSError, ValueError):
             continue
-        defined = _defined_symbol_names(peer_rel, text)
-        global_defined |= defined
+        for ext in re.finditer(r"\bfun\s+(?:[\w<>]+\.)(\w+)\s*\(", text):
+            global_defined.add(ext.group(1))
         for decl in _type_declarations(peer_rel, text):
             peer_types.setdefault(decl["name"].lower(),
                                   {"kind": decl["kind"], "rel": peer_rel,
@@ -4601,6 +4606,24 @@ class PipelineWorker(QThread):
                 atomic_write_verified(target, code)
                 return False, [], [f"Sintaxă invalidă după patch: {result.as_log(800)}"]
             changed = sanitize_code_output(candidate, rel) != sanitize_code_output(code, rel)
+            # PR #41 (precizare, jurnalul 2026-12-23 14:18): plasa între
+            # fișiere rulează ÎN verificarea de grup, nu doar după toate
+            # grupurile — altfel R1 se bifa „patch aplicat, sintaxă OK"
+            # cu MusicPlayerManager.play()/next() inventate, iar fișa
+            # se confirma în bibliotecă. Doar problemele NOI față de
+            # baza grupului blochează; cele preexistente nu pedepsesc
+            # un grup nevinovat.
+            cand_cross, _ = _cross_file_call_problems(
+                self.project_dir, rel, candidate)
+            base_cross, _ = _cross_file_call_problems(
+                self.project_dir, rel, code) if code else ([], [])
+            new_cross = [p for p in cand_cross if p not in base_cross]
+            if new_cross:
+                atomic_write_verified(target, code)
+                group_ids = ", ".join(str(r["id"]) for r in group)
+                return False, [], [
+                    f"{group_ids}: invented cross-file call — fix it "
+                    f"with a real method: {p}" for p in new_cross]
             evidences: list[str] = []
             reasons: list[str] = []
             for req in group:

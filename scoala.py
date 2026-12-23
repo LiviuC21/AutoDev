@@ -327,6 +327,51 @@ def brake_requests(requests: list[str], already_served: set[str],
             "over_cap": over_cap}
 
 
+#: Ritm cerere–cod (PR #41, precizarea lui Liviu 2026-12-23 14:21):
+#: „era vorba sa ceara acele fisere in timp ce scrie cod ca sa fie mai
+#: atent" — cere o funcție, scrie cod, cere alta. Plafonul e de runde
+#: de cereri fără cod între ele; peste el cererile se închid până la
+#: primul cod/patch.
+MAX_REQUEST_ROUNDS_WITHOUT_CODE = 3
+
+RHYTHM_REFUSAL = (
+    "Request rhythm: you asked several times without writing code "
+    "between requests. Requests are closed now. Write the code or "
+    "patch first with what you already received, then ask for the "
+    "next function while you write.")
+
+
+class RequestRhythm:
+    """Frâna de ritm: cerere → cod → cerere, impusă mecanic.
+
+    `ask()` întoarce True dacă runda de cereri se servește; după
+    plafonul de runde fără cod întoarce False (refuz, cu mesajul
+    RHYTHM_REFUSAL pentru model). `wrote_code()` resetează ritmul și
+    întoarce câte cereri au fost servite înainte de cod, pentru
+    jurnalul „ritm respectat".
+    """
+
+    def __init__(self, cap: int = MAX_REQUEST_ROUNDS_WITHOUT_CODE):
+        self.cap = cap
+        self.rounds_without_code = 0
+        self.served_without_code = 0
+        self.refusals = 0
+
+    def ask(self, served: int = 1) -> bool:
+        if self.rounds_without_code >= self.cap:
+            self.refusals += 1
+            return False
+        self.rounds_without_code += 1
+        self.served_without_code += max(0, served)
+        return True
+
+    def wrote_code(self) -> int:
+        served = self.served_without_code
+        self.rounds_without_code = 0
+        self.served_without_code = 0
+        return served
+
+
 # --------------------------------------------------------------------------- #
 # C4+G1: editare pe simbol — modelul scrie doar corpul funcției
 # --------------------------------------------------------------------------- #
