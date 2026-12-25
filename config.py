@@ -35,7 +35,14 @@ MAX_ATTEMPTS = 5                   # încercări per fișier
 RUN_TIMEOUT = 12                   # secunde de rulare pentru testul unui fișier
 GRADLE_BUILD_TIMEOUT = 1800        # secunde maxime pentru un build Gradle complet
 
-PROJECT_TYPES = ("Python", "Android", "Web", "C++", "Java")
+PROJECT_TYPES = ("Python", "Android", "Python-Android", "Web", "C++", "Java")
+
+
+def is_native_android(project_type: str) -> bool:
+    """True doar pentru Android nativ (Kotlin). «Python-Android» conține
+    cuvântul Android, dar muncitorul scrie Python și robotul împachetează
+    prin Chaquopy — căile vechi Android nu trebuie să-l prindă."""
+    return (project_type or "").strip().lower() == "android"
 
 STATE_FILENAME = ".autodev_state.json"
 

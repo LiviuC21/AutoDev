@@ -56,7 +56,7 @@ from agents import (
 )
 from config import (
     CONTEXT_CHAR_BUDGET, GEMINI_MODELS, IGNORED_DIRS, MAX_ATTEMPTS, PROJECT_TYPES,
-    Cancelled, Settings, list_project_files, safe_join,
+    Cancelled, Settings, is_native_android, list_project_files, safe_join,
 )
 from model_rules import SETTING_HELP, local_model_label, profile_for, supports_thinking
 from github_manager import push_project
@@ -1691,7 +1691,7 @@ def _capability_provider_files(files: list[str], project_type: str) -> set[str]:
     Fișierele de test nu sunt furnizori."""
     providers: set[str] = set()
     android_stages: dict[str, int] = {}
-    if "android" in (project_type or "").lower():
+    if is_native_android(project_type):
         android_stages = classify_android_stages([{"path": f} for f in files])
     for rel in files:
         if _is_test_file(rel) or Path(rel).suffix.lower() not in _SOURCE_SUFFIXES:
@@ -2556,7 +2556,7 @@ def _functional_net_tasks(project_dir: str, project_type: str,
 
     # 5) ViewBinding fără activare / include fără id (PR #35) → task pe
     #    configurație (etapa 1) și pe layout-ul cu include-ul.
-    if "android" in (project_type or "").lower():
+    if is_native_android(project_type):
         vb_problems = viewbinding_problems(project_dir)
         gradle_rel = ("app/build.gradle.kts"
                       if "app/build.gradle.kts" in sources
@@ -4867,7 +4867,7 @@ class PipelineWorker(QThread):
         # codul de pe disc, toți vecinii relevanți intră forțat în context cu
         # semnăturile lor reale, iar contractul lui numește vecinii reali —
         # nu harta veche de la planificare.
-        if step.get("stage") == 5 and "android" in self.project_type.lower():
+        if step.get("stage") == 5 and is_native_android(self.project_type):
             neighbor_set: list[str] = []
             probe = initial_code or ""
             for cand in (list(deps) + list((contract or {}).get("depends_on") or [])
@@ -5717,7 +5717,7 @@ class PipelineWorker(QThread):
         La Android pașii se ordonează pe schema de etape (PR #24): piesele
         ușoare întâi, fișierele de legătură la final, cu etapa numită în jurnal."""
         stages: dict[str, int] = {}
-        if "android" in self.project_type.lower():
+        if is_native_android(self.project_type):
             steps = order_steps_by_stage(steps, self.session.entry_file, self.project_type)
             stages = classify_android_stages(steps, self.session.entry_file)
             for step in steps:
@@ -5960,7 +5960,7 @@ class PipelineWorker(QThread):
 
     def _inject_android_constraints_if_needed(self, steps: list[dict]) -> list[dict]:
         """La Android, constrângerile din fișa salvată intră în contractele task-urilor noi."""
-        if "android" not in self.project_type.lower():
+        if not is_native_android(self.project_type):
             return steps
         spec = load_android_spec(self.project_dir)
         if spec:
@@ -6096,7 +6096,7 @@ class PipelineWorker(QThread):
         (PR #18) prinde ruptura local, iar fișierul de legătură reintră în
         lucru cu semnăturile reale — înainte ca Gradle să ardă o rundă pe o
         legătură cunoscut ruptă."""
-        if "android" not in self.project_type.lower():
+        if not is_native_android(self.project_type):
             return failed, blocked
         stages = classify_android_stages(steps, self.session.entry_file)
         for step in steps:
@@ -6397,7 +6397,7 @@ class PipelineWorker(QThread):
         architect = self.session.architect
         assert architect is not None
 
-        if "android" in self.project_type.lower():
+        if is_native_android(self.project_type):
             proj_path = Path(self.project_dir)
             prepare_android_project(proj_path, proj_path.name, log=self.console.emit)
             if self.settings.open_android_studio:
@@ -6405,11 +6405,14 @@ class PipelineWorker(QThread):
             else:
                 self.console.emit("ℹ Android Studio nu e deschis (bifa e oprită, ca să nu consume RAM); compilarea merge prin Gradle.")
 
+        if (self.project_type or "").strip().lower() == "python-android":
+            self.console.emit("🤖🐍 Python-Android: muncitorul scrie doar Python + ui.json + app.json; "
+                              "fabrica împachetează în APK prin Chaquopy, fără Kotlin.")
         files = list_project_files(self.project_dir)
         self.agent_log.emit("📐 Gemini planifică proiectul…", "info")
         plan = architect.plan(self.text, self.project_type, files,
                               self._read_files(files, 60000), self.cancel)
-        if "android" in self.project_type.lower():
+        if is_native_android(self.project_type):
             # Fișa Android a planului se împacă cu pachetul matriței deja pregătite
             # (prepare_android_project a fixat pachetul), apoi constrângerile intră în contracte.
             proj_path = Path(self.project_dir)
@@ -6426,7 +6429,7 @@ class PipelineWorker(QThread):
         self.chat_message.emit("Gemini", plan["message"])
 
         lines = [f"Plan: {plan['message']}", f"Fișier de intrare: {plan['entry_file'] or '—'}"]
-        if "android" in self.project_type.lower():
+        if is_native_android(self.project_type):
             plan_stages = classify_android_stages(plan["files"], plan["entry_file"])
             lines += [
                 f"{i}. {s['path']} — etapa {plan_stages[s['path']]} "
@@ -6445,7 +6448,7 @@ class PipelineWorker(QThread):
             blocked += b2
             known = {s["path"] for s in steps_all}
             steps_all += [t for t in audit_tasks if t["path"] not in known]
-        if "android" in self.project_type.lower():
+        if is_native_android(self.project_type):
             self._android_build_repair_and_deploy()
         final, steps_all, failed, blocked = self._run_final_check_and_report(steps_all, failed, blocked)
         self.session.built = True
@@ -6499,7 +6502,7 @@ class PipelineWorker(QThread):
             known = {s["path"] for s in steps_all}
             steps_all += [t for t in audit_tasks if t["path"] not in known]
 
-        if "android" in self.project_type.lower():
+        if is_native_android(self.project_type):
             self._android_build_repair_and_deploy()
 
         final, steps_all, failed, blocked = self._run_final_check_and_report(steps_all, failed, blocked)
@@ -6534,7 +6537,7 @@ class PipelineWorker(QThread):
             return True, "Fără modificări de cod."
         self.agent_log.emit("Modificări planificate:\n" + "\n".join(f"• {t['path']} — {t['description']}" for t in tasks), "plan")
         failed, blocked = self._run_steps(tasks)
-        if "android" in self.project_type.lower() and not failed and not blocked:
+        if is_native_android(self.project_type) and not failed and not blocked:
             self._android_build_repair_and_deploy()
         state = load_state(self.project_dir)
         plan_steps = list((state or {}).get("steps") or [])
@@ -6613,7 +6616,7 @@ class PipelineWorker(QThread):
             "warn",
         )
         failed, blocked = self._run_steps(tasks)
-        if "android" in self.project_type.lower() and not failed and not blocked:
+        if is_native_android(self.project_type) and not failed and not blocked:
             self._android_build_repair_and_deploy()
         state = load_state(self.project_dir)
         plan_steps = list((state or {}).get("steps") or [])

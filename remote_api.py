@@ -29,7 +29,7 @@ from PyQt6.QtCore import QObject, pyqtSignal
 try:
     from config import PROJECT_TYPES
 except Exception:  # noqa: BLE001 — API-ul trebuie să pornească și fără config
-    PROJECT_TYPES = ("Python", "Android", "Web", "C++", "Java")
+    PROJECT_TYPES = ("Python", "Android", "Python-Android", "Web", "C++", "Java")
 
 # Câte linii păstrează fluxurile oglindite (dialog + consolă). Telefonul cere
 # doar liniile noi (offset pe număr de secvență), deci memoria rămâne mică.

@@ -21,7 +21,8 @@ from typing import Callable, Optional, Sequence
 from urllib.parse import unquote, urlparse
 
 from config import GRADLE_BUILD_TIMEOUT, IGNORED_DIRS, RUN_TIMEOUT, Cancelled, safe_join
-from config import ANDROID_TEMPLATE_DIR, ANDROID_STUDIO_CMD
+from config import ANDROID_TEMPLATE_DIR, ANDROID_STUDIO_CMD, is_native_android
+from python_android import is_python_android, package_python_android, validate_convention
 
 Emit = Callable[[str], None]
 
@@ -551,6 +552,22 @@ def validate_file(project_type: str, project_dir: str | Path, rel: str, entry_fi
         emit(f"✔ XML bine format: {rel}")
         return RunResult(True, "XML bine format.")
     if suffix == ".json":
+        if is_python_android(project_type) and path.name in ("ui.json", "app.json"):
+            # Doar structura acestui fișier; convenția întreagă (acțiuni în
+            # main.py) se verifică la împachetare, când toate fișierele există.
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except ValueError as exc:
+                emit(f"JSON invalid în {rel}: {exc}")
+                return RunResult(False, "JSON invalid.", str(exc))
+            if not isinstance(data, dict):
+                emit(f"{rel} trebuie să fie un obiect JSON {{...}}.")
+                return RunResult(False, f"{rel} nu e obiect JSON.")
+            if path.name == "ui.json" and not isinstance(data.get("elements"), list):
+                emit('ui.json: lipsește lista "elements" cu elementele ecranului.')
+                return RunResult(False, 'ui.json fără lista "elements".')
+            emit(f"✔ JSON valid: {rel}")
+            return RunResult(True, "JSON valid.")
         try:
             json.loads(path.read_text(encoding="utf-8"))
         except ValueError as exc:
@@ -846,6 +863,8 @@ def detect_project_type(project_dir: str | Path) -> Optional[tuple[str, str]]:
                 return True
         return False
 
+    if all((base / rel).is_file() for rel in ("main.py", "ui.json", "app.json")):
+        return "Python-Android", "main.py + ui.json + app.json (convenția robotului Chaquopy)"
     manifest = find("AndroidManifest.xml", "app/src/main") or find("AndroidManifest.xml")
     settings_gradle = has("settings.gradle.kts", "settings.gradle")
     app_gradle = has("app/build.gradle.kts", "app/build.gradle")
@@ -972,7 +991,12 @@ def run_final_project_check(project_type: str, project_dir: str | Path, entry_fi
             return result
         return _validate_web_headless(base, emit, cancel)
 
-    if "android" in ptype.lower():
+    if is_python_android(ptype):
+        result = package_python_android(base, emit, template_dir=ANDROID_TEMPLATE_DIR,
+                                        cancel=cancel)
+        return RunResult(result.ok, result.summary, result.output)
+
+    if is_native_android(ptype):
         local_problems = android_local_config_problems(base)
         if local_problems:
             detail = "\n".join(f"- {p}" for p in local_problems)
