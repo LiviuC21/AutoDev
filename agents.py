@@ -213,7 +213,7 @@ FILE_INDEX_LIMIT = 80
 # Roluri standard per tip de proiect: cale (sau sufix de cale) -> rol într-o linie.
 # Ordinea contează: fișierele standard apar primele în index, în ordinea de aici.
 STANDARD_FILE_ROLES: dict[str, dict[str, str]] = {
-    "android": {
+    "android (kotlin vechi)": {
         "gradle/libs.versions.toml": "Gradle version catalog (dependency aliases and versions)",
         "app/build.gradle.kts": "app module build config (dependencies, SDK versions)",
         "build.gradle.kts": "root build config (plugins)",
@@ -231,9 +231,9 @@ STANDARD_FILE_ROLES: dict[str, dict[str, str]] = {
         "pyproject.toml": "project metadata and dependencies",
         "main.py": "entry point",
     },
-    "python-android": {
-        "app.json": "app identity (name, package, version) for the packaging robot",
-        "ui.json": "screen description (elements and actions) for the fixed template",
+    "android": {
+        "app.json": "app identity (name, package, version, app_type) for the packaging robot",
+        "ui.json": "screen description (theme, elements and actions) for the fixed template",
         "main.py": "Python entry point with the action functions",
         "requirements.txt": "Python dependencies (pip, via Chaquopy)",
     },

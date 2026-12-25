@@ -18,6 +18,27 @@ JSON cu valorile câmpurilor de pe ecran și întoarce un șir JSON cu ce trebui
 schimbat pe ecran: {"set_text": {"id": "text"}, "set_list": {"id": ["a"]},
 "toast": "mesaj"}. Niciun Kotlin, niciun XML de layout scris de model.
 
+Designul și tipul aplicației (cererea lui Liviu, 2026-12-25): la pornire
+fabrica îl întreabă ce tip vrea — normală pe tot ecranul, bulă plutitoare
+mutabilă, tastatură sau widget — și ce design din cinci teme fixe, cu poze
+de previzualizare. Alegerea lui se salvează în .autodev/python-android-
+choice.json și bate ce scrie modelul în app.json/ui.json; fără alegere,
+tipul implicit e «normal», tema implicită «luminos». Tema e un singur cuvânt
+în ui.json ("theme"), tipul un singur cuvânt în app.json ("app_type").
+
+Bula generică mutabilă NU folosește API-ul oficial Bubbles: acela e doar
+pentru conversații (notificare MessagingStyle + sharing shortcut, Android
+11+). Varianta corectă pentru orice aplicație e overlay-ul cu permisiunea
+specială SYSTEM_ALERT_WINDOW, acordată de utilizator din Setări
+(Settings.canDrawOverlays / ACTION_MANAGE_OVERLAY_PERMISSION), fereastră
+TYPE_APPLICATION_OVERLAY (API 26+) dintr-un foreground service specialUse
+(Android 14 cere tipul + permisiunea FOREGROUND_SERVICE_SPECIAL_USE).
+Tastatura e un InputMethodService declarat cu BIND_INPUT_METHOD +
+android.view.InputMethod + meta-data android.view.im (@xml/method).
+Widgetul e un AppWidgetProvider declarat ca receiver cu
+APPWIDGET_UPDATE + meta-data android.appwidget.provider. Toate verificate
+în documentația oficială Android (2026-12-25).
+
 Coordonate verificate în sursa oficială Chaquopy 16.0 (2026-12-25):
 plugin com.chaquo.python 16.0.0 din mavenCentral, AGP între 7.0.x și 8.8.x,
 minSdk cel puțin 24, Python 3.11 disponibil, pip install("-r", ...),
@@ -39,7 +60,11 @@ from typing import Callable, Optional
 
 Emit = Callable[[str], None]
 
-PROJECT_TYPE = "Python-Android"
+# Alegerea «Android» din selector = drumul nou Python -> APK (decizia lui
+# Liviu, 2026-12-25). «Python-Android» rămâne alias acceptat pentru
+# checkpointurile/setările vechi, ca nimic să nu se rupă tăcut.
+PROJECT_TYPE = "Android"
+LEGACY_ALIAS = "Python-Android"
 REQUIRED_FILES = ("main.py", "ui.json", "app.json")
 ELEMENT_TYPES = ("title", "text", "input", "button", "list", "checkbox",
                  "progress", "spacer")
@@ -51,6 +76,87 @@ COMPILE_SDK = 34
 MIN_SDK = 24
 TARGET_SDK = 34
 GENERATED_REL = ".autodev/python-android"
+CHOICE_REL = ".autodev/python-android-choice.json"
+
+# Cele cinci designuri fixe (alegerea lui Liviu la pornire, cu poze).
+# Culorile/colțurile/spațierea le aplică șablonul; muncitorul scrie un cuvânt.
+THEMES: dict[str, dict] = {
+    "luminos": {
+        "label": "Luminos curat",
+        "description": "Alb și albastru, simplu și clar, ca aplicațiile de zi cu zi.",
+        "background": "#F7F9FC", "surface": "#FFFFFF", "text": "#17202B",
+        "muted": "#5B6B7C", "accent": "#1E6FDB", "on_accent": "#FFFFFF",
+        "border": "#D7E0EA", "corner_dp": 10, "padding_dp": 16,
+        "spacing_dp": 6, "title_sp": 24, "text_sp": 16, "button_sp": 16,
+        "font": "sans",
+    },
+    "intunecat": {
+        "label": "Întunecat",
+        "description": "Fundal închis, text deschis, accent turcoaz — odihnitor seara.",
+        "background": "#12161C", "surface": "#1D242E", "text": "#EDF2F7",
+        "muted": "#9FB0C1", "accent": "#2DD4BF", "on_accent": "#06231E",
+        "border": "#33404F", "corner_dp": 12, "padding_dp": 16,
+        "spacing_dp": 6, "title_sp": 24, "text_sp": 16, "button_sp": 16,
+        "font": "sans",
+    },
+    "colorat": {
+        "label": "Colorat jucăuș",
+        "description": "Culori vii și colțuri foarte rotunde, vesel și prietenos.",
+        "background": "#FFF6E9", "surface": "#FFFFFF", "text": "#33241A",
+        "muted": "#8A6D5C", "accent": "#F0512E", "on_accent": "#FFFFFF",
+        "border": "#FFD9B8", "corner_dp": 22, "padding_dp": 18,
+        "spacing_dp": 9, "title_sp": 26, "text_sp": 17, "button_sp": 17,
+        "font": "sans-serif-medium",
+    },
+    "elegant": {
+        "label": "Elegant minimal",
+        "description": "Mult spațiu, linii fine, gri cald și auriu discret.",
+        "background": "#FAF8F5", "surface": "#FFFFFF", "text": "#26221E",
+        "muted": "#8C8378", "accent": "#9A7B2D", "on_accent": "#FFFFFF",
+        "border": "#E7DFD3", "corner_dp": 4, "padding_dp": 22,
+        "spacing_dp": 10, "title_sp": 25, "text_sp": 16, "button_sp": 15,
+        "font": "serif",
+    },
+    "cald": {
+        "label": "Cald natural",
+        "description": "Crem, verde frunză și maro pământ — liniștit și natural.",
+        "background": "#F6F1E7", "surface": "#FFFDF8", "text": "#2E2A20",
+        "muted": "#7A7260", "accent": "#4C7A45", "on_accent": "#FFFFFF",
+        "border": "#DED3BC", "corner_dp": 14, "padding_dp": 18,
+        "spacing_dp": 8, "title_sp": 24, "text_sp": 16, "button_sp": 16,
+        "font": "sans-serif-light",
+    },
+}
+DEFAULT_THEME = "luminos"
+
+# Tipurile de aplicație Android (întrebarea de la pornire, pe limba lui Liviu).
+APP_TYPES: dict[str, dict] = {
+    "normal": {
+        "label": "Normală, pe tot ecranul",
+        "description": "Aplicație obișnuită: o deschizi și ocupă tot ecranul.",
+        "permission": "Nu cere permisiuni speciale.",
+    },
+    "bula": {
+        "label": "Bulă plutitoare",
+        "description": "O bulă mică pe care o muți pe ecran peste alte aplicații; "
+                       "apeși pe ea și se deschide aplicația în miniatură.",
+        "permission": "Cere permisiunea specială «Afișare peste alte aplicații», "
+                      "acordată de tine din Setările telefonului la prima pornire.",
+    },
+    "tastatura": {
+        "label": "Tastatură",
+        "description": "Aplicația devine tastatura telefonului; logica Python "
+                       "poate schimba ce se scrie la fiecare tastă.",
+        "permission": "Se activează din Setări → Tastatură, ca orice tastatură nouă.",
+    },
+    "widget": {
+        "label": "Widget pe ecranul principal",
+        "description": "Cartonaș viu pe ecranul principal; apeși pe el și se "
+                       "deschide aplicația întreagă.",
+        "permission": "Îl adaugi tu pe ecranul principal, cu apăsare lungă → Widgeturi.",
+    },
+}
+DEFAULT_APP_TYPE = "normal"
 
 _PACKAGE_RE = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$")
 _ID_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -58,7 +164,132 @@ _ACTION_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 def is_python_android(project_type: str) -> bool:
-    return (project_type or "").strip().lower() == PROJECT_TYPE.lower()
+    """True pentru alegerea «Android» (drumul nou Python -> APK) și pentru
+    aliasul vechi «Python-Android» din checkpointuri. Ruta veche Kotlin e
+    doar «Android (Kotlin vechi)», explicită, și nu trece pe aici."""
+    return (project_type or "").strip().lower() in (
+        PROJECT_TYPE.lower(), LEGACY_ALIAS.lower())
+
+
+def normalize_theme(value: object) -> str:
+    theme = str(value or "").strip().lower()
+    return theme if theme in THEMES else DEFAULT_THEME
+
+
+def normalize_app_type(value: object) -> str:
+    app_type = str(value or "").strip().lower()
+    return app_type if app_type in APP_TYPES else DEFAULT_APP_TYPE
+
+
+def theme_values(theme: str) -> dict:
+    """Valorile temei pentru șablon (fără etichetele pentru om)."""
+    data = THEMES[normalize_theme(theme)]
+    return {k: v for k, v in data.items() if k not in ("label", "description")}
+
+
+def save_choice(project_dir: str | Path, app_type: str, theme: str) -> Path:
+    """Salvează alegerea explicită a lui Liviu (tip + design).
+
+    Alegerea lui bate ce scrie modelul în app.json/ui.json: robotul o citește
+    la validare și la împachetare, inclusiv la Continuă după repornire.
+    """
+    path = Path(project_dir) / CHOICE_REL
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(
+        {"app_type": normalize_app_type(app_type),
+         "theme": normalize_theme(theme)}, ensure_ascii=False, indent=2),
+        encoding="utf-8")
+    return path
+
+
+def load_choice(project_dir: str | Path) -> dict:
+    """Alegerea salvată a lui Liviu; {} dacă nu a ales (merg implicitele)."""
+    path = Path(project_dir) / CHOICE_REL
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    choice: dict = {}
+    if str(data.get("app_type") or "").strip().lower() in APP_TYPES:
+        choice["app_type"] = str(data["app_type"]).strip().lower()
+    if str(data.get("theme") or "").strip().lower() in THEMES:
+        choice["theme"] = str(data["theme"]).strip().lower()
+    return choice
+
+
+def choice_prompt_block(app_type: str, theme: str) -> str:
+    """Alegerea lui Liviu, pentru promptul arhitectului/muncitorului.
+
+    Română pentru om, valorile exacte în engleză pentru fișiere: modelul
+    scrie app_type/theme exact așa, robotul verifică și oricum impune
+    alegerea salvată.
+    """
+    app_type = normalize_app_type(app_type)
+    theme = normalize_theme(theme)
+    return (
+        "\n\n--- Alegerea lui Liviu pentru aplicația Android ---\n"
+        f"Tipul aplicației: {APP_TYPES[app_type]['label']} "
+        f"(app.json: \"app_type\": \"{app_type}\"). "
+        f"{APP_TYPES[app_type]['permission']}\n"
+        f"Designul: {THEMES[theme]['label']} "
+        f"(ui.json: \"theme\": \"{theme}\").\n"
+        "Write exactly those app_type and theme values; the factory robot "
+        "builds the matching fixed Android template and applies the theme. "
+        "Do not write Android/Kotlin code for the type or the design."
+    )
+
+
+def generate_preview_images(dest_dir: str | Path) -> dict[str, Path]:
+    """Poze de previzualizare pentru cele cinci designuri (determinist).
+
+    Desenează o aplicație mică de exemplu în fiecare temă cu PIL, dacă e
+    disponibil. Fără PIL întoarce {} — dialogul fabricii desenează atunci
+    previzualizările cu Qt, din aceleași valori THEMES.
+    """
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except ImportError:
+        return {}
+    dest = Path(dest_dir)
+    dest.mkdir(parents=True, exist_ok=True)
+    paths: dict[str, Path] = {}
+    for name, theme in THEMES.items():
+        img = Image.new("RGB", (360, 640), theme["background"])
+        draw = ImageDraw.Draw(img)
+        try:
+            font_title = ImageFont.load_default(size=30)
+            font_text = ImageFont.load_default(size=20)
+            font_small = ImageFont.load_default(size=17)
+        except TypeError:  # PIL vechi, fără size
+            font_title = font_text = font_small = ImageFont.load_default()
+        pad = int(theme["padding_dp"]) * 2
+        radius = int(theme["corner_dp"]) * 2
+        draw.rounded_rectangle([pad, pad, 360 - pad, 640 - pad],
+                               radius=radius, fill=theme["surface"],
+                               outline=theme["border"], width=2)
+        x = pad + 24
+        draw.text((x, pad + 28), "Aplicația mea", fill=theme["text"],
+                  font=font_title)
+        draw.text((x, pad + 82), "Un exemplu mic, în designul",
+                  fill=theme["muted"], font=font_text)
+        draw.text((x, pad + 110), theme["label"], fill=theme["muted"],
+                  font=font_text)
+        draw.rounded_rectangle([x, pad + 160, 360 - pad - 24, pad + 224],
+                               radius=radius, outline=theme["border"], width=2)
+        draw.text((x + 16, pad + 180), "Scrie aici…", fill=theme["muted"],
+                  font=font_text)
+        draw.rounded_rectangle([x, pad + 248, 360 - pad - 24, pad + 320],
+                               radius=radius, fill=theme["accent"])
+        draw.text((x + 16, pad + 272), "Apasă aici", fill=theme["on_accent"],
+                  font=font_text)
+        draw.text((x, pad + 352), "Rezultatul apare aici.",
+                  fill=theme["text"], font=font_small)
+        path = dest / f"design-{name}.png"
+        img.save(path)
+        paths[name] = path
+    return paths
 
 
 def worker_instructions() -> str:
@@ -74,16 +305,27 @@ def worker_instructions() -> str:
         "string, e.g. def on_search(values_json): values = json.loads("
         "values_json); return json.dumps({\"set_text\": {\"result\": \"...\"}, "
         "\"toast\": \"done\"}).\n"
-        "- ui.json describes the screen: {\"title\": \"App name\", \"elements\": "
+        "- ui.json describes the screen: {\"title\": \"App name\", \"theme\": "
+        "\"luminos\", \"elements\": "
         "[{\"id\": \"query\", \"type\": \"input\", \"hint\": \"Search\"}, "
         "{\"id\": \"go\", \"type\": \"button\", \"text\": \"Search\", \"action\": "
         "\"on_search\"}, {\"id\": \"result\", \"type\": \"text\", \"text\": \"\"}]}. "
         "Element types: title, text, input, button, list, checkbox, "
         "progress, spacer. Every button/checkbox action MUST name a function "
         "that exists in main.py. Optional \"on_start\": \"function_name\" runs "
-        "once when the app opens.\n"
+        "once when the app opens. \"theme\" is ONE word chosen by the user "
+        "from: luminos, intunecat, colorat, elegant, cald — the factory "
+        "template applies the design; never write colors or layouts yourself.\n"
         "- app.json: {\"name\": \"App Name\", \"package\": \"com.autodev.appname\", "
-        "\"version_name\": \"1.0\", \"version_code\": 1}. Add \"internet\": true "
+        "\"version_name\": \"1.0\", \"version_code\": 1, \"app_type\": \"normal\"}. "
+        "\"app_type\" is ONE word chosen by the user: normal (full screen), "
+        "bula (floating bubble), tastatura (keyboard), widget (home-screen "
+        "widget). The factory builds the matching fixed template; you still "
+        "write only Python + ui.json. For tastatura, an optional "
+        "on_key(values_json) function receives {\"key\": \"a\"} and may return "
+        "{\"insert\": \"text\"} or {\"delete\": true}; without it keys type "
+        "normally. For widget, an optional widget_text(values_json) function "
+        "returns {\"set_text\": {\"widget_text\": \"...\"}}. Add \"internet\": true "
         "only if the app really uses the network.\n"
         "- Pure-Python pip packages go in requirements.txt. Native packages "
         "may not exist for Android; prefer the standard library.\n"
@@ -95,14 +337,20 @@ def worker_instructions() -> str:
 def architect_instructions() -> str:
     """Regulile convenției pentru arhitect (Gemini), în română."""
     return (
-        "TIP SPECIAL Python-Android: muncitorul scrie DOAR Python, ui.json, "
+        "TIP SPECIAL Android (drumul nou Python -> APK, alegerea «Android»): "
+        "muncitorul scrie DOAR Python, ui.json, "
         "app.json și opțional requirements.txt. Fabrica împachetează "
         "determinist în APK prin Chaquopy, cu șablon Android fix. Planul NU "
         "conține fișiere Kotlin/Java/XML/Gradle. Planul conține obligatoriu "
         "main.py (funcțiile de acțiune), ui.json (elemente: title, text, "
         "input, button, list, checkbox, progress, spacer; fiecare buton are "
-        "\"action\" = numele unei funcții din main.py) și app.json (name, "
-        "package com.autodev.<nume>, version_name, version_code). Acțiunile "
+        "\"action\" = numele unei funcții din main.py; \"theme\" = un cuvânt "
+        "din luminos/intunecat/colorat/elegant/cald, ales de Liviu) și "
+        "app.json (name, package com.autodev.<nume>, version_name, "
+        "version_code, \"app_type\" = un cuvânt din "
+        "normal/bula/tastatura/widget, ales de Liviu). Tipul și designul le "
+        "face șablonul fix al robotului, nu muncitorul. Pentru tastatura, "
+        "main.py poate avea on_key; pentru widget, widget_text. Acțiunile "
         "primesc un șir JSON cu valorile ecranului și întorc un șir JSON "
         "{\"set_text\": {...}, \"set_list\": {...}, \"toast\": \"...\"}. "
         "entry_file este main.py."
@@ -119,6 +367,8 @@ class ConventionResult:
     app: dict = field(default_factory=dict)
     ui: dict = field(default_factory=dict)
     actions: list[str] = field(default_factory=list)
+    app_type: str = DEFAULT_APP_TYPE
+    theme: str = DEFAULT_THEME
 
 
 def _read_json(path: Path, label: str, problems: list[str]) -> dict:
@@ -154,7 +404,7 @@ def validate_convention(project_dir: str | Path) -> ConventionResult:
     for rel in REQUIRED_FILES:
         if not (base / rel).is_file():
             problems.append(
-                f"Lipsește {rel} — convenția Python-Android cere main.py, "
+                f"Lipsește {rel} — convenția Android (Python) cere main.py, "
                 "ui.json și app.json în rădăcina proiectului.")
     if problems:
         return ConventionResult(False, problems)
@@ -162,6 +412,29 @@ def validate_convention(project_dir: str | Path) -> ConventionResult:
     app = _read_json(base / "app.json", "app.json", problems)
     ui = _read_json(base / "ui.json", "ui.json", problems)
     functions = _main_functions(base, problems)
+
+    # Alegerea explicită a lui Liviu (tip + design, de la pornire) bate ce a
+    # scris modelul în app.json/ui.json; fără alegere merg valorile din
+    # fișiere, iar fără ele implicitele (normal + luminos).
+    choice = load_choice(base)
+    if "app_type" in choice:
+        app["app_type"] = choice["app_type"]
+    if "theme" in choice:
+        ui["theme"] = choice["theme"]
+    raw_app_type = str(app.get("app_type") or DEFAULT_APP_TYPE).strip().lower()
+    if raw_app_type not in APP_TYPES:
+        problems.append(
+            f'app.json: "app_type" necunoscut «{raw_app_type}»; tipurile sunt: '
+            f"{', '.join(APP_TYPES)}.")
+        raw_app_type = DEFAULT_APP_TYPE
+    raw_theme = str(ui.get("theme") or DEFAULT_THEME).strip().lower()
+    if raw_theme not in THEMES:
+        problems.append(
+            f'ui.json: "theme" necunoscut «{raw_theme}»; designurile sunt: '
+            f"{', '.join(THEMES)}.")
+        raw_theme = DEFAULT_THEME
+    app["app_type"] = raw_app_type
+    ui["theme"] = raw_theme
 
     name = str(app.get("name") or "").strip()
     if not name:
@@ -222,7 +495,17 @@ def validate_convention(project_dir: str | Path) -> ConventionResult:
                 f"ui.json: \"on_start\" numește funcția «{on_start}», care nu există în main.py.")
         else:
             actions.append(on_start)
-    return ConventionResult(not problems, problems, app, ui, actions)
+    # Funcțiile opționale ale tipurilor: dacă ui.json le numește, trebuie să
+    # existe; dacă tipul le folosește și există în main.py, sunt legate.
+    for key in ("on_key", "widget_text"):
+        named = str(ui.get(key) or "").strip()
+        if named and named not in functions:
+            problems.append(
+                f"ui.json: \"{key}\" numește funcția «{named}», care nu există în main.py.")
+        elif named:
+            actions.append(named)
+    return ConventionResult(not problems, problems, app, ui, actions,
+                            app_type=raw_app_type, theme=raw_theme)
 
 
 def normalize_plan_steps(steps: list[dict]) -> tuple[list[dict], list[str]]:
@@ -243,11 +526,13 @@ def normalize_plan_steps(steps: list[dict]) -> tuple[list[dict], list[str]]:
     defaults = {
         "app.json": ("App identity for the factory robot",
                      "Write app.json with name, package com.autodev.<appname>, "
-                     "version_name and version_code. No Android code."),
+                     "version_name, version_code and the user-chosen "
+                     "app_type word. No Android code."),
         "ui.json": ("Screen description for the fixed Android template",
-                    "Write ui.json: title plus elements (title, text, input, "
-                    "button, list, checkbox, progress, spacer). Every button "
-                    "action names a function in main.py."),
+                    "Write ui.json: title, the user-chosen theme word, plus "
+                    "elements (title, text, input, button, list, checkbox, "
+                    "progress, spacer). Every button action names a "
+                    "function in main.py."),
         "main.py": ("Python entry point with the action functions",
                     "Write main.py with one function per ui.json action. Each "
                     "action takes a JSON string of screen values and returns "
@@ -349,15 +634,70 @@ chaquopy {{
 '''
 
 
-def _manifest(app: dict) -> str:
-    name = (str(app.get("name") or "Aplicație")
+def _xml_escape(value: object) -> str:
+    return (str(value or "")
             .replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
             .replace('"', "&quot;"))
-    internet = ""
+
+
+def _manifest(app: dict) -> str:
+    """Manifestul șablonului, per tipul ales de Liviu.
+
+    normal: doar activitatea. bula: permisiunea specială overlay +
+    foreground service specialUse. tastatura: serviciul IME cu
+    BIND_INPUT_METHOD. widget: receiver-ul AppWidgetProvider.
+    """
+    name = _xml_escape(app.get("name") or "Aplicație")
+    app_type = normalize_app_type(app.get("app_type"))
+    permissions = ""
     if app.get("internet") is True:
-        internet = '\n    <uses-permission android:name="android.permission.INTERNET" />'
+        permissions += '\n    <uses-permission android:name="android.permission.INTERNET" />'
+    components = ""
+    if app_type == "bula":
+        permissions += (
+            '\n    <!-- Bula plutitoare: permisiune specială, acordată de utilizator din Setări -->'
+            '\n    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />'
+            '\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />'
+            '\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />'
+            '\n    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />')
+        components = """
+        <service
+            android:name=".BubbleService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Floating bubble that opens the app in miniature" />
+        </service>"""
+    elif app_type == "tastatura":
+        components = f"""
+        <service
+            android:name=".PythonKeyboardService"
+            android:label="{name}"
+            android:permission="android.permission.BIND_INPUT_METHOD"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.view.InputMethod" />
+            </intent-filter>
+            <meta-data
+                android:name="android.view.im"
+                android:resource="@xml/method" />
+        </service>"""
+    elif app_type == "widget":
+        components = f"""
+        <receiver
+            android:name=".WidgetProvider"
+            android:label="{name}"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_info" />
+        </receiver>"""
     return f'''<?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">{internet}
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">{permissions}
 
     <application
         android:name="com.chaquo.python.android.PyApplication"
@@ -366,12 +706,13 @@ def _manifest(app: dict) -> str:
         android:supportsRtl="true">
         <activity
             android:name=".MainActivity"
-            android:exported="true">
+            android:exported="true"
+            android:resizeableActivity="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-        </activity>
+        </activity>{components}
     </application>
 </manifest>
 '''
@@ -380,8 +721,16 @@ def _manifest(app: dict) -> str:
 _MAIN_ACTIVITY_JAVA = r'''package __PACKAGE__;
 
 import android.app.Activity;
+import android.content.Intent;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.provider.Settings;
 import android.view.View;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
@@ -420,19 +769,125 @@ public class MainActivity extends Activity {
     private final Map<String, CheckBox> checks = new HashMap<>();
     private final Map<String, ArrayAdapter<String>> lists = new HashMap<>();
     private final Map<String, ProgressBar> progresses = new HashMap<>();
+    // Tema aleasă de Liviu (cinci designuri fixe ale fabricii); valorile vin
+    // din ui.json -> theme_values, puse de robot la împachetare.
+    private int colorBackground = Color.parseColor("#F7F9FC");
+    private int colorSurface = Color.WHITE;
+    private int colorText = Color.parseColor("#17202B");
+    private int colorMuted = Color.parseColor("#5B6B7C");
+    private int colorAccent = Color.parseColor("#1E6FDB");
+    private int colorOnAccent = Color.WHITE;
+    private int colorBorder = Color.parseColor("#D7E0EA");
+    private int cornerDp = 10;
+    private int paddingDp = 16;
+    private int spacingDp = 6;
+    private int titleSp = 24;
+    private int textSp = 16;
+    private int buttonSp = 16;
+    private String fontFamily = "sans";
+    private String appType = "normal";
+
+    private void readTheme(JSONObject ui) {
+        appType = ui.optString("app_type", "normal");
+        JSONObject t = ui.optJSONObject("theme_values");
+        if (t == null) return;
+        colorBackground = Color.parseColor(t.optString("background", "#F7F9FC"));
+        colorSurface = Color.parseColor(t.optString("surface", "#FFFFFF"));
+        colorText = Color.parseColor(t.optString("text", "#17202B"));
+        colorMuted = Color.parseColor(t.optString("muted", "#5B6B7C"));
+        colorAccent = Color.parseColor(t.optString("accent", "#1E6FDB"));
+        colorOnAccent = Color.parseColor(t.optString("on_accent", "#FFFFFF"));
+        colorBorder = Color.parseColor(t.optString("border", "#D7E0EA"));
+        cornerDp = t.optInt("corner_dp", 10);
+        paddingDp = t.optInt("padding_dp", 16);
+        spacingDp = t.optInt("spacing_dp", 6);
+        titleSp = t.optInt("title_sp", 24);
+        textSp = t.optInt("text_sp", 16);
+        buttonSp = t.optInt("button_sp", 16);
+        fontFamily = t.optString("font", "sans");
+    }
+
+    private Typeface font(boolean bold) {
+        return Typeface.create(fontFamily, bold ? Typeface.BOLD : Typeface.NORMAL);
+    }
+
+    private GradientDrawable rounded(int fill, int stroke) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(fill);
+        d.setCornerRadius(dp(cornerDp));
+        if (stroke != 0) d.setStroke(Math.max(1, dp(1)), stroke);
+        return d;
+    }
+
+    private void addTypeHelper(LinearLayout root) {
+        // Butonul de pornire al tipului ales: bulă / tastatură / widget.
+        if ("normal".equals(appType)) return;
+        Button helper = new Button(this);
+        helper.setTextColor(colorOnAccent);
+        helper.setTextSize(buttonSp);
+        helper.setTypeface(font(true));
+        helper.setBackground(rounded(colorAccent, 0));
+        helper.setAllCaps(false);
+        if ("bula".equals(appType)) {
+            helper.setText("Pornește bula plutitoare");
+            helper.setOnClickListener(v -> startBubble());
+        } else if ("tastatura".equals(appType)) {
+            helper.setText("Activează tastatura (Setări)");
+            helper.setOnClickListener(v -> {
+                startActivity(new Intent(Settings.ACTION_INPUT_METHOD_SETTINGS));
+                Toast.makeText(this,
+                        "Activează tastatura aplicației, apoi alege-o ca tastatură curentă.",
+                        Toast.LENGTH_LONG).show();
+            });
+        } else if ("widget".equals(appType)) {
+            helper.setText("Cum adaug widgetul?");
+            helper.setOnClickListener(v -> Toast.makeText(this,
+                    "Apasă lung pe ecranul principal → Widgeturi → alege aplicația.",
+                    Toast.LENGTH_LONG).show());
+        } else {
+            return;
+        }
+        root.addView(helper, params());
+    }
+
+    private void startBubble() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                && !Settings.canDrawOverlays(this)) {
+            Toast.makeText(this,
+                    "Bula are nevoie de permisiunea «Afișare peste alte aplicații». "
+                            + "O acorzi tu din Setări, apoi apeși din nou butonul.",
+                    Toast.LENGTH_LONG).show();
+            Intent intent = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:" + getPackageName()));
+            startActivity(intent);
+            return;
+        }
+        Intent service = new Intent(this, BubbleService.class);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(service);
+        } else {
+            startService(service);
+        }
+        Toast.makeText(this, "Bula e pornită: o muți cu degetul, apeși pe ea "
+                + "pentru miniatură, apăsare lungă o închide.", Toast.LENGTH_LONG).show();
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         try {
             JSONObject ui = new JSONObject(readAsset("ui.json"));
+            readTheme(ui);
             setTitle(ui.optString("title", "Aplicație"));
             ScrollView scroll = new ScrollView(this);
+            scroll.setBackgroundColor(colorBackground);
             LinearLayout root = new LinearLayout(this);
             root.setOrientation(LinearLayout.VERTICAL);
-            int pad = dp(16);
+            root.setBackgroundColor(colorBackground);
+            int pad = dp(paddingDp);
             root.setPadding(pad, pad, pad, pad);
             scroll.addView(root);
+            addTypeHelper(root);
             JSONArray elements = ui.optJSONArray("elements");
             if (elements != null) {
                 for (int i = 0; i < elements.length(); i++) {
@@ -459,7 +914,7 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
-        p.setMargins(0, dp(6), 0, dp(6));
+        p.setMargins(0, dp(spacingDp), 0, dp(spacingDp));
         return p;
     }
 
@@ -472,7 +927,9 @@ public class MainActivity extends Activity {
             case "title": {
                 TextView view = new TextView(this);
                 view.setText(text);
-                view.setTextSize(24);
+                view.setTextSize(titleSp);
+                view.setTextColor(colorText);
+                view.setTypeface(font(true));
                 root.addView(view, params());
                 if (!id.isEmpty()) texts.put(id, view);
                 break;
@@ -480,6 +937,12 @@ public class MainActivity extends Activity {
             case "input": {
                 EditText view = new EditText(this);
                 view.setHint(el.optString("hint", text));
+                view.setTextColor(colorText);
+                view.setHintTextColor(colorMuted);
+                view.setTextSize(textSp);
+                view.setTypeface(font(false));
+                view.setBackground(rounded(colorSurface, colorBorder));
+                view.setPadding(dp(12), dp(10), dp(12), dp(10));
                 if (el.optBoolean("multiline", false)) {
                     view.setMinLines(3);
                 }
@@ -490,6 +953,11 @@ public class MainActivity extends Activity {
             case "button": {
                 Button view = new Button(this);
                 view.setText(text.isEmpty() ? id : text);
+                view.setTextColor(colorOnAccent);
+                view.setTextSize(buttonSp);
+                view.setTypeface(font(true));
+                view.setAllCaps(false);
+                view.setBackground(rounded(colorAccent, 0));
                 final String action = el.optString("action", "");
                 view.setOnClickListener(v -> runAction(action));
                 root.addView(view, params());
@@ -498,6 +966,9 @@ public class MainActivity extends Activity {
             case "checkbox": {
                 CheckBox view = new CheckBox(this);
                 view.setText(text);
+                view.setTextColor(colorText);
+                view.setTextSize(textSp);
+                view.setTypeface(font(false));
                 view.setChecked(el.optBoolean("checked", false));
                 final String action = el.optString("action", "");
                 if (!action.isEmpty()) {
@@ -537,7 +1008,9 @@ public class MainActivity extends Activity {
             default: {
                 TextView view = new TextView(this);
                 view.setText(text);
-                view.setTextSize(16);
+                view.setTextSize(textSp);
+                view.setTextColor(colorText);
+                view.setTypeface(font(false));
                 root.addView(view, params());
                 if (!id.isEmpty()) texts.put(id, view);
                 break;
@@ -649,6 +1122,547 @@ public class MainActivity extends Activity {
 '''
 
 
+
+_BUBBLE_SERVICE_JAVA = r'''package __PACKAGE__;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.Service;
+import android.content.Intent;
+import android.content.pm.ServiceInfo;
+import android.graphics.Color;
+import android.graphics.PixelFormat;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
+import android.os.IBinder;
+import android.provider.Settings;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.WindowManager;
+import android.widget.Button;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import com.chaquo.python.PyObject;
+import com.chaquo.python.Python;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+
+/**
+ * Bula plutitoare a fabricii: cerc mutabil peste alte aplicații (overlay cu
+ * permisiunea specială SYSTEM_ALERT_WINDOW, acordată de utilizator din
+ * Setări). Apăsare = aplicația în miniatură (panou cu butoanele din
+ * ui.json, acțiuni Python), apăsare lungă pe bulă = închidere.
+ * Generat de robotul python_android.py — nu se editează de mână.
+ */
+public class BubbleService extends Service {
+    private WindowManager windowManager;
+    private TextView bubble;
+    private LinearLayout panel;
+    private TextView panelResult;
+    private WindowManager.LayoutParams bubbleParams;
+    private WindowManager.LayoutParams panelParams;
+    private JSONObject ui;
+    private int colorAccent = Color.parseColor("#1E6FDB");
+    private int colorOnAccent = Color.WHITE;
+    private int colorSurface = Color.WHITE;
+    private int colorText = Color.parseColor("#17202B");
+    private int cornerDp = 14;
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        startAsForeground();
+        if (bubble == null) {
+            try {
+                ui = new JSONObject(readAsset("ui.json"));
+                JSONObject t = ui.optJSONObject("theme_values");
+                if (t != null) {
+                    colorAccent = Color.parseColor(t.optString("accent", "#1E6FDB"));
+                    colorOnAccent = Color.parseColor(t.optString("on_accent", "#FFFFFF"));
+                    colorSurface = Color.parseColor(t.optString("surface", "#FFFFFF"));
+                    colorText = Color.parseColor(t.optString("text", "#17202B"));
+                    cornerDp = t.optInt("corner_dp", 14);
+                }
+            } catch (Exception ignored) {
+                ui = new JSONObject();
+            }
+            showBubble();
+        }
+        return START_STICKY;
+    }
+
+    private void startAsForeground() {
+        String channelId = "bula_plutitoare";
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationChannel channel = new NotificationChannel(
+                    channelId, "Bulă plutitoare", NotificationManager.IMPORTANCE_LOW);
+            NotificationManager manager = getSystemService(NotificationManager.class);
+            if (manager != null) manager.createNotificationChannel(channel);
+        }
+        Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                ? new Notification.Builder(this, channelId)
+                : new Notification.Builder(this);
+        Notification notification = builder
+                .setContentTitle("Bula plutitoare e pornită")
+                .setContentText("Apasă pe bulă pentru miniatură; apăsare lungă o închide.")
+                .setSmallIcon(android.R.drawable.ic_dialog_info)
+                .build();
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(1, notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+        } else {
+            startForeground(1, notification);
+        }
+    }
+
+    private int dp(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    private int overlayType() {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                : WindowManager.LayoutParams.TYPE_PHONE;
+    }
+
+    private GradientDrawable circle(int fill) {
+        GradientDrawable d = new GradientDrawable();
+        d.setShape(GradientDrawable.OVAL);
+        d.setColor(fill);
+        return d;
+    }
+
+    private GradientDrawable rounded(int fill) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(fill);
+        d.setCornerRadius(dp(cornerDp));
+        return d;
+    }
+
+    private void showBubble() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                && !Settings.canDrawOverlays(this)) {
+            Toast.makeText(this, "Lipsește permisiunea «Afișare peste alte aplicații».",
+                    Toast.LENGTH_LONG).show();
+            stopSelf();
+            return;
+        }
+        windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
+        bubble = new TextView(this);
+        String title = ui.optString("title", "Aplicație");
+        bubble.setText(title.isEmpty() ? "●" : title.substring(0, 1).toUpperCase());
+        bubble.setTextColor(colorOnAccent);
+        bubble.setTextSize(22);
+        bubble.setGravity(Gravity.CENTER);
+        bubble.setBackground(circle(colorAccent));
+        bubbleParams = new WindowManager.LayoutParams(
+                dp(60), dp(60), overlayType(),
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                PixelFormat.TRANSLUCENT);
+        bubbleParams.gravity = Gravity.TOP | Gravity.START;
+        bubbleParams.x = dp(16);
+        bubbleParams.y = dp(160);
+        bubble.setOnTouchListener(new View.OnTouchListener() {
+            private int startX;
+            private int startY;
+            private float touchX;
+            private float touchY;
+            private long downAt;
+            private boolean moved;
+
+            @Override
+            public boolean onTouch(View v, MotionEvent event) {
+                switch (event.getAction()) {
+                    case MotionEvent.ACTION_DOWN:
+                        startX = bubbleParams.x;
+                        startY = bubbleParams.y;
+                        touchX = event.getRawX();
+                        touchY = event.getRawY();
+                        downAt = System.currentTimeMillis();
+                        moved = false;
+                        return true;
+                    case MotionEvent.ACTION_MOVE:
+                        int dx = Math.round(event.getRawX() - touchX);
+                        int dy = Math.round(event.getRawY() - touchY);
+                        if (Math.abs(dx) > dp(6) || Math.abs(dy) > dp(6)) moved = true;
+                        bubbleParams.x = startX + dx;
+                        bubbleParams.y = startY + dy;
+                        windowManager.updateViewLayout(bubble, bubbleParams);
+                        if (panel != null) {
+                            panelParams.x = bubbleParams.x;
+                            panelParams.y = bubbleParams.y + dp(68);
+                            windowManager.updateViewLayout(panel, panelParams);
+                        }
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                        long held = System.currentTimeMillis() - downAt;
+                        if (!moved && held > 700) {
+                            stopSelf();
+                        } else if (!moved) {
+                            togglePanel();
+                        }
+                        return true;
+                    default:
+                        return false;
+                }
+            }
+        });
+        windowManager.addView(bubble, bubbleParams);
+    }
+
+    private void togglePanel() {
+        if (panel != null) {
+            windowManager.removeView(panel);
+            panel = null;
+            return;
+        }
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setBackground(rounded(colorSurface));
+        int pad = dp(14);
+        content.setPadding(pad, pad, pad, pad);
+        TextView titleView = new TextView(this);
+        titleView.setText(ui.optString("title", "Aplicație"));
+        titleView.setTextColor(colorText);
+        titleView.setTextSize(19);
+        content.addView(titleView);
+        panelResult = new TextView(this);
+        panelResult.setTextColor(colorText);
+        panelResult.setTextSize(15);
+        content.addView(panelResult);
+        JSONArray elements = ui.optJSONArray("elements");
+        if (elements != null) {
+            for (int i = 0; i < elements.length(); i++) {
+                JSONObject el = elements.optJSONObject(i);
+                if (el == null || !"button".equals(el.optString("type"))) continue;
+                Button button = new Button(this);
+                button.setText(el.optString("text", el.optString("id", "Buton")));
+                button.setTextColor(colorOnAccent);
+                button.setAllCaps(false);
+                button.setBackground(rounded(colorAccent));
+                final String action = el.optString("action", "");
+                button.setOnClickListener(v -> runAction(action));
+                content.addView(button);
+            }
+        }
+        Button openFull = new Button(this);
+        openFull.setText("Deschide aplicația întreagă");
+        openFull.setAllCaps(false);
+        openFull.setOnClickListener(v -> {
+            Intent launch = new Intent(this, MainActivity.class);
+            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(launch);
+        });
+        content.addView(openFull);
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(content);
+        panel = new LinearLayout(this);
+        panel.addView(scroll);
+        panelParams = new WindowManager.LayoutParams(
+                dp(300), WindowManager.LayoutParams.WRAP_CONTENT, overlayType(),
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                PixelFormat.TRANSLUCENT);
+        panelParams.gravity = Gravity.TOP | Gravity.START;
+        panelParams.x = bubbleParams.x;
+        panelParams.y = bubbleParams.y + dp(68);
+        windowManager.addView(panel, panelParams);
+    }
+
+    private void runAction(String action) {
+        if (action == null || action.isEmpty()) return;
+        new Thread(() -> {
+            String text;
+            try {
+                PyObject module = Python.getInstance().getModule("main");
+                PyObject answer = module.callAttr(action, "{}");
+                JSONObject result = new JSONObject(
+                        answer == null ? "{}" : answer.toString());
+                String toast = result.optString("toast", "");
+                JSONObject setText = result.optJSONObject("set_text");
+                StringBuilder sb = new StringBuilder();
+                if (setText != null) {
+                    java.util.Iterator<String> keys = setText.keys();
+                    while (keys.hasNext()) {
+                        String id = keys.next();
+                        if (sb.length() > 0) sb.append('\n');
+                        sb.append(setText.optString(id, ""));
+                    }
+                }
+                if (!toast.isEmpty()) {
+                    if (sb.length() > 0) sb.append('\n');
+                    sb.append(toast);
+                }
+                text = sb.toString();
+            } catch (Exception e) {
+                text = "Eroare Python: " + e.getMessage();
+            }
+            final String finalText = text;
+            if (panelResult != null) {
+                panelResult.post(() -> panelResult.setText(finalText));
+            }
+        }).start();
+    }
+
+    private String readAsset(String name) throws Exception {
+        StringBuilder sb = new StringBuilder();
+        try (InputStream in = getAssets().open(name);
+             BufferedReader reader = new BufferedReader(
+                     new InputStreamReader(in, StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                sb.append(line).append('\n');
+            }
+        }
+        return sb.toString();
+    }
+
+    @Override
+    public void onDestroy() {
+        if (windowManager != null) {
+            if (panel != null) windowManager.removeView(panel);
+            if (bubble != null) windowManager.removeView(bubble);
+        }
+        panel = null;
+        bubble = null;
+        super.onDestroy();
+    }
+}
+'''
+
+_KEYBOARD_SERVICE_JAVA = r'''package __PACKAGE__;
+
+import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
+import android.inputmethodservice.InputMethodService;
+import android.view.View;
+import android.view.inputmethod.InputConnection;
+import android.widget.Button;
+import android.widget.LinearLayout;
+import android.widget.Toast;
+
+import com.chaquo.python.PyObject;
+import com.chaquo.python.Python;
+
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+
+/**
+ * Tastatura fabricii: serviciu IME fix, taste desenate din șablon, logica
+ * opțională în Python (on_key în main.py). Fără on_key tastele scriu normal.
+ * Generat de robotul python_android.py — nu se editează de mână.
+ */
+public class PythonKeyboardService extends InputMethodService {
+    private boolean shift = false;
+    private boolean hasOnKey = false;
+    private int colorBackground = Color.parseColor("#F7F9FC");
+    private int colorSurface = Color.WHITE;
+    private int colorText = Color.parseColor("#17202B");
+    private int colorAccent = Color.parseColor("#1E6FDB");
+    private int colorOnAccent = Color.WHITE;
+    private int cornerDp = 10;
+
+    @Override
+    public View onCreateInputView() {
+        readTheme();
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(colorBackground);
+        int pad = dp(6);
+        root.setPadding(pad, pad, pad, pad);
+        String[] rows = {"1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm"};
+        for (String row : rows) {
+            LinearLayout line = new LinearLayout(this);
+            line.setOrientation(LinearLayout.HORIZONTAL);
+            for (int i = 0; i < row.length(); i++) {
+                line.addView(keyButton(String.valueOf(row.charAt(i)), 1f));
+            }
+            root.addView(line);
+        }
+        LinearLayout bottom = new LinearLayout(this);
+        bottom.setOrientation(LinearLayout.HORIZONTAL);
+        bottom.addView(keyButton("⇧", 1.4f));
+        bottom.addView(keyButton("spațiu", 4f));
+        bottom.addView(keyButton("⌫", 1.4f));
+        bottom.addView(keyButton("⏎", 1.4f));
+        root.addView(bottom);
+        return root;
+    }
+
+    private int dp(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    private void readTheme() {
+        try {
+            StringBuilder sb = new StringBuilder();
+            try (InputStream in = getAssets().open("ui.json");
+                 BufferedReader reader = new BufferedReader(
+                         new InputStreamReader(in, StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = reader.readLine()) != null) sb.append(line);
+            }
+            JSONObject ui = new JSONObject(sb.toString());
+            hasOnKey = !ui.optString("on_key", "").isEmpty();
+            JSONObject t = ui.optJSONObject("theme_values");
+            if (t != null) {
+                colorBackground = Color.parseColor(t.optString("background", "#F7F9FC"));
+                colorSurface = Color.parseColor(t.optString("surface", "#FFFFFF"));
+                colorText = Color.parseColor(t.optString("text", "#17202B"));
+                colorAccent = Color.parseColor(t.optString("accent", "#1E6FDB"));
+                colorOnAccent = Color.parseColor(t.optString("on_accent", "#FFFFFF"));
+                cornerDp = t.optInt("corner_dp", 10);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private Button keyButton(String label, float weight) {
+        Button button = new Button(this);
+        button.setText(label);
+        button.setAllCaps(false);
+        button.setTextSize(16);
+        boolean special = label.length() > 1 || "⇧⌫⏎".contains(label);
+        button.setTextColor(special ? colorOnAccent : colorText);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(special ? colorAccent : colorSurface);
+        bg.setCornerRadius(dp(cornerDp));
+        button.setBackground(bg);
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
+                0, dp(52), weight);
+        p.setMargins(dp(2), dp(2), dp(2), dp(2));
+        button.setLayoutParams(p);
+        button.setOnClickListener(v -> onKey(label));
+        return button;
+    }
+
+    private void onKey(String label) {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null) return;
+        if ("⇧".equals(label)) {
+            shift = !shift;
+            setInputView(onCreateInputView());
+            return;
+        }
+        String key = label;
+        if ("spațiu".equals(label)) key = " ";
+        else if ("⌫".equals(label)) key = "backspace";
+        else if ("⏎".equals(label)) key = "enter";
+        else if (shift && label.length() == 1) key = label.toUpperCase();
+        if (hasOnKey) {
+            try {
+                PyObject module = Python.getInstance().getModule("main");
+                JSONObject values = new JSONObject();
+                values.put("key", key);
+                PyObject answer = module.callAttr("on_key", values.toString());
+                JSONObject result = new JSONObject(
+                        answer == null ? "{}" : answer.toString());
+                if (result.optBoolean("delete", false)) {
+                    ic.deleteSurroundingText(1, 0);
+                }
+                String insert = result.optString("insert", "");
+                if (!insert.isEmpty()) ic.commitText(insert, 1);
+                String toast = result.optString("toast", "");
+                if (!toast.isEmpty()) {
+                    Toast.makeText(this, toast, Toast.LENGTH_SHORT).show();
+                }
+                if (shift && label.length() == 1) {
+                    shift = false;
+                    setInputView(onCreateInputView());
+                }
+                return;
+            } catch (Exception e) {
+                Toast.makeText(this, "Eroare Python la tastă: " + e.getMessage(),
+                        Toast.LENGTH_SHORT).show();
+                // Cădem pe scrierea normală, tastatura nu rămâne moartă.
+            }
+        }
+        if ("backspace".equals(key)) {
+            ic.deleteSurroundingText(1, 0);
+        } else if ("enter".equals(key)) {
+            ic.commitText("\n", 1);
+        } else {
+            ic.commitText(key, 1);
+        }
+        if (shift && label.length() == 1) {
+            shift = false;
+            setInputView(onCreateInputView());
+        }
+    }
+}
+'''
+
+_WIDGET_PROVIDER_JAVA = r'''package __PACKAGE__;
+
+import android.app.PendingIntent;
+import android.appwidget.AppWidgetManager;
+import android.appwidget.AppWidgetProvider;
+import android.content.Context;
+import android.content.Intent;
+import android.widget.RemoteViews;
+
+import com.chaquo.python.PyObject;
+import com.chaquo.python.Python;
+
+import org.json.JSONObject;
+
+/**
+ * Widgetul fabricii pe ecranul principal: titlu + text (din Python,
+ * widget_text în main.py, dacă există), apăsare = deschide aplicația.
+ * Generat de robotul python_android.py — nu se editează de mână.
+ */
+public class WidgetProvider extends AppWidgetProvider {
+    @Override
+    public void onUpdate(Context context, AppWidgetManager manager, int[] widgetIds) {
+        String text = "";
+        try {
+            PyObject module = Python.getInstance().getModule("main");
+            PyObject answer = module.callAttr("widget_text", "{}");
+            JSONObject result = new JSONObject(
+                    answer == null ? "{}" : answer.toString());
+            JSONObject setText = result.optJSONObject("set_text");
+            if (setText != null) {
+                text = setText.optString("widget_text", "");
+            }
+            if (text.isEmpty()) text = result.optString("text", "");
+        } catch (Exception ignored) {
+            // Fără widget_text în Python, widgetul arată titlul aplicației.
+        }
+        for (int widgetId : widgetIds) {
+            RemoteViews views = new RemoteViews(
+                    context.getPackageName(), R.layout.widget_layout);
+            if (!text.isEmpty()) {
+                views.setTextViewText(R.id.widget_text, text);
+            }
+            Intent launch = new Intent(context, MainActivity.class);
+            PendingIntent pending = PendingIntent.getActivity(
+                    context, 0, launch,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            views.setOnClickPendingIntent(R.id.widget_root, pending);
+            manager.updateAppWidget(widgetId, views);
+        }
+    }
+}
+'''
+
 @dataclass
 class PackageResult:
     status: str  # "ok" | "skipped" | "failed"
@@ -724,9 +1738,72 @@ def generate_template(project_dir: str | Path, convention: ConventionResult,
     java_dir = dest / "app" / "src" / "main" / "java" / Path(*package.split("."))
     _write(java_dir / "MainActivity.java",
            _MAIN_ACTIVITY_JAVA.replace("__PACKAGE__", package))
+    # Șablonul fix al tipului ales de Liviu (doar piesa tipului, nu toate).
+    app_type = convention.app_type
+    res_dir = dest / "app" / "src" / "main" / "res"
+    if app_type == "bula":
+        _write(java_dir / "BubbleService.java",
+               _BUBBLE_SERVICE_JAVA.replace("__PACKAGE__", package))
+    elif app_type == "tastatura":
+        _write(java_dir / "PythonKeyboardService.java",
+               _KEYBOARD_SERVICE_JAVA.replace("__PACKAGE__", package))
+        _write(res_dir / "xml" / "method.xml",
+               '<?xml version="1.0" encoding="utf-8"?>\n'
+               '<input-method xmlns:android="http://schemas.android.com/apk/res/android">\n'
+               '    <subtype\n'
+               f'        android:label="{_xml_escape(app.get("name") or "Tastatură")}"\n'
+               '        android:imeSubtypeLocale="ro_RO"\n'
+               '        android:imeSubtypeMode="keyboard" />\n'
+               '</input-method>\n')
+    elif app_type == "widget":
+        _write(java_dir / "WidgetProvider.java",
+               _WIDGET_PROVIDER_JAVA.replace("__PACKAGE__", package))
+        theme = theme_values(convention.theme)
+        _write(res_dir / "layout" / "widget_layout.xml",
+               '<?xml version="1.0" encoding="utf-8"?>\n'
+               '<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"\n'
+               '    android:id="@+id/widget_root"\n'
+               '    android:layout_width="match_parent"\n'
+               '    android:layout_height="match_parent"\n'
+               '    android:orientation="vertical"\n'
+               f'    android:background="{theme["surface"]}"\n'
+               '    android:padding="14dp">\n'
+               '    <TextView\n'
+               '        android:id="@+id/widget_title"\n'
+               '        android:layout_width="match_parent"\n'
+               '        android:layout_height="wrap_content"\n'
+               f'        android:text="{_xml_escape(app.get("name") or "Aplicație")}"\n'
+               f'        android:textColor="{theme["text"]}"\n'
+               '        android:textSize="17sp"\n'
+               '        android:textStyle="bold" />\n'
+               '    <TextView\n'
+               '        android:id="@+id/widget_text"\n'
+               '        android:layout_width="match_parent"\n'
+               '        android:layout_height="wrap_content"\n'
+               '        android:text="Apasă pentru a deschide aplicația"\n'
+               f'        android:textColor="{theme["muted"]}"\n'
+               '        android:textSize="14sp" />\n'
+               '</LinearLayout>\n')
+        _write(res_dir / "xml" / "widget_info.xml",
+               '<?xml version="1.0" encoding="utf-8"?>\n'
+               '<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"\n'
+               '    android:minWidth="180dp"\n'
+               '    android:minHeight="80dp"\n'
+               '    android:targetCellWidth="3"\n'
+               '    android:targetCellHeight="2"\n'
+               '    android:updatePeriodMillis="1800000"\n'
+               '    android:initialLayout="@layout/widget_layout"\n'
+               '    android:resizeMode="horizontal|vertical"\n'
+               '    android:widgetCategory="home_screen" />\n')
     assets = dest / "app" / "src" / "main" / "assets"
     assets.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(base / "ui.json", assets / "ui.json")
+    # Copia din assets poartă alegerea rezolvată (tip + valori de temă);
+    # ui.json-ul lui Liviu/modelului rămâne neatins pe disc.
+    ui_assets = dict(convention.ui)
+    ui_assets["app_type"] = convention.app_type
+    ui_assets["theme"] = convention.theme
+    ui_assets["theme_values"] = theme_values(convention.theme)
+    _write(assets / "ui.json", json.dumps(ui_assets, ensure_ascii=False, indent=2))
     _copy_python_sources(base, dest / "app" / "src" / "main" / "python")
     if has_requirements:
         shutil.copyfile(base / "requirements.txt", dest / "app" / "requirements.txt")
@@ -747,19 +1824,25 @@ def package_python_android(project_dir: str | Path, emit: Emit,
     """Validează, generează șablonul și compilează APK-ul. Raportare cinstită:
     fără gradlew build-ul e SĂRIT (nu succes), fără APK după build e eșec."""
     base = Path(project_dir)
-    emit("🤖🐍 Robotul Python-Android: verific convenția (main.py + ui.json + app.json)…")
+    emit("🤖🐍 Robotul Android (Python -> APK): verific convenția "
+         "(main.py + ui.json + app.json)…")
     convention = validate_convention(base)
     if not convention.ok:
         for problem in convention.problems:
             emit(f"✘ {problem}")
         return PackageResult(
             "failed",
-            "Convenția Python-Android nu e respectată: " + "; ".join(convention.problems))
+            "Convenția Android (Python) nu e respectată: "
+            + "; ".join(convention.problems))
     emit(f"✔ Convenție bună: {len(convention.actions)} acțiune(i) legate de funcții din main.py.")
+    emit(f"🎨 Tip ales: {APP_TYPES[convention.app_type]['label']} · "
+         f"Design: {THEMES[convention.theme]['label']}. "
+         f"{APP_TYPES[convention.app_type]['permission']}")
 
     dest = generate_template(base, convention, template_dir)
     emit(f"🤖 Șablon Android fix generat în {GENERATED_REL}/ "
-         f"(Chaquopy {CHAQUOPY_VERSION}, Python {PYTHON_VERSION} în APK).")
+         f"(tip «{convention.app_type}», design «{convention.theme}», "
+         f"Chaquopy {CHAQUOPY_VERSION}, Python {PYTHON_VERSION} în APK).")
     if not run_build:
         return PackageResult("skipped",
                              "Șablon generat; compilarea APK a fost sărită la cerere.")

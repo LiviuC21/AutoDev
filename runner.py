@@ -864,7 +864,8 @@ def detect_project_type(project_dir: str | Path) -> Optional[tuple[str, str]]:
         return False
 
     if all((base / rel).is_file() for rel in ("main.py", "ui.json", "app.json")):
-        return "Python-Android", "main.py + ui.json + app.json (convenția robotului Chaquopy)"
+        return "Android", ("main.py + ui.json + app.json (convenția robotului "
+                           "Python -> APK, alegerea «Android»)")
     manifest = find("AndroidManifest.xml", "app/src/main") or find("AndroidManifest.xml")
     settings_gradle = has("settings.gradle.kts", "settings.gradle")
     app_gradle = has("app/build.gradle.kts", "app/build.gradle")
@@ -876,7 +877,9 @@ def detect_project_type(project_dir: str | Path) -> Optional[tuple[str, str]]:
             evidence.append("app/build.gradle.kts")
         if manifest:
             evidence.append(manifest)
-        return "Android", " + ".join(evidence)
+        # Proiect Android vechi (Kotlin/Gradle): detectat ca ruta veche
+        # explicită, ca alegerea nouă «Android» să nu-l strice tăcut.
+        return "Android (Kotlin vechi)", " + ".join(evidence)
 
     if has("CMakeLists.txt", "Makefile", "makefile") and any_suffix({".cpp", ".cc", ".cxx"}):
         return "C++", "CMakeLists.txt/Makefile + surse .cpp"
@@ -904,6 +907,19 @@ def project_type_mismatch_message(selected_type: str,
     selected = (selected_type or "").strip()
     if not selected or selected.lower() == detected_type.lower():
         return None
+    # Aliasul vechi «Python-Android» = alegerea nouă «Android» (checkpointuri).
+    if selected.lower() == "python-android" and detected_type == "Android":
+        return None
+    if selected.lower() == "android" and detected_type == "Android (Kotlin vechi)":
+        return (
+            "⛔ Proiectul de pe disc e un Android vechi, Kotlin/Gradle "
+            f"({evidence}), iar alegerea «Android» înseamnă acum drumul nou "
+            "Python -> APK. Opresc rularea fără să ating vreun fișier, ca "
+            "proiectul vechi să nu fie stricat tăcut. Dacă vrei să continui "
+            "proiectul vechi, schimbă selectorul pe «Android (Kotlin vechi)» "
+            "și pornește din nou; pentru o aplicație nouă pe drumul Python, "
+            "alege un folder nou cu selectorul pe «Android»."
+        )
     return (
         f"⛔ Tip de proiect nepotrivit: tipul selectat e «{selected}», dar structura "
         f"proiectului de pe disc e «{detected_type}» ({evidence}). Opresc rularea fără "

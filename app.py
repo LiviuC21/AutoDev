@@ -60,6 +60,10 @@ from config import (
 )
 from model_rules import SETTING_HELP, local_model_label, profile_for, supports_thinking
 from github_manager import push_project
+from python_android import (
+    APP_TYPES, DEFAULT_APP_TYPE, DEFAULT_THEME, THEMES,
+    choice_prompt_block, is_python_android, save_choice,
+)
 from bibliotecar import Librarian
 from munca_usoara import (
     easy_help_block, emulator_smoke, name_dictionary, name_problems,
@@ -6405,9 +6409,10 @@ class PipelineWorker(QThread):
             else:
                 self.console.emit("ℹ Android Studio nu e deschis (bifa e oprită, ca să nu consume RAM); compilarea merge prin Gradle.")
 
-        if (self.project_type or "").strip().lower() == "python-android":
-            self.console.emit("🤖🐍 Python-Android: muncitorul scrie doar Python + ui.json + app.json; "
-                              "fabrica împachetează în APK prin Chaquopy, fără Kotlin.")
+        if is_python_android(self.project_type):
+            self.console.emit("🤖🐍 Android (drumul nou): muncitorul scrie doar Python + ui.json + app.json; "
+                              "fabrica împachetează în APK prin Chaquopy, fără Kotlin. "
+                              "Ruta veche e doar «Android (Kotlin vechi)», aleasă explicit.")
         files = list_project_files(self.project_dir)
         self.agent_log.emit("📐 Gemini planifică proiectul…", "info")
         plan = architect.plan(self.text, self.project_type, files,
@@ -6681,6 +6686,153 @@ class ExportWorker(QThread):
             self.done.emit(False, "Export oprit de utilizator.")
         except Exception as exc:  # noqa: BLE001
             self.done.emit(False, f"Eroare la export: {exc}")
+
+def _theme_preview_pixmap(theme: dict, width: int = 150, height: int = 267) -> QPixmap:
+    """Poza de previzualizare a unui design: aplicație mică de exemplu,
+    desenată determinist cu Qt din valorile temei (fără dependențe noi)."""
+    # Import local: testele cu stub-uri Qt nu cunosc QFont/QPainter/QPixmap,
+    # iar dialogul e singurul loc care le folosește.
+    from PyQt6.QtGui import QFont, QPainter, QPixmap
+    pixmap = QPixmap(width, height)
+    pixmap.fill(QColor(theme["background"]))
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    scale = width / 360.0
+    pad = max(8, int(theme["padding_dp"] * 2 * scale))
+    radius = max(4, int(theme["corner_dp"] * 2 * scale))
+    painter.setPen(QColor(theme["border"]))
+    painter.setBrush(QColor(theme["surface"]))
+    painter.drawRoundedRect(pad, pad, width - 2 * pad, height - 2 * pad,
+                            radius, radius)
+    x = pad + int(24 * scale)
+    inner_w = width - 2 * pad - int(48 * scale)
+    painter.setPen(QColor(theme["text"]))
+    painter.setFont(QFont(theme["font"], max(10, int(15 * scale) + 4), QFont.Weight.Bold))
+    painter.drawText(x, pad + int(52 * scale), "Aplicația mea")
+    painter.setPen(QColor(theme["muted"]))
+    painter.setFont(QFont(theme["font"], max(8, int(11 * scale) + 3)))
+    painter.drawText(x, pad + int(92 * scale), "Un exemplu mic, în designul")
+    painter.drawText(x, pad + int(118 * scale), theme["label"])
+    painter.setPen(QColor(theme["border"]))
+    painter.setBrush(QColor(theme["surface"]))
+    painter.drawRoundedRect(x, pad + int(150 * scale), inner_w,
+                            int(56 * scale), radius, radius)
+    painter.setPen(QColor(theme["muted"]))
+    painter.drawText(x + int(14 * scale), pad + int(186 * scale), "Scrie aici…")
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor(theme["accent"]))
+    painter.drawRoundedRect(x, pad + int(226 * scale), inner_w,
+                            int(64 * scale), radius, radius)
+    painter.setPen(QColor(theme["on_accent"]))
+    painter.setFont(QFont(theme["font"], max(9, int(12 * scale) + 3), QFont.Weight.Bold))
+    painter.drawText(x + int(14 * scale), pad + int(266 * scale), "Apasă aici")
+    painter.setPen(QColor(theme["text"]))
+    painter.setFont(QFont(theme["font"], max(8, int(10 * scale) + 3)))
+    painter.drawText(x, pad + int(330 * scale), "Rezultatul apare aici.")
+    painter.end()
+    return pixmap
+
+
+class AndroidChoiceDialog(QDialog):
+    """Întrebarea de la pornire pentru alegerea «Android» (designul lui Liviu):
+    cum vrea aplicația (normală / bulă / tastatură / widget) și ce design
+    din cinci, cu poze de previzualizare. Muncitorul scrie tot doar Python."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Aplicația Android — tip și design")
+        self.resize(980, 720)
+        self._type_group = QButtonGroup(self)
+        self._theme_group = QButtonGroup(self)
+
+        root = QVBoxLayout(self)
+        intro = QLabel(
+            "Cum vrei să fie aplicația? Muncitorul scrie Python, fabrica o "
+            "împachetează în APK și face interfața după alegerea ta.")
+        intro.setWordWrap(True)
+        intro.setStyleSheet("color: #8ab4f8; font-weight: bold; padding: 4px 0 8px 0;")
+        root.addWidget(intro)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        container = QWidget()
+        layout = QVBoxLayout(container)
+        layout.setSpacing(12)
+
+        type_title = QLabel("1. Tipul aplicației")
+        type_title.setStyleSheet("font-weight: bold; color: #dfe1e5;")
+        layout.addWidget(type_title)
+        for key, info in APP_TYPES.items():
+            card = QFrame()
+            card.setStyleSheet(
+                "QFrame { background-color: #25272a; border: 1px solid #3c3f41; "
+                "border-radius: 8px; padding: 8px; }")
+            card_layout = QVBoxLayout(card)
+            radio = QRadioButton(info["label"])
+            radio.setStyleSheet("border: none; font-weight: bold;")
+            radio.setProperty("choice_key", key)
+            if key == DEFAULT_APP_TYPE:
+                radio.setChecked(True)
+            self._type_group.addButton(radio)
+            card_layout.addWidget(radio)
+            desc = QLabel(f"{info['description']}\n{info['permission']}")
+            desc.setWordWrap(True)
+            desc.setStyleSheet("border: none; color: #b8bec7;")
+            card_layout.addWidget(desc)
+            layout.addWidget(card)
+
+        theme_title = QLabel("2. Designul (alege după poză)")
+        theme_title.setStyleSheet("font-weight: bold; color: #dfe1e5;")
+        layout.addWidget(theme_title)
+        themes_row = QHBoxLayout()
+        themes_row.setSpacing(10)
+        for key, theme in THEMES.items():
+            card = QFrame()
+            card.setStyleSheet(
+                "QFrame { background-color: #25272a; border: 1px solid #3c3f41; "
+                "border-radius: 8px; padding: 8px; }")
+            card_layout = QVBoxLayout(card)
+            picture = QLabel()
+            picture.setPixmap(_theme_preview_pixmap(theme))
+            picture.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            picture.setStyleSheet("border: none;")
+            card_layout.addWidget(picture)
+            radio = QRadioButton(theme["label"])
+            radio.setStyleSheet("border: none; font-weight: bold;")
+            radio.setProperty("choice_key", key)
+            if key == DEFAULT_THEME:
+                radio.setChecked(True)
+            self._theme_group.addButton(radio)
+            card_layout.addWidget(radio)
+            desc = QLabel(theme["description"])
+            desc.setWordWrap(True)
+            desc.setStyleSheet("border: none; color: #b8bec7;")
+            card_layout.addWidget(desc)
+            themes_row.addWidget(card)
+        layout.addLayout(themes_row)
+        layout.addStretch(1)
+        scroll.setWidget(container)
+        root.addWidget(scroll, 1)
+
+        buttons = QDialogButtonBox()
+        ok_btn = buttons.addButton("Așa o vreau", QDialogButtonBox.ButtonRole.AcceptRole)
+        cancel_btn = buttons.addButton("Anulează", QDialogButtonBox.ButtonRole.RejectRole)
+        ok_btn.clicked.connect(self.accept)
+        cancel_btn.clicked.connect(self.reject)
+        root.addWidget(buttons)
+
+    def choice(self) -> tuple[str, str]:
+        app_type = DEFAULT_APP_TYPE
+        theme = DEFAULT_THEME
+        checked_type = self._type_group.checkedButton()
+        if checked_type is not None:
+            app_type = str(checked_type.property("choice_key") or DEFAULT_APP_TYPE)
+        checked_theme = self._theme_group.checkedButton()
+        if checked_theme is not None:
+            theme = str(checked_theme.property("choice_key") or DEFAULT_THEME)
+        return app_type, theme
+
 
 class QuestionnaireDialog(QDialog):
     def __init__(self, data: dict, parent: Optional[QWidget] = None) -> None:
@@ -7253,7 +7405,10 @@ class MainWindow(QMainWindow):
             self.vram_check.blockSignals(False)
         self.gemini_combo.setCurrentText(self.settings.gemini_model)
         self.threads_spin.setValue(self.settings.ollama_threads)
-        self.type_combo.setCurrentText(self.settings.last_type)
+        last_type = self.settings.last_type
+        if (last_type or "").strip().lower() == "python-android":
+            last_type = "Android"  # alias vechi -> alegerea Android (drumul nou)
+        self.type_combo.setCurrentText(last_type)
         if self.settings.last_dir and Path(self.settings.last_dir).is_dir():
             self.dir_edit.setText(self.settings.last_dir)
             # Dacă proiectul restaurat era deja finalizat, sesiunea pornește în modul feedback.
@@ -7667,6 +7822,25 @@ class MainWindow(QMainWindow):
         attachments_block = self._format_attachments()
         full_prompt = text + attachments_block
         display_msg = text + (f"\n\n📎 Atașate: {', '.join(attached_names)}" if attached_names else "")
+
+        if mode == "build" and is_python_android(project_type):
+            # Alegerea «Android» = drumul nou Python -> APK: întrebăm întâi
+            # cum vrea Liviu aplicația (tip) și ce design, cu poze. Alegerea
+            # se salvează în proiect și bate ce scrie modelul; anularea nu
+            # pornește nimic și nu atinge fișiere.
+            dialog = AndroidChoiceDialog(self)
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                self._chat_add(
+                    "Sistem",
+                    "Pornire anulată la alegerea tipului/designului Android. "
+                    "Nimic nu a pornit; poți trimite din nou când ești gata.")
+                return
+            app_type, theme = dialog.choice()
+            save_choice(project_dir, app_type, theme)
+            full_prompt += choice_prompt_block(app_type, theme)
+            self._on_console(
+                f"🎨 Alegerea ta: {APP_TYPES[app_type]['label']} · design "
+                f"{THEMES[theme]['label']}. {APP_TYPES[app_type]['permission']}")
 
         if mode == "build" and self.clarify_check.isChecked():
             assert self.session.architect is not None
@@ -8146,6 +8320,14 @@ class MainWindow(QMainWindow):
             self._on_console("📱 Pornire de pe telefon respinsă: sesiunea Gemini nu a putut fi creată.")
             return
         mode = "feedback" if self.session.built else "build"
+        if mode == "build" and is_python_android(chosen_type):
+            # De pe telefon nu se poate arăta dialogul cu poze: merg tipul
+            # normal + designul luminos, spuse cinstit în jurnal. Alegerea
+            # cu poze se face din interfața de pe laptop.
+            prompt = prompt + choice_prompt_block(DEFAULT_APP_TYPE, DEFAULT_THEME)
+            self._on_console(
+                "🎨 Pornire Android de pe telefon: tip normal + design luminos "
+                "(implicite). Tipul și designul cu poze se aleg de pe laptop.")
         self._chat_add("Tu (telefon)", prompt)
         if mode == "build" and self.clarify_check.isChecked():
             # Chestionarul nu blochează pornirea remote: întrebările se expun
