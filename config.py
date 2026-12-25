@@ -35,7 +35,22 @@ MAX_ATTEMPTS = 5                   # încercări per fișier
 RUN_TIMEOUT = 12                   # secunde de rulare pentru testul unui fișier
 GRADLE_BUILD_TIMEOUT = 1800        # secunde maxime pentru un build Gradle complet
 
-PROJECT_TYPES = ("Python", "Android", "Web", "C++", "Java")
+# Decizia lui Liviu (2026-12-25): alegerea «Android» duce DIRECT pe drumul
+# nou Python -> APK (robot Chaquopy, designuri + tipuri cu întrebare la
+# pornire), pentru că modelul local nu e antrenat pentru Kotlin/Android.
+# Ruta veche Kotlin rămâne doar explicită, etichetată clar, niciodată
+# implicită: «Android (Kotlin vechi)».
+PROJECT_TYPES = ("Python", "Android", "Android (Kotlin vechi)", "Web", "C++", "Java")
+LEGACY_ANDROID_TYPE = "Android (Kotlin vechi)"
+
+
+def is_native_android(project_type: str) -> bool:
+    """True doar pentru ruta veche Kotlin, aleasă explicit.
+
+    «Android» simplu înseamnă acum drumul nou Python -> APK (decizia lui
+    Liviu din 2026-12-25); căile vechi Kotlin pornesc doar la eticheta
+    explicită «Android (Kotlin vechi)», niciodată implicit."""
+    return (project_type or "").strip().lower() == LEGACY_ANDROID_TYPE.lower()
 
 STATE_FILENAME = ".autodev_state.json"
 

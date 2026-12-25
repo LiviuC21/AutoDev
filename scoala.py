@@ -52,6 +52,15 @@ LESSONS: dict[str, str] = {
         "- ViewBinding needs buildFeatures.viewBinding = true and an id on every <include>.\n"
         "- Verify the real file exists on disk before reporting a download as done."
     ),
+    "android-python": (
+        "Android (Python -> APK) lessons:\n"
+        "- You write ONLY Python + ui.json + app.json; the factory robot "
+        "packages the APK with a fixed template. Never write Kotlin/XML/Gradle.\n"
+        "- Every button action names a real function in main.py; actions take "
+        "a JSON string of screen values and return a JSON string.\n"
+        "- The user chose the app type and theme; write those exact words in "
+        "app.json/ui.json and let the template do the design."
+    ),
     "python": (
         "Python lessons:\n"
         "- Preview/dry-run first, apply second; never move hidden or system files by default.\n"
@@ -79,7 +88,12 @@ LESSONS: dict[str, str] = {
 def language_for(rel: str, project_type: str = "") -> str:
     """Limbajul școlii pentru un fișier (Android întâi la Kotlin)."""
     low = (rel or "").lower()
-    if project_type.lower() == "android" or low.endswith((".kt", ".kts")) \
+    ptype = (project_type or "").strip().lower()
+    # «Android» = drumul nou Python -> APK; lecțiile Kotlin rămân doar
+    # pentru ruta veche explicită și fișierele .kt/.kts reale.
+    if ptype in ("android", "python-android"):
+        return "android-python"
+    if ptype == "android (kotlin vechi)" or low.endswith((".kt", ".kts")) \
             or "androidmanifest" in low:
         return "android"
     if low.endswith(".py"):

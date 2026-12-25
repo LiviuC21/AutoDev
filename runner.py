@@ -21,7 +21,8 @@ from typing import Callable, Optional, Sequence
 from urllib.parse import unquote, urlparse
 
 from config import GRADLE_BUILD_TIMEOUT, IGNORED_DIRS, RUN_TIMEOUT, Cancelled, safe_join
-from config import ANDROID_TEMPLATE_DIR, ANDROID_STUDIO_CMD
+from config import ANDROID_TEMPLATE_DIR, ANDROID_STUDIO_CMD, is_native_android
+from python_android import is_python_android, package_python_android, validate_convention
 
 Emit = Callable[[str], None]
 
@@ -551,6 +552,22 @@ def validate_file(project_type: str, project_dir: str | Path, rel: str, entry_fi
         emit(f"✔ XML bine format: {rel}")
         return RunResult(True, "XML bine format.")
     if suffix == ".json":
+        if is_python_android(project_type) and path.name in ("ui.json", "app.json"):
+            # Doar structura acestui fișier; convenția întreagă (acțiuni în
+            # main.py) se verifică la împachetare, când toate fișierele există.
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except ValueError as exc:
+                emit(f"JSON invalid în {rel}: {exc}")
+                return RunResult(False, "JSON invalid.", str(exc))
+            if not isinstance(data, dict):
+                emit(f"{rel} trebuie să fie un obiect JSON {{...}}.")
+                return RunResult(False, f"{rel} nu e obiect JSON.")
+            if path.name == "ui.json" and not isinstance(data.get("elements"), list):
+                emit('ui.json: lipsește lista "elements" cu elementele ecranului.')
+                return RunResult(False, 'ui.json fără lista "elements".')
+            emit(f"✔ JSON valid: {rel}")
+            return RunResult(True, "JSON valid.")
         try:
             json.loads(path.read_text(encoding="utf-8"))
         except ValueError as exc:
@@ -846,6 +863,9 @@ def detect_project_type(project_dir: str | Path) -> Optional[tuple[str, str]]:
                 return True
         return False
 
+    if all((base / rel).is_file() for rel in ("main.py", "ui.json", "app.json")):
+        return "Android", ("main.py + ui.json + app.json (convenția robotului "
+                           "Python -> APK, alegerea «Android»)")
     manifest = find("AndroidManifest.xml", "app/src/main") or find("AndroidManifest.xml")
     settings_gradle = has("settings.gradle.kts", "settings.gradle")
     app_gradle = has("app/build.gradle.kts", "app/build.gradle")
@@ -857,7 +877,9 @@ def detect_project_type(project_dir: str | Path) -> Optional[tuple[str, str]]:
             evidence.append("app/build.gradle.kts")
         if manifest:
             evidence.append(manifest)
-        return "Android", " + ".join(evidence)
+        # Proiect Android vechi (Kotlin/Gradle): detectat ca ruta veche
+        # explicită, ca alegerea nouă «Android» să nu-l strice tăcut.
+        return "Android (Kotlin vechi)", " + ".join(evidence)
 
     if has("CMakeLists.txt", "Makefile", "makefile") and any_suffix({".cpp", ".cc", ".cxx"}):
         return "C++", "CMakeLists.txt/Makefile + surse .cpp"
@@ -885,6 +907,19 @@ def project_type_mismatch_message(selected_type: str,
     selected = (selected_type or "").strip()
     if not selected or selected.lower() == detected_type.lower():
         return None
+    # Aliasul vechi «Python-Android» = alegerea nouă «Android» (checkpointuri).
+    if selected.lower() == "python-android" and detected_type == "Android":
+        return None
+    if selected.lower() == "android" and detected_type == "Android (Kotlin vechi)":
+        return (
+            "⛔ Proiectul de pe disc e un Android vechi, Kotlin/Gradle "
+            f"({evidence}), iar alegerea «Android» înseamnă acum drumul nou "
+            "Python -> APK. Opresc rularea fără să ating vreun fișier, ca "
+            "proiectul vechi să nu fie stricat tăcut. Dacă vrei să continui "
+            "proiectul vechi, schimbă selectorul pe «Android (Kotlin vechi)» "
+            "și pornește din nou; pentru o aplicație nouă pe drumul Python, "
+            "alege un folder nou cu selectorul pe «Android»."
+        )
     return (
         f"⛔ Tip de proiect nepotrivit: tipul selectat e «{selected}», dar structura "
         f"proiectului de pe disc e «{detected_type}» ({evidence}). Opresc rularea fără "
@@ -972,7 +1007,12 @@ def run_final_project_check(project_type: str, project_dir: str | Path, entry_fi
             return result
         return _validate_web_headless(base, emit, cancel)
 
-    if "android" in ptype.lower():
+    if is_python_android(ptype):
+        result = package_python_android(base, emit, template_dir=ANDROID_TEMPLATE_DIR,
+                                        cancel=cancel)
+        return RunResult(result.ok, result.summary, result.output)
+
+    if is_native_android(ptype):
         local_problems = android_local_config_problems(base)
         if local_problems:
             detail = "\n".join(f"- {p}" for p in local_problems)

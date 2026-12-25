@@ -29,7 +29,7 @@ from PyQt6.QtCore import QObject, pyqtSignal
 try:
     from config import PROJECT_TYPES
 except Exception:  # noqa: BLE001 — API-ul trebuie să pornească și fără config
-    PROJECT_TYPES = ("Python", "Android", "Web", "C++", "Java")
+    PROJECT_TYPES = ("Python", "Android", "Android (Kotlin vechi)", "Web", "C++", "Java")
 
 # Câte linii păstrează fluxurile oglindite (dialog + consolă). Telefonul cere
 # doar liniile noi (offset pe număr de secvență), deci memoria rămâne mică.
@@ -397,6 +397,8 @@ class RemoteAPIServer(QObject):
                     self._send_json(200, {"ok": True, "action": "select", "project_dir": project_dir})
                 elif path == "/api/set_type":
                     project_type = str(body.get("project_type", "")).strip()
+                    if project_type.lower() == "python-android":
+                        project_type = "Android"  # alias vechi -> drumul nou
                     match = next(
                         (t for t in PROJECT_TYPES if t.lower() == project_type.lower()), None)
                     if match is None:
@@ -420,6 +422,8 @@ class RemoteAPIServer(QObject):
                         })
                         return
                     project_type = str(body.get("project_type", "")).strip()
+                    if project_type.lower() == "python-android":
+                        project_type = "Android"  # alias vechi -> drumul nou
                     if project_type:
                         match = next(
                             (t for t in PROJECT_TYPES if t.lower() == project_type.lower()), None)

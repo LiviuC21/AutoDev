@@ -17,7 +17,7 @@ from config import (
     CONTEXT_CHAR_BUDGET, GEMINI_MODEL, MAX_ATTEMPTS, OLLAMA_URL, QWEN_FAST_MODEL,
     QWEN_KEEP_ALIVE, QWEN_MODEL, QWEN_NUM_CTX, QWEN_NUM_PREDICT, QWEN_PATCH_NUM_CTX,
     QWEN_PATCH_NUM_PREDICT, QWEN_PROMPT_CHAR_BUDGET, QWEN_TEMP_FULL, QWEN_TEMP_PATCH,
-    Cancelled, GEMINI_MODELS
+    Cancelled, GEMINI_MODELS, is_native_android
 )
 from model_rules import (
     RULE_ASK_GEMINI,
@@ -35,6 +35,9 @@ from model_rules import (
     rule_need_file,
 )
 from model_rules import RULE_COMPLETE_BODIES, RULE_EXTERNAL_API, RULE_HONEST_DOWNLOAD, RULE_ALREADY_IMPLEMENTED, RULE_LIBRARIAN, RULE_NEED_FACT, RULE_OWN_TESTS, RULE_PROGRESS_ONCE, RULE_PURE_LOGIC, RULE_REACHABILITY, RULE_SCHOOL, RULE_SYMBOL_BODY, RULE_THINKING_PLAN, RULE_WIRE_CAPABILITIES
+from python_android import (architect_instructions as _py_android_architect,
+                            is_python_android, normalize_plan_steps,
+                            worker_instructions as _py_android_worker)
 from scoala import (CODE_REPEAT_PENALTY, EMPTY_KIND_RO, RHYTHM_REFUSAL, RequestRhythm,
                     canonical_request_key, classify_empty_response,
                     parse_already_implemented,
@@ -210,7 +213,7 @@ FILE_INDEX_LIMIT = 80
 # Roluri standard per tip de proiect: cale (sau sufix de cale) -> rol într-o linie.
 # Ordinea contează: fișierele standard apar primele în index, în ordinea de aici.
 STANDARD_FILE_ROLES: dict[str, dict[str, str]] = {
-    "android": {
+    "android (kotlin vechi)": {
         "gradle/libs.versions.toml": "Gradle version catalog (dependency aliases and versions)",
         "app/build.gradle.kts": "app module build config (dependencies, SDK versions)",
         "build.gradle.kts": "root build config (plugins)",
@@ -227,6 +230,12 @@ STANDARD_FILE_ROLES: dict[str, dict[str, str]] = {
         "requirements.txt": "Python dependencies (pip)",
         "pyproject.toml": "project metadata and dependencies",
         "main.py": "entry point",
+    },
+    "android": {
+        "app.json": "app identity (name, package, version, app_type) for the packaging robot",
+        "ui.json": "screen description (theme, elements and actions) for the fixed template",
+        "main.py": "Python entry point with the action functions",
+        "requirements.txt": "Python dependencies (pip, via Chaquopy)",
     },
     "web": {
         "index.html": "entry page",
@@ -710,7 +719,7 @@ def _android_stage_order(steps: list[dict[str, Any]],
 def order_steps_by_stage(steps: list[dict[str, Any]], entry_file: str = "",
                          project_type: str = "") -> list[dict[str, Any]]:
     """Ordinea de generare: schema pe etape la Android, topologică în rest."""
-    if "android" in (project_type or "").lower():
+    if is_native_android(project_type):
         return _android_stage_order(steps, entry_file)
     return _topo_sort_steps(steps, entry_file=entry_file, project_type=project_type)
 
@@ -721,7 +730,7 @@ def _topo_sort_steps(steps: list[dict[str, Any]], entry_file: str = "",
 
     La Android ordinea urmează schema pe etape (PR #24): configurație și
     resurse, modele, manageri, piese UI, fișiere de legătură la final."""
-    if "android" in (project_type or "").lower():
+    if is_native_android(project_type):
         return _android_stage_order(steps, entry_file)
     by_path = {s["path"]: s for s in steps}
     visited: set[str] = set()
@@ -1272,7 +1281,9 @@ class GeminiArchitect:
              cancel: Optional[threading.Event] = None) -> dict[str, Any]:
         """Returnează {"message", "entry_file", "files": [{path, description, requirements, depends_on}]}."""
         existing = "\n".join(f"- {f}" for f in existing_files) or "(folderul este gol)"
+        type_rules = ("\n" + _py_android_architect() + "\n") if is_python_android(project_type) else ""
         prompt = f"""Tip proiect: {project_type}
+{type_rules}
 
 Cerințele utilizatorului:
 {requirements}
@@ -1299,10 +1310,24 @@ Răspunde DOAR cu JSON valid, exact în această schemă:
             python_files = [s["path"] for s in steps if s["path"].endswith(".py")]
             entry = "main.py" if "main.py" in paths else (python_files[-1] if python_files else "")
             steps = _topo_sort_steps(steps, entry_file=entry, project_type=project_type)
-        message = str(data.get("message", "")).strip() or "Planul este gata, încep implementarea."
+        if is_python_android(project_type):
+            # Robotul de plan: doar fișierele convenției, obligatoriile adăugate
+            # determinist, intrarea fixată pe main.py. Fără Kotlin pentru muncitor.
+            steps, dropped = normalize_plan_steps(steps)
+            entry = "main.py"
+            steps = _topo_sort_steps(steps, entry_file=entry, project_type=project_type)
+            if dropped:
+                message_extra = (" Am scos din plan fișierele non-Python ("
+                                 + ", ".join(dropped)
+                                 + "): șablonul Android îl generează fabrica.")
+            else:
+                message_extra = ""
+        else:
+            message_extra = ""
+        message = (str(data.get("message", "")).strip() or "Planul este gata, încep implementarea.") + message_extra
         self._remember(requirements, message)
         result: dict[str, Any] = {"message": message, "entry_file": entry, "files": steps}
-        if "android" in project_type.lower():
+        if is_native_android(project_type):
             # Fișa Android normalizată; app.py o împacă cu pachetul matriței pregătite
             # și abia apoi injectează constrângerile în contracte (o singură dată, cu pachetul final).
             result["android_spec"] = normalize_android_spec(data.get("android_spec"))
@@ -4303,6 +4328,8 @@ class QwenWorker:
 
         requirements = _clip(requirements, QWEN_PROMPT_CHAR_BUDGET // 3)
         head = f"Project type: {project_type}\nFile to write: {rel}\nRole: {description}\n\nRequirements:\n{requirements}\n"
+        if is_python_android(project_type):
+            head += "\n" + _py_android_worker() + "\n"
         contract_text = format_contract_compact(contract)
         if contract_text:
             head += f"\n{_clip(contract_text, 3000)}\n"
