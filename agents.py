@@ -3328,6 +3328,18 @@ def _gradle_sanity_problem(code: str, rel: str) -> Optional[str]:
     return None
 
 _NEED_FILE_RE = re.compile(r"^\s*NEED_FILE:\s*([^\n\r`]+)", re.I)
+_GLUED_NEED_RE = re.compile(r"(?<!^)(?=(?:NEED_FILE|NEED_FUNC|NEED_FACT):)", re.I)
+
+
+def _unglue_need_lines(raw: str) -> list[str]:
+    """Cazul real 2026-12-23 23:28: cereri lipite fără newline
+    (`NEED_FILE: 11:MainActivity.ktNEED_FILE: 11:performSearch...`).
+    Markerul NEED_* începe o cerere nouă oriunde apare într-o linie de
+    cereri; fără deslipire, prima cerere înghite tot lanțul inventat."""
+    lines: list[str] = []
+    for line in (raw or "").replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        lines.extend(part for part in _GLUED_NEED_RE.split(line) if part.strip())
+    return lines
 _ASK_GEMINI_RE = re.compile(r"^\s*ASK_GEMINI:\s*(.+)", re.I | re.S)
 
 
@@ -3337,7 +3349,7 @@ def _parse_need_requests(lines: list[str]) -> list[str]:
     for line in lines:
         for match in re.finditer(r"NEED_FILE:\s*([^\n\r]+)", line):
             # Cererea mixtă poate lipi un fence de cale (colors.xml```xml): tăiem la fence.
-            captured = match.group(1).split("```")[0]
+            captured = re.split(r"NEED_(?:FILE|FUNC|FACT):", match.group(1), flags=re.I)[0].split("```")[0]
             for part in captured.split(","):
                 req = part.strip().strip("`'\"")
                 if not req:
@@ -3364,7 +3376,7 @@ def parse_need_files(raw: str) -> list[str]:
     `NEED_FILE:` să nu declanșeze cereri false."""
     if not raw:
         return []
-    lines = raw.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    lines = _unglue_need_lines(raw)
     leading: list[str] = []
     for line in lines:
         if not line.strip():
@@ -3394,7 +3406,7 @@ def parse_need_func(raw: str) -> list[str]:
     if not raw:
         return []
     out: list[str] = []
-    for line in raw.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+    for line in _unglue_need_lines(raw):
         if not line.strip():
             continue
         match = _NEED_FUNC_RE.match(line)
@@ -3419,7 +3431,7 @@ def parse_need_requests_typed(raw: str) -> list[tuple[str, str]]:
     2026-12-23 14:18) se frânează și se redirecționează separat.
     """
     out: list[tuple[str, str]] = []
-    for line in (raw or "").replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+    for line in _unglue_need_lines(raw):
         match = _NEED_ANY_RE.match(line)
         if match:
             value = match.group(2).strip().strip("`'\"")
@@ -4147,7 +4159,8 @@ class QwenWorker:
     def __init__(self, base_url: str = OLLAMA_URL, model: str = QWEN_MODEL, num_thread: int = 0,
                  on_log: Optional[Callable[[str], None]] = None,
                  hybrid_enabled: bool = False,
-                 model_overrides: Optional[dict] = None) -> None:
+                 model_overrides: Optional[dict] = None,
+                 model_overrides_provider=None) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
         # Modelul efectiv folosit la ultimul apel (poate fi cel rapid în
@@ -4160,6 +4173,11 @@ class QwenWorker:
         # Setările utilizatorului din panoul „Setări model", per nume de
         # model: bat profilul familiei (alegerea explicită nu se suprascrie).
         self.model_overrides: dict = dict(model_overrides or {})
+        # PR #47: setările vii din panou. Snapshot-ul de la pornirea
+        # workerului îngheța alegerea utilizatorului (Context 24576 pus
+        # în panou, jurnal tot pe 16384); providerul citește panoul la
+        # fiecare apel, cum promite textul panoului („de la următorul apel").
+        self.model_overrides_provider = model_overrides_provider
         self.last_truncated = False
         self.last_looped = False
         self.last_empty = False
@@ -4205,10 +4223,20 @@ class QwenWorker:
             )
         return model
 
+    def _live_overrides(self) -> dict:
+        provider = getattr(self, "model_overrides_provider", None)
+        if provider is not None:
+            try:
+                live = provider()
+            except Exception:  # noqa: BLE001 — panoul nu blochează apelul
+                live = None
+            if isinstance(live, dict):
+                return live
+        return getattr(self, "model_overrides", None) or {}
+
     def _effective_profile(self, model: str):
         """Profilul familiei + setările utilizatorului pentru modelul dat."""
-        all_overrides = getattr(self, "model_overrides", None) or {}
-        return profile_for(model).with_overrides(all_overrides.get(model))
+        return profile_for(model).with_overrides(self._live_overrides().get(model))
 
     def _mode_kwargs(self, is_patch: bool, model: Optional[str] = None) -> dict:
         """Opțiuni Ollama per mod și per profil de model (model_rules.py).
@@ -4404,7 +4432,7 @@ class QwenWorker:
         used_model = model or self.model
         self.last_model_used = used_model
         profile = self._effective_profile(used_model)
-        overrides = (getattr(self, "model_overrides", None) or {}).get(used_model)
+        overrides = self._live_overrides().get(used_model)
         log_key = (used_model, json.dumps(overrides or {}, sort_keys=True))
         if getattr(self, "_profile_logged_key", None) != log_key:
             self._profile_logged_key = log_key
@@ -4418,7 +4446,10 @@ class QwenWorker:
         # Ollama să nu taie promptul și să piardă sistemul/contractul.
         est_tokens = (len(system) + len(prompt)) // 3
         if est_tokens + num_predict > num_ctx:
-            num_ctx = profile.num_ctx
+            # PR #47: urcăm la contextul efectiv (setarea utilizatorului),
+            # niciodată în jos. Înainte, resetarea la profil putea coborî
+            # o valoare explicită mai mare înapoi la 16384.
+            num_ctx = max(num_ctx, profile.num_ctx)
         # PR #40 (C3): bugetul de context verificat la fiecare apel —
         # tokeni per secțiune, plafoane, num_ctx verificat tare, ca
         # Ollama să nu taie promptul în tăcere.
@@ -4451,6 +4482,32 @@ class QwenWorker:
                     + ", ".join(trimmed["overflow"])
                     + " — le păstrez întregi (muncitorul fără ele "
                       "răspunde gol); mărește contextul dacă se repetă.")
+        # PR #47: prompt + ieșire ≤ num_ctx efectiv, potrivit de fabrică,
+        # nu tăiat în tăcere de Ollama. Întâi cade mijlocul opțional al
+        # sarcinii; dacă tot nu încape, ieșirea apelului curent coboară
+        # (setarea salvată a utilizatorului rămâne neatinsă).
+        est_now = (len(system) + len(prompt)) // 3
+        if est_now + num_predict > num_ctx:
+            room = max(1500, num_ctx - num_predict - (len(system) // 3))
+            fitted = trim_context_sections(
+                {"task": prompt}, caps={"task": room}, preserve=("task",))
+            if fitted["sacrificed"]:
+                prompt = fitted["sections"]["task"]
+                est_now = (len(system) + len(prompt)) // 3
+                if self.on_log is not None:
+                    self.on_log(
+                        "✂ Buget context: sarcina scurtată pe blocuri ca "
+                        f"promptul + ieșirea să încapă în num_ctx={num_ctx} "
+                        "(fără tăiere tăcută în Ollama).")
+            if est_now + num_predict > num_ctx:
+                fitted_predict = max(512, num_ctx - est_now)
+                if fitted_predict < num_predict and self.on_log is not None:
+                    self.on_log(
+                        f"✂ Buget context: ieșirea apelului curent coborâtă "
+                        f"{num_predict} → {fitted_predict} tokeni ca să încapă "
+                        f"în num_ctx={num_ctx}; setarea ta din panou rămâne "
+                        "neschimbată.")
+                num_predict = fitted_predict
         audit = context_budget_audit(
             {"system": system, "task": prompt}, num_ctx, num_predict)
         self.last_context_audit = audit
@@ -5024,11 +5081,23 @@ class QwenWorker:
                         + (f", {len(braked['over_cap'])} peste plafon"
                            if braked["over_cap"] else "") + ".")
                 answers: list[str] = []
+                unknown: list[str] = []
                 for request in braked["serve"]:
                     answer = on_need_func(request) if on_need_func else None
                     provided.add(request)
                     if answer:
                         answers.append(answer)
+                    else:
+                        # PR #47: nume inventat în lanț (wire...Check...)
+                        # = refuz scurt, numit, o singură dată; provided
+                        # îl ține minte, nu se mai servește/cere repetat.
+                        unknown.append(request)
+                if unknown:
+                    answers.append(
+                        "No such function in the library map: "
+                        + ", ".join(unknown)
+                        + ". Do not invent names and do not ask for them "
+                          "again; use only names from the compact map.")
                 if answers:
                     current_feedback = (
                         current_feedback + "\n\nThe librarian brought:\n"
