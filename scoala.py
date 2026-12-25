@@ -595,6 +595,11 @@ def apply_symbol_body(code: str, rel: str, name: str, body: str) -> Optional[str
         return None
     indent = re.match(r"\s*", lines[start]).group(0)
     body_lines = [ln.rstrip() for ln in body.strip("\n").split("\n")]
+    # Indentarea relativă a corpului se păstrează (if/for imbricate nu se
+    # aplatizează): se taie doar prefixul comun, restul rămâne cum l-a scris.
+    nonblank = [ln for ln in body_lines if ln.strip()]
+    common = min((len(ln) - len(ln.lstrip()) for ln in nonblank), default=0)
+    body_lines = [ln[common:] if ln.strip() else "" for ln in body_lines]
     if rel.endswith(".py"):
         end = start + 1
         while end < len(lines) and (not lines[end].strip()
@@ -602,14 +607,14 @@ def apply_symbol_body(code: str, rel: str, name: str, body: str) -> Optional[str
                                     or lines[end].startswith(indent + "\t")):
             end += 1
         inner = indent + "    "
-        new_body = [inner + ln.strip() if ln.strip() else "" for ln in body_lines]
+        new_body = [inner + ln if ln.strip() else "" for ln in body_lines]
         return "\n".join(lines[:start + 1] + new_body + lines[end:])
     span = _brace_span(lines, start)
     if span is None:
         return None
     _, close = span
     inner = indent + "    "
-    new_body = [inner + ln.strip() if ln.strip() else "" for ln in body_lines]
+    new_body = [inner + ln if ln.strip() else "" for ln in body_lines]
     header = lines[start]
     if "{" not in header:
         header = header.rstrip() + " {"
