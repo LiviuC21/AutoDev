@@ -5343,6 +5343,7 @@ class QwenWorker:
                        contract: Optional[dict] = None,
                        on_need_file: Optional[Callable[[str], Optional[str]]] = None,
                        on_ask_gemini: Optional[Callable[[str], str]] = None,
+                       on_need_func: Optional[Callable[[str], Optional[str]]] = None,
                        on_token: Optional[Callable[[str], None]] = None,
                        cancel: Optional[threading.Event] = None) -> str:
         """Generare schelet compilat (Apelul 0) pentru fișiere mari: semnături + placeholder-e valide."""
@@ -5394,7 +5395,7 @@ class QwenWorker:
                     file_asks += 1
                     ctx, note = self._handle_need_file_burst(
                         raw, rel, project_files, project_type, ctx,
-                        provided, unavailable, on_need_file, None,
+                        provided, unavailable, on_need_file, on_need_func,
                         None, "write the skeleton now")
                     if note:
                         current_feedback = (
@@ -5403,6 +5404,44 @@ class QwenWorker:
                 note = self._need_file_note(
                     [], list(requested_files), "write the skeleton now")
                 current_feedback = (current_feedback + "\n" + note).strip()
+                continue
+
+            # PR #49: cererile NEED_FUNC directe la schelet se servesc
+            # ca în write_file — bibliotecarul aduce fișa, muncitorul
+            # scrie scheletul informat, nu ghicește semnături.
+            func_requests = parse_need_func(raw)
+            if func_requests:
+                if not self._rhythm_gate(rhythm, len(func_requests), None):
+                    current_feedback = (
+                        current_feedback + "\n" + RHYTHM_REFUSAL).strip()
+                    continue
+                braked = brake_requests(parse_need_requests_raw(raw), provided)
+                answers: list[str] = []
+                for request in braked["serve"]:
+                    answer = on_need_func(request) if on_need_func else None
+                    provided.add(request)
+                    if answer:
+                        answers.append(answer)
+                if answers:
+                    current_feedback = (
+                        current_feedback + "\n\nThe librarian brought:\n"
+                        + "\n\n".join(answers)
+                        + "\nContinue writing the skeleton; ask for another "
+                          "function only if you truly need it."
+                    ).strip()
+                elif braked["over_cap"]:
+                    current_feedback = (
+                        current_feedback
+                        + "\nRequest limit reached for this task. Write the "
+                          "skeleton now with what you already received."
+                    ).strip()
+                else:
+                    current_feedback = (
+                        current_feedback
+                        + "\nThe library has no card for that. Write the "
+                          "skeleton with the compact map and signatures you "
+                          "received, or ask for a different function."
+                    ).strip()
                 continue
 
             question = parse_ask_gemini(raw)
@@ -5418,7 +5457,7 @@ class QwenWorker:
 
             break
 
-        if parse_need_files(raw) or parse_ask_gemini(raw):
+        if parse_need_files(raw) or parse_need_func(raw) or parse_ask_gemini(raw):
             raise AgentError(f"{self._label(self.model)} nu a generat scheletul după clarificări.")
         if self.last_looped:
             raise AgentError(f"{self._label(self.model)} a intrat în buclă repetitivă la generarea scheletului.")
