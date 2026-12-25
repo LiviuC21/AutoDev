@@ -1942,6 +1942,68 @@ def _diff_to_patches(raw: str) -> list[tuple[str, str]]:
     flush()
     return list(dict.fromkeys(patches))
 
+_COLON_MARKER_RE = re.compile(r"^[ \t]*(SEARCH|REPLACE|BODY)[ \t]*:[ \t]*(.*)$")
+
+
+def _colon_patches(raw: str) -> list[tuple[str, str]]:
+    """Dialectul cu două puncte: secțiuni `SEARCH:` / `REPLACE:` pe linii proprii.
+
+    Cazul real (jurnalul lui Liviu, 2026-12-25, storage.py): muncitorul a
+    răspuns incrementului cu „SEARCH:\\n    raise NotImplementedError(...)”
+    în loc de blocul <<<<<<< SEARCH. Parserul vechi nu recunoștea dialectul,
+    candidatul ajungea întreg la verificarea de sintaxă și fiecare simbol
+    era respins cu „SyntaxError linia 1: SEARCH:”, de 3 ori identic.
+    Secțiunile se traduc în perechi SEARCH/REPLACE și trec prin aceeași
+    aplicare sigură (potrivire unică, fără ștergeri masive)."""
+    text = raw.replace("\r\n", "\n")
+    if "```" in text:
+        blocks = _FENCE_RE.findall(text)
+        colon_blocks = [b for b in blocks
+                        if any(_COLON_MARKER_RE.match(ln) for ln in b.split("\n"))]
+        if colon_blocks:
+            text = "\n".join(colon_blocks)
+    patches: list[tuple[str, str]] = []
+    section: Optional[str] = None
+    search_lines: list[str] = []
+    replace_lines: list[str] = []
+    saw_replace = False
+
+    def flush() -> None:
+        if search_lines or replace_lines:
+            search = "\n".join(search_lines).strip("\n")
+            replace = "\n".join(replace_lines).strip("\n")
+            # Fără secțiune REPLACE nu e patch, e răspuns incomplet (cazul
+            # din jurnal) — apelantul îl respinge cu cauză, nu șterge stub-ul.
+            if search.strip() and saw_replace:
+                patches.append((search, replace))
+
+    for line in text.split("\n"):
+        match = _COLON_MARKER_RE.match(line)
+        if match and match.group(1) in ("SEARCH", "REPLACE"):
+            kind, rest = match.group(1), match.group(2)
+            if kind == "SEARCH":
+                flush()
+                search_lines, replace_lines = [], []
+                saw_replace = False
+            else:
+                saw_replace = True
+            section = kind
+            if rest.strip():
+                (search_lines if kind == "SEARCH" else replace_lines).append(rest)
+            continue
+        if section == "SEARCH":
+            search_lines.append(line)
+        elif section == "REPLACE":
+            replace_lines.append(line)
+    flush()
+    return list(dict.fromkeys(patches))
+
+
+def _has_colon_marker(raw: str) -> bool:
+    return any(_COLON_MARKER_RE.match(ln)
+               for ln in raw.replace("\r\n", "\n").split("\n"))
+
+
 def apply_patches(original: str, raw: str, rel: str = "") -> str:
     norm_raw = raw.replace("\r\n", "\n")
     patches = list(dict.fromkeys(_PATCH_RE.findall(norm_raw)))  # dedup bucla
@@ -1949,9 +2011,28 @@ def apply_patches(original: str, raw: str, rel: str = "") -> str:
         # Markere de patch prezente dar neparsabile: patch malformat, nu cădem tăcut pe extract_code.
         if any(m in norm_raw for m in ("<<<<<<< SEARCH", ">>>>>>> REPLACE", "=======")):
             raise PatchError("markere SEARCH/REPLACE malformate sau incomplete")
-        # Dialect diff (gpt-oss): traducem hunk-urile în SEARCH/REPLACE și
-        # le aplicăm prin aceeași cale tolerantă; fără hunk-uri, cod complet.
-        patches = _diff_to_patches(norm_raw)
+        # BODY: nume + corpul singur — îmbinare deterministă sub semnătura
+        # existentă, pe orice cale (nu doar write_file). Marcajul nu ajunge
+        # niciodată în fișier.
+        symbol_body = parse_symbol_body(extract_code(raw, rel=rel)) or parse_symbol_body(norm_raw.strip())
+        if symbol_body:
+            spliced = apply_symbol_body(original, rel, symbol_body[0], symbol_body[1])
+            if spliced is None:
+                raise PatchError(
+                    f"BODY: simbolul `{symbol_body[0]}` nu există în fișierul curent; "
+                    "răspunde cu blocuri SEARCH/REPLACE complete")
+            return sanitize_code_output(spliced, rel)
+        # Dialectul cu două puncte (SEARCH:/REPLACE:) — aceeași cale sigură.
+        patches = _colon_patches(norm_raw)
+        if not patches and _has_colon_marker(norm_raw):
+            raise PatchError(
+                "marcaje SEARCH:/REPLACE:/BODY: incomplete (lipsește secțiunea "
+                "REPLACE sau corpul); răspunde cu blocuri complete "
+                "<<<<<<< SEARCH / ======= / >>>>>>> REPLACE")
+        if not patches:
+            # Dialect diff (gpt-oss): traducem hunk-urile în SEARCH/REPLACE și
+            # le aplicăm prin aceeași cale tolerantă; fără hunk-uri, cod complet.
+            patches = _diff_to_patches(norm_raw)
         if not patches:
             return extract_code(raw, rel)
 
@@ -1962,7 +2043,7 @@ def apply_patches(original: str, raw: str, rel: str = "") -> str:
         # Un marcaj rătăcit (linie întreagă „REPLACE"/„SEARCH"/„=======") în textul de
         # înlocuire e un patch malformat: îl respingem precis, nu-l lăsăm să strice fișierul.
         for rline in replace_block.split("\n"):
-            if _is_lone_marker_line(rline):
+            if _is_lone_marker_line(rline) or _COLON_MARKER_RE.match(rline):
                 raise PatchError(
                     f"blocul {i}: REPLACE conține un marcaj de patch rătăcit ({rline.strip()[:20]!r})")
 
@@ -2872,6 +2953,12 @@ def diff_marker_problem(code: str, rel: str = "") -> Optional[str]:
             marker = "@@"
         elif stripped.startswith("diff --git "):
             marker = "diff --git"
+        elif re.match(r"^(SEARCH|REPLACE)[ \t]*:[ \t]*$", stripped) or \
+                re.match(r"^BODY[ \t]*:[ \t]*[A-Za-z_]\w*[ \t]*$", stripped):
+            # Dialectul cu două puncte rămas în candidat (cazul storage.py,
+            # 2026-12-25): marcajul se parsează/îmbină înainte, niciodată
+            # nu se salvează în fișier ca „cod".
+            marker = stripped.split(":")[0] + ":"
         if marker is not None:
             return (f"{name} conține un marcaj de diff/conflict la linia "
                     f"{line_no}: {marker!r}. Fișierul e corupt (patch sau "
@@ -3353,18 +3440,6 @@ def _gradle_sanity_problem(code: str, rel: str) -> Optional[str]:
     return None
 
 _NEED_FILE_RE = re.compile(r"^\s*NEED_FILE:\s*([^\n\r`]+)", re.I)
-_GLUED_NEED_RE = re.compile(r"(?<!^)(?=(?:NEED_FILE|NEED_FUNC|NEED_FACT):)", re.I)
-
-
-def _unglue_need_lines(raw: str) -> list[str]:
-    """Cazul real 2026-12-23 23:28: cereri lipite fără newline
-    (`NEED_FILE: 11:MainActivity.ktNEED_FILE: 11:performSearch...`).
-    Markerul NEED_* începe o cerere nouă oriunde apare într-o linie de
-    cereri; fără deslipire, prima cerere înghite tot lanțul inventat."""
-    lines: list[str] = []
-    for line in (raw or "").replace("\r\n", "\n").replace("\r", "\n").split("\n"):
-        lines.extend(part for part in _GLUED_NEED_RE.split(line) if part.strip())
-    return lines
 _ASK_GEMINI_RE = re.compile(r"^\s*ASK_GEMINI:\s*(.+)", re.I | re.S)
 
 
@@ -3374,7 +3449,7 @@ def _parse_need_requests(lines: list[str]) -> list[str]:
     for line in lines:
         for match in re.finditer(r"NEED_FILE:\s*([^\n\r]+)", line):
             # Cererea mixtă poate lipi un fence de cale (colors.xml```xml): tăiem la fence.
-            captured = re.split(r"NEED_(?:FILE|FUNC|FACT):", match.group(1), flags=re.I)[0].split("```")[0]
+            captured = match.group(1).split("```")[0]
             for part in captured.split(","):
                 req = part.strip().strip("`'\"")
                 if not req:
@@ -3401,7 +3476,7 @@ def parse_need_files(raw: str) -> list[str]:
     `NEED_FILE:` să nu declanșeze cereri false."""
     if not raw:
         return []
-    lines = _unglue_need_lines(raw)
+    lines = raw.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     leading: list[str] = []
     for line in lines:
         if not line.strip():
@@ -3431,7 +3506,7 @@ def parse_need_func(raw: str) -> list[str]:
     if not raw:
         return []
     out: list[str] = []
-    for line in _unglue_need_lines(raw):
+    for line in raw.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
         if not line.strip():
             continue
         match = _NEED_FUNC_RE.match(line)
@@ -3456,7 +3531,7 @@ def parse_need_requests_typed(raw: str) -> list[tuple[str, str]]:
     2026-12-23 14:18) se frânează și se redirecționează separat.
     """
     out: list[tuple[str, str]] = []
-    for line in _unglue_need_lines(raw):
+    for line in (raw or "").replace("\r\n", "\n").replace("\r", "\n").split("\n"):
         match = _NEED_ANY_RE.match(line)
         if match:
             value = match.group(2).strip().strip("`'\"")
@@ -4184,8 +4259,7 @@ class QwenWorker:
     def __init__(self, base_url: str = OLLAMA_URL, model: str = QWEN_MODEL, num_thread: int = 0,
                  on_log: Optional[Callable[[str], None]] = None,
                  hybrid_enabled: bool = False,
-                 model_overrides: Optional[dict] = None,
-                 model_overrides_provider=None) -> None:
+                 model_overrides: Optional[dict] = None) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
         # Modelul efectiv folosit la ultimul apel (poate fi cel rapid în
@@ -4198,11 +4272,6 @@ class QwenWorker:
         # Setările utilizatorului din panoul „Setări model", per nume de
         # model: bat profilul familiei (alegerea explicită nu se suprascrie).
         self.model_overrides: dict = dict(model_overrides or {})
-        # PR #47: setările vii din panou. Snapshot-ul de la pornirea
-        # workerului îngheța alegerea utilizatorului (Context 24576 pus
-        # în panou, jurnal tot pe 16384); providerul citește panoul la
-        # fiecare apel, cum promite textul panoului („de la următorul apel").
-        self.model_overrides_provider = model_overrides_provider
         self.last_truncated = False
         self.last_looped = False
         self.last_empty = False
@@ -4248,20 +4317,10 @@ class QwenWorker:
             )
         return model
 
-    def _live_overrides(self) -> dict:
-        provider = getattr(self, "model_overrides_provider", None)
-        if provider is not None:
-            try:
-                live = provider()
-            except Exception:  # noqa: BLE001 — panoul nu blochează apelul
-                live = None
-            if isinstance(live, dict):
-                return live
-        return getattr(self, "model_overrides", None) or {}
-
     def _effective_profile(self, model: str):
         """Profilul familiei + setările utilizatorului pentru modelul dat."""
-        return profile_for(model).with_overrides(self._live_overrides().get(model))
+        all_overrides = getattr(self, "model_overrides", None) or {}
+        return profile_for(model).with_overrides(all_overrides.get(model))
 
     def _mode_kwargs(self, is_patch: bool, model: Optional[str] = None) -> dict:
         """Opțiuni Ollama per mod și per profil de model (model_rules.py).
@@ -4459,7 +4518,7 @@ class QwenWorker:
         used_model = model or self.model
         self.last_model_used = used_model
         profile = self._effective_profile(used_model)
-        overrides = self._live_overrides().get(used_model)
+        overrides = (getattr(self, "model_overrides", None) or {}).get(used_model)
         log_key = (used_model, json.dumps(overrides or {}, sort_keys=True))
         if getattr(self, "_profile_logged_key", None) != log_key:
             self._profile_logged_key = log_key
@@ -4473,10 +4532,7 @@ class QwenWorker:
         # Ollama să nu taie promptul și să piardă sistemul/contractul.
         est_tokens = (len(system) + len(prompt)) // 3
         if est_tokens + num_predict > num_ctx:
-            # PR #47: urcăm la contextul efectiv (setarea utilizatorului),
-            # niciodată în jos. Înainte, resetarea la profil putea coborî
-            # o valoare explicită mai mare înapoi la 16384.
-            num_ctx = max(num_ctx, profile.num_ctx)
+            num_ctx = profile.num_ctx
         # PR #40 (C3): bugetul de context verificat la fiecare apel —
         # tokeni per secțiune, plafoane, num_ctx verificat tare, ca
         # Ollama să nu taie promptul în tăcere.
@@ -4509,32 +4565,6 @@ class QwenWorker:
                     + ", ".join(trimmed["overflow"])
                     + " — le păstrez întregi (muncitorul fără ele "
                       "răspunde gol); mărește contextul dacă se repetă.")
-        # PR #47: prompt + ieșire ≤ num_ctx efectiv, potrivit de fabrică,
-        # nu tăiat în tăcere de Ollama. Întâi cade mijlocul opțional al
-        # sarcinii; dacă tot nu încape, ieșirea apelului curent coboară
-        # (setarea salvată a utilizatorului rămâne neatinsă).
-        est_now = (len(system) + len(prompt)) // 3
-        if est_now + num_predict > num_ctx:
-            room = max(1500, num_ctx - num_predict - (len(system) // 3))
-            fitted = trim_context_sections(
-                {"task": prompt}, caps={"task": room}, preserve=("task",))
-            if fitted["sacrificed"]:
-                prompt = fitted["sections"]["task"]
-                est_now = (len(system) + len(prompt)) // 3
-                if self.on_log is not None:
-                    self.on_log(
-                        "✂ Buget context: sarcina scurtată pe blocuri ca "
-                        f"promptul + ieșirea să încapă în num_ctx={num_ctx} "
-                        "(fără tăiere tăcută în Ollama).")
-            if est_now + num_predict > num_ctx:
-                fitted_predict = max(512, num_ctx - est_now)
-                if fitted_predict < num_predict and self.on_log is not None:
-                    self.on_log(
-                        f"✂ Buget context: ieșirea apelului curent coborâtă "
-                        f"{num_predict} → {fitted_predict} tokeni ca să încapă "
-                        f"în num_ctx={num_ctx}; setarea ta din panou rămâne "
-                        "neschimbată.")
-                num_predict = fitted_predict
         audit = context_budget_audit(
             {"system": system, "task": prompt}, num_ctx, num_predict)
         self.last_context_audit = audit
@@ -5108,23 +5138,11 @@ class QwenWorker:
                         + (f", {len(braked['over_cap'])} peste plafon"
                            if braked["over_cap"] else "") + ".")
                 answers: list[str] = []
-                unknown: list[str] = []
                 for request in braked["serve"]:
                     answer = on_need_func(request) if on_need_func else None
                     provided.add(request)
                     if answer:
                         answers.append(answer)
-                    else:
-                        # PR #47: nume inventat în lanț (wire...Check...)
-                        # = refuz scurt, numit, o singură dată; provided
-                        # îl ține minte, nu se mai servește/cere repetat.
-                        unknown.append(request)
-                if unknown:
-                    answers.append(
-                        "No such function in the library map: "
-                        + ", ".join(unknown)
-                        + ". Do not invent names and do not ask for them "
-                          "again; use only names from the compact map.")
                 if answers:
                     current_feedback = (
                         current_feedback + "\n\nThe librarian brought:\n"
@@ -5561,10 +5579,36 @@ CURRENT FILE (re-read it carefully before writing — implement only the CURRENT
             return raw
 
         raw = _generate_checked(prompt + final_instruction)
+
+        def _apply_candidate(candidate_raw: str) -> str:
+            applied = apply_patches(current_code, candidate_raw, rel=rel)
+            if sanitize_code_output(applied, rel) == sanitize_code_output(current_code, rel):
+                return applied
+            # Corp singur, fără antet (cazul storage.py, 2026-12-25: prima
+            # linie indentată ajungea la sintaxă ca „unexpected indent"):
+            # se îmbină determinist sub semnătura simbolului curent.
+            applied_lines = [ln for ln in applied.split("\n") if ln.strip()]
+            looks_like_body = bool(applied_lines) and (
+                all(ln[:1] in (" ", "\t") for ln in applied_lines)
+                or (current_symbol
+                    and not re.search(rf"\bdef\s+{re.escape(current_symbol)}\s*\(", applied)
+                    and len(applied_lines) < max(3, len(current_code.splitlines()) // 2)
+                    and "import " not in applied))
+            if looks_like_body and current_symbol:
+                spliced = apply_symbol_body(current_code, rel, current_symbol, applied)
+                if spliced is not None:
+                    if on_log:
+                        on_log(f"🧩 Corpul singur pentru {current_symbol} a fost "
+                               "îmbinat determinist sub semnătura existentă.")
+                    return sanitize_code_output(spliced, rel)
+            return applied
+
         try:
-            code = apply_patches(current_code, raw, rel=rel)
-        except PatchMismatchError as exc:
-            # PR #33: o singură reîncercare cu textul exact al stub-ului curent.
+            code = _apply_candidate(raw)
+        except PatchError as exc:
+            # Aceeași eroare de format nu se reîncearcă identic: o singură
+            # reîncercare cu excerptul exact al stub-ului + formatul corect
+            # (mismatch PR #33 și patch malformat, aceeași cale).
             if on_log:
                 on_log("⚠ Patch-ul nu se potrivește cu fișierul curent — "
                        "reîncerc cu excerptul exact al zonei.")
@@ -5574,14 +5618,18 @@ CURRENT FILE (re-read it carefully before writing — implement only the CURRENT
                     stub_text = body
                     break
             if not stub_text:
-                stub_text = _excerpt_for_failed_search(rel, current_code, exc.search_block, 6000)
+                search_block = getattr(exc, "search_block", "")
+                stub_text = _excerpt_for_failed_search(rel, current_code, search_block, 6000)
             retry_prompt = (
                 prompt
-                + f"\n{_mismatch_retry_note(exc)}\n"
+                + f"\n{_mismatch_retry_note(exc) if isinstance(exc, PatchMismatchError) else f'Previous reply was not a usable patch: {exc}.'}\n"
                 + "Exact current text of the CURRENT SYMBOL placeholder (copy SEARCH lines ONLY from here):\n"
                 + f"```\n{stub_text}\n```\n"
+                + "Reply with complete blocks only:\n"
+                + "<<<<<<< SEARCH\n<exact placeholder lines>\n=======\n"
+                + "<complete implementation>\n>>>>>>> REPLACE\n"
                 + final_instruction)
-            code = apply_patches(current_code, _generate_checked(retry_prompt), rel=rel)
+            code = _apply_candidate(_generate_checked(retry_prompt))
         if sanitize_code_output(code, rel) == sanitize_code_output(current_code, rel):
             raise IdenticalCodeError(f"Incrementul nu a modificat nimic în `{rel}`.")
         self._capture_thinking_plan(rel, attempt=attempt, on_log=on_log)
