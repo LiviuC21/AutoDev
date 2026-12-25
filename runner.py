@@ -863,9 +863,30 @@ def detect_project_type(project_dir: str | Path) -> Optional[tuple[str, str]]:
                 return True
         return False
 
-    if all((base / rel).is_file() for rel in ("main.py", "ui.json", "app.json")):
-        return "Android", ("main.py + ui.json + app.json (convenția robotului "
+    def valid_json_dict(rel: str) -> bool:
+        path = base / rel
+        if not path.is_file():
+            return False
+        try:
+            return isinstance(json.loads(path.read_text(encoding="utf-8")), dict)
+        except (OSError, ValueError):
+            return False
+
+    # Convenția robotului Python -> APK (alegerea «Android»): proiectul e
+    # pe drumul nou chiar înainte ca main.py să fie scris (jurnalul lui
+    # Liviu, 2026-12-25: requirements/app/ui/storage salvate, main.py încă
+    # nu — detectarea vedea doar surse .py și oprea rularea ca «Python»).
+    # Dovada tare e oricare dintre: ui.json + app.json valide, fișierul de
+    # alegere al dialogului tip+design, sau șablonul generat de robot.
+    if valid_json_dict("ui.json") and valid_json_dict("app.json"):
+        return "Android", ("ui.json + app.json valide (convenția robotului "
                            "Python -> APK, alegerea «Android»)")
+    if valid_json_dict(".autodev/python-android-choice.json"):
+        return "Android", (".autodev/python-android-choice.json (alegerea "
+                           "tip+design pentru drumul Python -> APK)")
+    if (base / ".autodev" / "python-android").is_dir():
+        return "Android", (".autodev/python-android/ (șablonul generat de "
+                           "robotul Python -> APK)")
     manifest = find("AndroidManifest.xml", "app/src/main") or find("AndroidManifest.xml")
     settings_gradle = has("settings.gradle.kts", "settings.gradle")
     app_gradle = has("app/build.gradle.kts", "app/build.gradle")
