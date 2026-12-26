@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 import html
+import hashlib
 import json
 import os
 import queue
@@ -6362,13 +6363,38 @@ class PipelineWorker(QThread):
                 f"🛠 Verificarea finală a picat — runda de reparație {round_idx}/{MAX_FINAL_REPAIR_ROUNDS} prin audit…",
                 "warn")
             files = list_project_files(self.project_dir)
-            audit = architect.audit(
-                (self.text or "") + f"\n\nVerificarea finală cap-coadă a eșuat:\n{final.as_log(2000)}",
-                self.project_type, files, self._read_files(files, 80000), self.cancel,
+            # PR #56 (designul lui Liviu): Gemini verifică din nou TOT
+            # proiectul, cu erorile exacte, și spune PAS CU PAS (R1, R2...)
+            # unde trebuie modificat; pașii devin cerințe pentru muncitor.
+            errors_text = final.as_log(4000)
+            result = (architect.final_repair_steps(
+                self.text or "", self.project_type, files,
+                self._read_files(files, 80000), errors_text, self.cancel,
                 contracts=self._load_contracts_map(),
-            )
-            self.chat_message.emit("Gemini (Audit)", audit["summary"])
-            tasks = self._inject_android_constraints_if_needed(audit["tasks"])
+            ) if hasattr(architect, "final_repair_steps")
+                else {"summary": "", "steps": [], "tasks": []})
+            steps_r = result["steps"]
+            self.agent_log.emit(
+                f"🔎 Gemini a verificat tot proiectul: {len(steps_r)} pași "
+                f"(R1..R{len(steps_r)})" if steps_r else
+                "🔎 Gemini a verificat tot proiectul: niciun pas de reparație în codul proiectului.",
+                "info")
+            for step_r in steps_r:
+                where = f" ({step_r['location']})" if step_r["location"] else ""
+                self.agent_log.emit(
+                    f"• {step_r['id']}: {step_r['file']}{where} — {step_r['change'][:140]}",
+                    "info")
+            self.chat_message.emit("Gemini (Verificare finală)", result["summary"])
+            tasks = self._inject_android_constraints_if_needed(result["tasks"])
+            if not tasks:
+                # Fără pași concreți, auditul clasic rămâne plasa de siguranță.
+                audit = architect.audit(
+                    (self.text or "") + f"\n\nVerificarea finală cap-coadă a eșuat:\n{final.as_log(2000)}",
+                    self.project_type, files, self._read_files(files, 80000), self.cancel,
+                    contracts=self._load_contracts_map(),
+                )
+                self.chat_message.emit("Gemini (Audit)", audit["summary"])
+                tasks = self._inject_android_constraints_if_needed(audit["tasks"])
             known = {s["path"] for s in steps}
             tasks = tasks + [t for t in self._missing_plan_steps(known) if t["path"] not in {x["path"] for x in tasks}]
             tasks = self._merge_functional_net_tasks(tasks)
