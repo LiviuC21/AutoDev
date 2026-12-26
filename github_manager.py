@@ -200,3 +200,198 @@ def push_project(project_dir: str | Path, settings: Settings, emit: Emit,
     url = f"https://github.com/{owner}/{repo}"
     emit(f"✔ Cod urcat pe GitHub: {url}")
     return RunResult(True, f"Cod urcat pe GitHub: {url}", out)
+
+
+# ----- PR #59: APK descărcabil pe GitHub Releases ------------------------ #
+# Cererea lui Liviu (2026-12-26): «am si apk pe github, ca as vrea sa l pot
+# descarca de acolo automat». Binarul NU intră în git (istoricul rămâne
+# curat): se publică asset pe un release, cu link direct de descărcare.
+
+UPLOADS_API = "https://uploads.github.com"
+
+_APK_CANDIDATES = (
+    ".autodev/python-android/app/build/outputs/apk/debug/app-debug.apk",
+    "app/build/outputs/apk/debug/app-debug.apk",
+)
+_APK_ROOTS = (
+    ".autodev/python-android/app/build/outputs/apk",
+    "app/build/outputs/apk",
+)
+_APP_TYPE_LABELS = {
+    "normal": "Normală, pe tot ecranul",
+    "bubble": "Bulă plutitoare",
+    "keyboard": "Tastatură",
+    "widget": "Widget",
+}
+_THEME_LABELS = {
+    "luminos": "Luminos curat",
+    "intunecat": "Întunecat",
+    "colorat": "Colorat jucăuș",
+    "elegant": "Elegant minimal",
+    "cald": "Cald natural",
+}
+
+
+def find_project_apk(project_dir: str | Path) -> Optional[Path]:
+    """APK-ul compilat al proiectului (drumul Python sau Kotlin vechi)."""
+    project = Path(project_dir)
+    for rel in _APK_CANDIDATES:
+        candidate = project / rel
+        if candidate.is_file():
+            return candidate
+    found: list[Path] = []
+    for rel in _APK_ROOTS:
+        root = project / rel
+        if root.is_dir():
+            found.extend(root.rglob("*.apk"))
+    if not found:
+        return None
+    return max(found, key=lambda p: p.stat().st_mtime)
+
+
+def _read_json_quiet(path: Path) -> dict:
+    import json
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _release_tag(version: str, project: Path, today: str) -> str:
+    clean = "".join(c if (c.isalnum() or c in "._-") else "-"
+                    for c in str(version or "1.0").strip()) or "1.0"
+    short = ""
+    try:
+        proc = _git_quiet(project, "rev-parse", "--short", "HEAD")
+        if proc.returncode == 0:
+            short = proc.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        short = ""
+    tag = f"v{clean}-{today}"
+    return f"{tag}-{short}" if short else tag
+
+
+def publish_apk_release(project_dir: str | Path, settings: Settings, emit: Emit,
+                        apk_path: str | Path | None = None,
+                        today: str | None = None) -> RunResult:
+    """Publică APK-ul ca asset descărcabil pe GitHub Releases.
+
+    Eșecul e numit cinstit și nu strică compilarea/urcarea codului.
+    """
+    from datetime import date
+
+    token, user = settings.github_token.strip(), settings.github_username.strip()
+    if not token or not user:
+        return RunResult(False, "APK-ul nu a fost publicat: lipsește token-ul "
+                                "sau username-ul GitHub (butonul Setări).")
+    project = Path(project_dir).resolve()
+    apk = Path(apk_path) if apk_path else find_project_apk(project)
+    if apk is None or not apk.is_file():
+        return RunResult(False, "APK-ul nu a fost publicat: nu găsesc niciun "
+                                "APK compilat în proiect.")
+    repo = slugify_repo(project.name)
+    app = _read_json_quiet(project / "app.json")
+    choice = _read_json_quiet(project / ".autodev" / "python-android-choice.json")
+    app_name = str(app.get("name") or project.name).strip() or project.name
+    version = str(app.get("version_name") or "1.0").strip() or "1.0"
+    app_type = _APP_TYPE_LABELS.get(
+        str(choice.get("app_type") or app.get("app_type") or "normal").lower(),
+        "Normală, pe tot ecranul")
+    theme = _THEME_LABELS.get(str(choice.get("theme") or "").lower(), "")
+    size_kb = apk.stat().st_size // 1024
+    tag = _release_tag(version, project, today or date.today().isoformat())
+    asset_name = f"{slugify_repo(app_name)}-{version}.apk"
+    notes_lines = [
+        f"APK compilat automat de AutoDev Studio pentru **{app_name}** "
+        f"(versiunea {version}).",
+        "",
+        f"- Tip: {app_type}",
+    ]
+    if theme:
+        notes_lines.append(f"- Design: {theme}")
+    notes_lines += [
+        f"- Mărime: {size_kb} KB",
+        "",
+        "Descarcă fișierul `.apk` de mai jos și instalează-l pe telefon. "
+        "Dovada finală rămâne testul pe telefon.",
+    ]
+    body = "\n".join(notes_lines)
+    headers = _headers(token)
+    manual = (f"Pas manual: pe GitHub, în repo-ul {user}/{repo}, "
+              "Releases → Draft a new release → atașează APK-ul din "
+              f"{apk}.")
+
+    def fail(reason: str) -> RunResult:
+        emit(f"✘ APK-ul nu a fost publicat pe GitHub Releases: {reason} "
+             "Compilarea și codul urcat rămân bune.")
+        return RunResult(False, f"APK nepublicat: {reason} {manual}")
+
+    emit(f"📦 Public APK-ul pe GitHub Releases ({asset_name}, {size_kb} KB)…")
+    try:
+        owner = user
+        repo_resp = requests.get(f"{API}/repos/{user}/{repo}",
+                                 headers=headers, timeout=20)
+        if repo_resp.status_code == 200:
+            owner = repo_resp.json().get("owner", {}).get("login", user)
+
+        release = None
+        for attempt in range(1, 6):
+            tag_try = tag if attempt == 1 else f"{tag}-{attempt}"
+            resp = requests.post(
+                f"{API}/repos/{owner}/{repo}/releases", headers=headers,
+                timeout=30,
+                json={"tag_name": tag_try,
+                      "name": f"{app_name} {version}",
+                      "body": body, "draft": False, "prerelease": False})
+            if resp.status_code == 201:
+                release = resp.json()
+                tag = tag_try
+                break
+            if resp.status_code == 422 and attempt == 1:
+                # Tag/release existent: reutilizăm release-ul și înlocuim
+                # asset-ul cu același nume, jurnalizat.
+                got = requests.get(
+                    f"{API}/repos/{owner}/{repo}/releases/tags/{tag}",
+                    headers=headers, timeout=20)
+                if got.status_code == 200:
+                    release = got.json()
+                    emit(f"ℹ Release-ul {tag} există deja; înlocuiesc "
+                         "APK-ul din el cu cel nou compilat.")
+                    for asset in release.get("assets", []):
+                        if asset.get("name") == asset_name:
+                            requests.delete(
+                                f"{API}/repos/{owner}/{repo}/releases/"
+                                f"assets/{asset.get('id')}",
+                                headers=headers, timeout=20)
+                    break
+                continue  # tag ocupat fără release citibil: numerotăm
+            if resp.status_code == 422:
+                continue
+            return fail(f"GitHub a răspuns HTTP {resp.status_code}: "
+                        f"{_api_message(resp)}.")
+        if release is None:
+            return fail("nu am putut crea un release cu tag liber.")
+        if tag != _release_tag(version, project, today or date.today().isoformat()):
+            emit(f"ℹ Tag-ul inițial era ocupat; am publicat pe {tag}.")
+
+        upload_headers = dict(headers)
+        upload_headers["Content-Type"] = "application/vnd.android.package-archive"
+        up = requests.post(
+            f"{UPLOADS_API}/repos/{owner}/{repo}/releases/"
+            f"{release.get('id')}/assets",
+            headers=upload_headers, params={"name": asset_name},
+            data=apk.read_bytes(), timeout=300)
+    except requests.RequestException as exc:
+        return fail(f"eroare de rețea: {str(exc).replace(token, '***')}.")
+    except OSError as exc:
+        return fail(f"nu pot citi APK-ul de pe disc: {exc}.")
+
+    if up.status_code not in (200, 201):
+        return fail(f"urcarea asset-ului a eșuat (HTTP {up.status_code}): "
+                    f"{_api_message(up)}.")
+    url = up.json().get("browser_download_url", "")
+    if not url:
+        url = release.get("html_url", "")
+    emit(f"✔ APK descărcabil de pe GitHub: {url}")
+    return RunResult(True, f"APK descărcabil: {url}", url)
