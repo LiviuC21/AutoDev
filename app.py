@@ -69,6 +69,7 @@ from python_android import (
     save_choice, validate_convention,
 )
 from bibliotecar import Librarian
+from harta_legaturi import link_map_signals, save_link_map
 from munca_usoara import (
     easy_help_block, emulator_smoke, name_dictionary, name_problems,
 )
@@ -2594,6 +2595,36 @@ def _functional_net_tasks(project_dir: str, project_type: str,
     sources = _read_project_sources(project_dir, project_type)
     if not sources:
         return tasks, journal
+
+    # PR #65 (designul lui Liviu): harta de legături funcție↔funcție,
+    # construită de fabrică după legările deterministe de mai sus, salvată
+    # în .autodev/ și verificată înainte de compilare/declararea
+    # proiectului terminat. Apelul spre funcție inexistentă e eroare
+    # concretă (task pe fișierul apelant); restul legăturilor rupte/neclare
+    # ajung semnale în verificarea completă Gemini, cu harta întreagă.
+    _ui_path = Path(project_dir) / "ui.json"
+    _ui_text = ""
+    if _ui_path.is_file():
+        try:
+            _ui_text = _ui_path.read_text(encoding="utf-8",
+                                          errors="replace")
+        except OSError:
+            _ui_text = ""
+    _link_map, _map_journal = save_link_map(project_dir, sources, _ui_text)
+    journal += _map_journal
+    for _finding in _link_map["findings"]:
+        if _finding["kind"] != "invented_call":
+            continue
+        tasks.append(_net_task_contract(
+            project_dir, _finding["file"],
+            f"Fix invented cross-file call in {_finding['function']}",
+            [f"The link map proved a broken call: {_finding['detail']}. "
+             "Call only functions that exist in the neighbor file (see "
+             ".autodev/harta-legaturi.txt for the real function map), or "
+             "implement the missing function in its owning file.",
+             "Keep every existing behavior and contract export; the "
+             "project must still build green."],
+            []))
 
     # 1) Capacități nelegate → task de legare pe fișierul de legătură.
     unbound = _unbound_capability_findings(project_dir, project_type)
@@ -6717,6 +6748,11 @@ class PipelineWorker(QThread):
             for problem in (runtime_safety_problems(code, rel)
                             + layout_overlap_problems(code, rel)):
                 lines.append(f"Siguranță la rulare {rel}: {problem}")
+        # PR #65: harta de legături ajunge întreagă la Gemini, ca pașii R
+        # să fie judecați cu legăturile funcție↔funcție în față.
+        _map_text = link_map_signals(self.project_dir)
+        if _map_text:
+            lines.append(_map_text)
         missing = [t["path"] for t in self._missing_plan_steps()]
         if missing:
             lines.append("Fișiere din plan lipsă pe disc: "
