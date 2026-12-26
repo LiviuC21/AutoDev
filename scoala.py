@@ -391,7 +391,15 @@ def canonical_request_key(request: str) -> str:
     aceeași cerere; căile de fișier își păstrează forma întreagă.
     """
     req = " ".join(str(request or "").strip().split())
+    # PR #52: marcajele Harmony scurse nu fac cereri distincte.
+    req = re.sub(r"<\|[^|>]+\|>(?:analysis|commentary|final)?", " ", req)
+    req = " ".join(req.split()).strip(" ?`'\"")
     low = req.lower()
+    # PR #52: main.py:action_play_pause, main.py 1-200 si
+    # main.py:full_file sunt aceeasi cerere de fisier curent.
+    m = re.match(r"^([\w./-]+\.[a-z0-9]{1,5})(?::[\w$]+|\s+\d+-\d+)?$", low)
+    if m:
+        return m.group(1)
     if "/" in req or "\\" in req or re.search(r"\.[a-z0-9]{1,5}(:|$)", low):
         return low
     leaf = req.rsplit(".", 1)[-1].strip()

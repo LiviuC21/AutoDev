@@ -3439,6 +3439,68 @@ def _gradle_sanity_problem(code: str, rel: str) -> Optional[str]:
             return f"{rel} nu conține include(...) sau rootProject (obligatoriu în settings)."
     return None
 
+_HARMONY_MARKER_RE = re.compile(
+    r"<\|[^|>]{1,40}\|>(?:analysis|commentary|final)?", re.I)
+
+
+def strip_harmony_markers(text: str) -> str:
+    """Curăță marcajele de canal Harmony scurse în text (PR #52).
+
+    Cazul real (2026-12-26, main.py): gândirea lui gpt-oss a curs cu
+    `<|channel|>analysis<|message|>` lipite de cereri NEED_FILE repetate
+    de sute de ori. Marcajele nu ajung niciodată în fișier sau în
+    cereri; cererea lipită de marcaj se deslipește pe linie proprie.
+    """
+    cleaned = _HARMONY_MARKER_RE.sub("\n", text or "")
+    cleaned = re.sub(r"(?<=[^\s])(NEED_(?:FILE|FUNC|FACT):)", r"\n\1", cleaned)
+    return cleaned
+
+
+def detect_repetition(text: str) -> bool:
+    """Buclă repetitivă în răspuns/gândire (PR #52).
+
+    Aceeași cerere NEED_* de cel puțin 8 ori sau același fragment lung
+    de cel puțin 8 ori = muncitorul se învârte, nu scrie. Codul normal
+    (tipare scurte repetate, linii similare) nu atinge pragul.
+    """
+    cleaned = strip_harmony_markers(text or "")
+    if len(cleaned) < 400:
+        return False
+    requests = re.findall(r"NEED_(?:FILE|FUNC|FACT):\s*([^\n\r`]+)", cleaned)
+    if requests:
+        keys = [canonical_request_key(r) for r in requests]
+        if keys and max(keys.count(k) for k in set(keys)) >= 8:
+            return True
+    if len(cleaned) > 800 and cleaned.count(cleaned[-120:]) >= 4:
+        return True
+    chunk = 100
+    counts: dict[str, int] = {}
+    for start in range(0, len(cleaned) - chunk, 20):
+        piece = cleaned[start:start + chunk]
+        if piece.count("\n") > 6:
+            continue
+        counts[piece] = counts.get(piece, 0) + 1
+        if counts[piece] >= 8:
+            return True
+    return False
+
+
+def collapse_looped_requests(text: str) -> str:
+    """Din ieșirea în buclă rămâne o singură cerere unică (PR #52)."""
+    cleaned = strip_harmony_markers(text or "")
+    seen: set[str] = set()
+    out: list[str] = []
+    for match in re.finditer(r"(NEED_(?:FILE|FUNC|FACT):\s*[^\n\r`]+)", cleaned):
+        line = match.group(1).strip().strip(" ?")
+        value = line.split(":", 1)[1].strip() if ":" in line else line
+        key = canonical_request_key(value)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(line)
+    return "\n".join(out) if out else cleaned
+
+
 _NEED_FILE_RE = re.compile(r"^\s*NEED_FILE:\s*([^\n\r`]+)", re.I)
 _ASK_GEMINI_RE = re.compile(r"^\s*ASK_GEMINI:\s*(.+)", re.I | re.S)
 
@@ -3451,7 +3513,10 @@ def _parse_need_requests(lines: list[str]) -> list[str]:
             # Cererea mixtă poate lipi un fence de cale (colors.xml```xml): tăiem la fence.
             captured = match.group(1).split("```")[0]
             for part in captured.split(","):
-                req = part.strip().strip("`'\"")
+                req = _HARMONY_MARKER_RE.sub("", part).strip().strip("`'\" ?")
+                req = re.sub(r"\s+\d+-\d+$", "", req)
+                if req.lower().endswith(":full_file"):
+                    req = req[:-len(":full_file")]
                 if not req:
                     continue
                 path_part, sep, symbol = req.partition(":")
@@ -3476,6 +3541,7 @@ def parse_need_files(raw: str) -> list[str]:
     `NEED_FILE:` să nu declanșeze cereri false."""
     if not raw:
         return []
+    raw = strip_harmony_markers(raw)
     lines = raw.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     leading: list[str] = []
     for line in lines:
@@ -3531,7 +3597,7 @@ def parse_need_requests_typed(raw: str) -> list[tuple[str, str]]:
     2026-12-23 14:18) se frânează și se redirecționează separat.
     """
     out: list[tuple[str, str]] = []
-    for line in (raw or "").replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+    for line in strip_harmony_markers(raw or "").replace("\r\n", "\n").replace("\r", "\n").split("\n"):
         match = _NEED_ANY_RE.match(line)
         if match:
             value = match.group(2).strip().strip("`'\"")
@@ -4597,6 +4663,7 @@ class QwenWorker:
             self.last_done_reason = ""
             self.last_eval_count = None
             self.last_prompt_eval_count = None
+            self._loop_checked_at = 0
             system_text = system
             if think_on and effort:
                 system_text = f"{system}\nReasoning: {effort}"
@@ -4707,19 +4774,34 @@ class QwenWorker:
                     # O captăm pentru distilarea planului; codul rămâne doar
                     # din `response`, ca până acum. Fără câmp, nimic nu se
                     # schimbă.
-                    thought = data.get("thinking", "")
+                    thought = strip_harmony_markers(str(data.get("thinking", "")))
                     if thought:
-                        thinking_chunks.append(str(thought))
-                    piece = data.get("response", "")
+                        thinking_chunks.append(thought)
+                    piece = strip_harmony_markers(str(data.get("response", "")))
                     if piece:
                         chunks.append(piece)
-                        if len(chunks) % 100 == 0:
-                            text = "".join(chunks)
-                            if len(text) > 800 and text.count(text[-250:]) >= 2:  # același fragment de 2 ori
-                                self.last_looped = True
-                                break
                         if on_token is not None:
                             on_token(piece)
+                    # PR #52: frâna de repetare verifică gândirea +
+                    # răspunsul pe parcurs (cazul main.py, 2026-12-26:
+                    # sute de NEED_FILE identice cu marcaje Harmony în
+                    # gândire, bugetul ars pe repetare). Oprim apelul
+                    # devreme; reîncercarea proaspătă e în generate().
+                    streamed = sum(len(c) for c in thinking_chunks) + \
+                        sum(len(c) for c in chunks)
+                    if streamed - getattr(self, "_loop_checked_at", 0) >= 500:
+                        self._loop_checked_at = streamed
+                        tail = ("".join(thinking_chunks)[-12000:]
+                                + "".join(chunks)[-12000:])
+                        if detect_repetition(tail):
+                            self.last_looped = True
+                            if self.on_log is not None:
+                                self.on_log(
+                                    "⚠ Buclă repetitivă oprită: muncitorul "
+                                    "repetă aceeași cerere/fragment fără "
+                                    "cod — opresc apelul devreme, fără "
+                                    "arderea întregului buget.")
+                            break
                     if data.get("done"):
                         self.last_done_reason = str(data.get("done_reason") or "")
                         self.last_eval_count = data.get("eval_count")
@@ -4741,7 +4823,14 @@ class QwenWorker:
             _check_cancel(cancel)
             if thinking_chunks:
                 self._thinking_parts.append("".join(thinking_chunks))
-            return "".join(chunks)
+            text = strip_harmony_markers("".join(chunks))
+            if self.last_looped:
+                # Din buclă rămâne o singură cerere unică, servită o dată.
+                collapsed = collapse_looped_requests(
+                    text + "\n" + "".join(thinking_chunks))
+                if collapsed.strip():
+                    return collapsed
+            return text
 
         def _log(message: str) -> None:
             if self.on_log is not None:
@@ -4758,6 +4847,19 @@ class QwenWorker:
         effort = profile.reasoning_effort if think_on else None
         self._thinking_parts = []
         text = _generate_once(effort, think_on, num_predict)
+
+        # PR #52: bucla repetitivă se reia proaspăt, cu efort coborât o
+        # treaptă, fără arderea încercării — nu se învârte în același apel.
+        loop_retries = 0
+        while self.last_looped and loop_retries < 2:
+            loop_retries += 1
+            lowered = lower_effort(effort) if think_on else None
+            if lowered is not None:
+                effort = lowered
+            _log(f"⚠ Buclă repetitivă: reîncerc proaspăt"
+                 f"{f' cu efort de gândire {effort}' if think_on and effort else ''} "
+                 "(fără arderea încercării).")
+            text = _generate_once(effort, think_on, num_predict)
 
         def _budget_failed(current: str) -> bool:
             # Răspunsul gol e tot eșec de buget: gândirea poate consuma tot
@@ -5566,12 +5668,38 @@ CURRENT FILE (re-read it carefully before writing — implement only the CURRENT
             has_dependencies=bool(context),
         )
 
-        def _generate_checked(full_prompt: str) -> str:
+        def _generate_checked(full_prompt: str, _served: bool = False) -> str:
             raw = self.generate(QWEN_INCREMENT_SYSTEM, full_prompt, on_token, cancel,
                                 model=model, **self._mode_kwargs(True, model=model))
             refusal = refusal_problem(raw)
             if refusal:
                 raise ModelRefusalError(f"{self._label(model)}: {refusal}")
+            # PR #52: muncitorul cere fișierul/simbolul curent (chiar din
+            # buclă) — cererea se onorează o dată cu excerptul exact al
+            # stub-ului curent, apoi ritmul cerere→cod se impune.
+            requested = parse_need_files(raw)
+            asks_current = any(
+                canonical_request_key(r) == canonical_request_key(rel)
+                for r in requested)
+            if asks_current and not _served:
+                stub_text = ""
+                for name, body, _start in _function_bodies(current_code, rel):
+                    if name == current_symbol:
+                        stub_text = body
+                        break
+                if on_log:
+                    on_log(f"📚 Cerere pentru fișierul curent servită o dată "
+                           f"cu excerptul exact al lui {current_symbol or rel}; "
+                           "acum scrie codul.")
+                served_prompt = (
+                    full_prompt
+                    + "\nYou asked for the current file. Exact current text "
+                      "of the CURRENT SYMBOL placeholder:\n```\n"
+                    + (stub_text or _increment_file_view(
+                        rel, current_code, current_symbol))
+                    + "\n```\nRequest limit reached for this task. "
+                      "Write the code now with what you already received.\n")
+                return _generate_checked(served_prompt, _served=True)
             if self.last_looped or self.last_truncated:
                 raise AgentError(f"Increment {self._label(model)} trunchiat sau intrat în buclă repetitivă.")
             if self.last_empty:
