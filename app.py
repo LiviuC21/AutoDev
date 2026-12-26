@@ -4547,6 +4547,16 @@ class PipelineWorker(QThread):
                         f"The symbol `{_symbol_name_from_export(export)}` is MISSING from the file. "
                         "Add it now with a SEARCH/REPLACE patch anchored on a neighboring line."
                     )
+                else:
+                    # PR #52: sweep-ul primeste excerptul exact al
+                    # stub-ului, ca sa poata completa fara ghicit.
+                    sym = _symbol_name_from_export(export)
+                    stub = next((body for name, body, _s in
+                                 _function_bodies(code, rel) if name == sym), "")
+                    if stub:
+                        extra = (
+                            "Exact current placeholder text (copy SEARCH "
+                            f"lines ONLY from here):\n```\n{stub}\n```")
                 if _run_code_increment([export], steps_done, extra_feedback=extra):
                     progressed = True
                 if self._scaffold_was_refused():
