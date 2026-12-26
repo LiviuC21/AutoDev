@@ -3733,6 +3733,65 @@ def recover_need_file_text(error_text: str) -> Optional[str]:
     return text
 
 
+def _tool_call_raw_text(error_text: str) -> Optional[str]:
+    """Textul brut `raw='...'` dintr-o eroare Ollama de parsare tool call."""
+    if not error_text or "parsing tool call" not in error_text.lower():
+        return None
+    try:
+        decoded = json.loads(error_text)
+    except ValueError:
+        decoded = None
+    if isinstance(decoded, dict) and isinstance(decoded.get("error"), str):
+        error_text = decoded["error"]
+    match = re.search(r"raw='((?:\\.|[^'\\])*)'", error_text, re.S)
+    if match is None:
+        match = re.search(r'raw="((?:\\.|[^"\\])*)"', error_text, re.S)
+    if match is None:
+        return None
+    return (match.group(1)
+            .replace("\\\\", "\0")
+            .replace("\\n", "\n").replace("\\r", "\r").replace("\\t", "\t")
+            .replace("\\'", "'").replace('\\"', '"')
+            .replace("\0", "\\"))
+
+
+def classify_tool_call_parse_error(error_text: str) -> Optional[dict]:
+    """Clasifică eroarea de parsare tool-call Ollama (PR #53).
+
+    Cazul real (main.py, 2026-12-26 09:23): după frâna de buclă (PR #52),
+    muncitorul a emis gândire/plan ca tool call („We need to provide
+    SEARCH/REPLACE blocks for main.py. We only have snippet..."), Ollama
+    a respins-o la parsarea JSON, iar fabrica ardea încercarea 3/5 —
+    deși nu era cod prost, era gândire fără cod, fără șansă proaspătă.
+
+    Întoarce None dacă nu e eroare de parsare tool call. Altfel:
+    - kind="need": cerere NEED_* explicită în raw -> text = cererea;
+    - kind="patch": blocuri SEARCH/REPLACE complete în raw -> text =
+      doar blocurile, recuperabile ca răspuns;
+    - kind="thinking": gândire/plan fără cod -> text = "" (reluare
+      proaspătă la apelant, fără arderea încercării);
+    - excerpt_only: raw-ul spune că muncitorul are doar un excerpt
+      (snippet/linii) și vrea tot fișierul — reluarea îi amintește
+      regula simbolului curent."""
+    raw = _tool_call_raw_text(error_text)
+    if raw is None:
+        if error_text and "parsing tool call" in error_text.lower():
+            return {"kind": "thinking", "text": "", "excerpt_only": False}
+        return None
+    text = strip_harmony_markers(raw)
+    excerpt_only = bool(re.search(
+        r"only have (a )?(snippet|excerpt)|snippet lines|replace (the )?"
+        r"(entire|whole) file|full file", text, re.I))
+    if parse_need_files(text) or parse_need_func(text) or parse_need_fact(text):
+        return {"kind": "need", "text": text, "excerpt_only": excerpt_only}
+    blocks = re.findall(
+        r"<<<<<<< SEARCH.*?>>>>>>> REPLACE", text, re.S)
+    if blocks:
+        return {"kind": "patch", "text": "\n".join(blocks),
+                "excerpt_only": excerpt_only}
+    return {"kind": "thinking", "text": "", "excerpt_only": excerpt_only}
+
+
 def _escalation_json_content(raw: str) -> Optional[str]:
     """Conținutul complet de fișier dintr-un plic JSON de escaladare (câmpul `content`), dacă există."""
     data = _extract_json_object(raw)
@@ -4697,10 +4756,13 @@ class QwenWorker:
                 return effort
             return True
 
+        prompt_holder = {"prompt": prompt}
+
         def _generate_once(effort: Optional[str], think_on: bool, predict: int) -> str:
             _check_cancel(cancel)
             self.last_truncated = False
             self.last_looped = False
+            self.last_parse_error = None
             self.last_empty = False
             self.last_done_reason = ""
             self.last_eval_count = None
@@ -4723,7 +4785,7 @@ class QwenWorker:
             payload = {
                 "model": used_model,
                 "system": system_text,
-                "prompt": prompt,
+                "prompt": prompt_holder["prompt"],
                 "stream": True,
                 "keep_alive": QWEN_KEEP_ALIVE,
                 "options": options,
@@ -4756,15 +4818,23 @@ class QwenWorker:
                 raise AgentError(f"Nu mă pot conecta la Ollama ({url}): {exc}") from exc
             if response.status_code != 200:
                 body = response.text[:300]
-                recovered = recover_need_file_text(response.text[:2000])
+                classified = classify_tool_call_parse_error(
+                    response.text[:8000])
                 response.close()
-                if recovered is not None:
-                    if self.on_log is not None:
-                        self.on_log(
-                            "↩ Cerere NEED_FILE recuperată din eroarea de parsare "
-                            f"Ollama (tool call): {', '.join(parse_need_files(recovered))} "
-                            "— o servesc fără arderea încercării.")
-                    return recovered
+                if classified is not None:
+                    # PR #53: eroarea de parsare nu arde încercarea.
+                    self.last_parse_error = classified
+                    if classified["text"]:
+                        if self.on_log is not None:
+                            self.on_log(
+                                "↩ Eroare de parsare Ollama (tool call) "
+                                "recuperată: "
+                                + (f"cerere servită ({', '.join(parse_need_files(classified['text']))})"
+                                   if classified["kind"] == "need"
+                                   else "blocuri SEARCH/REPLACE recuperate")
+                                + " fără arderea încercării.")
+                        return classified["text"]
+                    return ""
                 raise AgentError(f"Ollama a răspuns cu HTTP {response.status_code}: {body}")
 
             finished = threading.Event()
@@ -4794,21 +4864,27 @@ class QwenWorker:
                     except ValueError:
                         continue
                     if "error" in data:
-                        recovered = recover_need_file_text(str(data["error"]))
-                        if recovered is not None:
-                            # Modelul a emis NEED_FILE ca tool call, iar Ollama
-                            # l-a respins la parsare: cererea e legitimă, o
-                            # servim prin mașinăria obișnuită, fără să ardem
-                            # încercarea (cazul WizMusic, 2026-12-20).
-                            if self.on_log is not None:
-                                self.on_log(
-                                    "↩ Cerere NEED_FILE recuperată din eroarea de "
-                                    "parsare Ollama (tool call): "
-                                    f"{', '.join(parse_need_files(recovered))} "
-                                    "— o servesc fără arderea încercării.")
-                            chunks.append(recovered)
-                            if on_token is not None:
-                                on_token(recovered)
+                        classified = classify_tool_call_parse_error(
+                            str(data["error"]))
+                        if classified is not None:
+                            # PR #53: cerere/blocuri recuperate curg prin
+                            # mașinăria obișnuită; gândirea fără cod se
+                            # reia proaspăt în generate(). Niciuna nu
+                            # arde încercarea (main.py, 2026-12-26).
+                            self.last_parse_error = classified
+                            if classified["text"]:
+                                if self.on_log is not None:
+                                    self.on_log(
+                                        "↩ Eroare de parsare Ollama "
+                                        "(tool call) recuperată: "
+                                        + (f"cerere servită ({', '.join(parse_need_files(classified['text']))})"
+                                           if classified["kind"] == "need"
+                                           else "blocuri SEARCH/REPLACE "
+                                                "recuperate")
+                                        + " fără arderea încercării.")
+                                chunks.append(classified["text"])
+                                if on_token is not None:
+                                    on_token(classified["text"])
                             break
                         raise AgentError(f"Ollama: {data['error']}")
                     # PR #34: gândirea internă vine în câmpul separat
@@ -4890,18 +4966,45 @@ class QwenWorker:
         self._thinking_parts = []
         text = _generate_once(effort, think_on, num_predict)
 
-        # PR #52: bucla repetitivă se reia proaspăt, cu efort coborât o
-        # treaptă, fără arderea încercării — nu se învârte în același apel.
-        loop_retries = 0
-        while self.last_looped and loop_retries < 2:
-            loop_retries += 1
+        # PR #52/#53: bucla repetitivă și eroarea de parsare tool-call
+        # (gândire fără cod) se reiau proaspăt, cu efort coborât o
+        # treaptă, fără arderea încercării, cu plafon mic comun.
+        fresh_retries = 0
+        while (self.last_looped or getattr(self, "last_parse_error", None)) \
+                and fresh_retries < 2:
+            parse_error = getattr(self, "last_parse_error", None)
+            if parse_error and parse_error.get("text"):
+                break  # cerere/blocuri recuperate: răspuns valid
+            fresh_retries += 1
             lowered = lower_effort(effort) if think_on else None
             if lowered is not None:
                 effort = lowered
-            _log(f"⚠ Buclă repetitivă: reîncerc proaspăt"
-                 f"{f' cu efort de gândire {effort}' if think_on and effort else ''} "
-                 "(fără arderea încercării).")
+            if parse_error:
+                # Instrucțiune scurtă, în engleză (limba muncitorului);
+                # excerptul exact e deja în prompt — regula simbolului
+                # curent oprește înlocuirea întregului fișier din excerpt.
+                note = ("\n\nYour last reply was planning text, not code, "
+                        "and could not be parsed. Write only SEARCH/REPLACE "
+                        "blocks now, no planning. Replace ONLY the body of "
+                        "the current symbol named in the task, never the "
+                        "whole file; copy SEARCH text only from the exact "
+                        "excerpt above.")
+                if note not in prompt_holder["prompt"]:
+                    prompt_holder["prompt"] += note
+                _log("⚠ Eroare de parsare Ollama (tool call) recuperată: "
+                     "gândire fără cod — reîncerc proaspăt"
+                     f"{f' cu efort de gândire {effort}' if think_on and effort else ''} "
+                     "fără arderea încercării.")
+            else:
+                _log(f"⚠ Buclă repetitivă: reîncerc proaspăt"
+                     f"{f' cu efort de gândire {effort}' if think_on and effort else ''} "
+                     "(fără arderea încercării).")
             text = _generate_once(effort, think_on, num_predict)
+        if getattr(self, "last_parse_error", None) \
+                and not self.last_parse_error.get("text"):
+            raise AgentError(
+                "Ollama: eroare de parsare tool call repetată și după "
+                "reluările proaspete (gândire fără cod).")
 
         def _budget_failed(current: str) -> bool:
             # Răspunsul gol e tot eșec de buget: gândirea poate consuma tot
