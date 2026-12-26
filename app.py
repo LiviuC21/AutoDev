@@ -1680,10 +1680,100 @@ def _is_test_file(rel: str) -> bool:
             or name.endswith(("Test.kt", "Tests.kt", "Test.java", "Tests.java")))
 
 
-def _read_project_sources(project_dir: str) -> dict[str, str]:
-    """{rel: text} pentru fișierele-sursă ale proiectului (citire sigură)."""
+
+# ----- PR #60: convenția proiectului decide fișierele de lucru ---------- #
+# Cazul real (2026-12-26): proiectul de muzică pe drumul Python -> APK
+# (main.py/ui.json/app.json, APK compilat, checkpoint închis) a fost
+# reverificat și plasele/auditul au deschis muncă pe fișierele vechi
+# Kotlin rămase în repo din WizMusic-ul abandonat (MainActivity.kt,
+# activity_main.xml, manageri Kotlin). Convenția detectată pe disc e
+# adevărul: fișierele din afara ei sunt ignorate, niciodată reparate.
+_PY_ANDROID_ROOT_FILES = {"main.py", "ui.json", "app.json", "requirements.txt"}
+_KOTLIN_SUFFIXES = {".kt", ".java", ".xml", ".gradle", ".kts", ".properties"}
+
+
+def _convention_kind(project_dir: str, project_type: str = "") -> str:
+    """"python_android", "kotlin" sau "" (alt tip: fără filtrare)."""
+    detected = detect_project_type(project_dir) if project_dir else None
+    detected_type = detected[0] if detected else ""
+    if is_python_android(detected_type):
+        return "python_android"
+    if is_native_android(detected_type):
+        return "kotlin"
+    # Fără dovadă tare pe disc, tipul selectat singur nu șterge fișiere:
+    # un proiect doar-Kotlin (fără ui.json/app.json) rămâne Kotlin chiar
+    # dacă selectorul spune «Android», și invers.
+    files = list_project_files(project_dir, limit=300) if project_dir else []
+    has_python = any(Path(f).suffix.lower() == ".py" for f in files)
+    has_kotlin = any(Path(f).suffix.lower() in (".kt", ".java")
+                     for f in files)
+    if is_python_android(project_type) and has_python:
+        return "python_android"
+    if is_native_android(project_type) and has_kotlin:
+        return "kotlin"
+    if has_kotlin and not has_python:
+        return "kotlin"
+    if has_python and not has_kotlin and is_python_android(project_type):
+        return "python_android"
+    return ""
+
+
+def _is_convention_file(rel: str, kind: str) -> bool:
+    """Fișierul aparține convenției? Fără convenție, totul aparține."""
+    if not kind:
+        return True
+    rel_posix = str(rel).replace("\\", "/")
+    suffix = Path(rel_posix).suffix.lower()
+    if kind == "python_android":
+        if rel_posix in _PY_ANDROID_ROOT_FILES:
+            return True
+        # Modulele Python ale proiectului; arborele vechi Android
+        # (app/src/main/java/...) nu e convenția robotului.
+        return suffix == ".py" and not rel_posix.startswith("app/src/")
+    # kotlin vechi: sursele Android; Python-ul rămas nu poluează.
+    if rel_posix in _PY_ANDROID_ROOT_FILES or suffix == ".py":
+        return False
+    return suffix in _KOTLIN_SUFFIXES or suffix not in _SOURCE_SUFFIXES
+
+
+def _is_foreign_convention_file(rel: str, kind: str) -> bool:
+    """Fișier-sursă al celeilalte convenții (numărat ca ignorat)."""
+    if not kind or _is_convention_file(rel, kind):
+        return False
+    rel_posix = str(rel).replace("\\", "/")
+    suffix = Path(rel_posix).suffix.lower()
+    if kind == "python_android":
+        return suffix in _KOTLIN_SUFFIXES or rel_posix.startswith("app/src/")
+    return suffix == ".py" or rel_posix in _PY_ANDROID_ROOT_FILES
+
+
+def _filter_convention_files(files: list[str], project_dir: str,
+                             project_type: str = "",
+                             ) -> tuple[list[str], list[str]]:
+    """(fișierele convenției, fișierele vechi ignorate)."""
+    kind = _convention_kind(project_dir, project_type)
+    if not kind:
+        return list(files), []
+    kept = [f for f in files if _is_convention_file(f, kind)]
+    ignored = [f for f in files if _is_foreign_convention_file(f, kind)]
+    return kept, ignored
+
+
+def _ignored_convention_line(ignored: list[str]) -> str:
+    return (f"ℹ Fișiere vechi în afara convenției ignorate: {len(ignored)} "
+            "(nu deschid muncă pe ele).")
+
+
+def _read_project_sources(project_dir: str,
+                          project_type: str = "") -> dict[str, str]:
+    """{rel: text} pentru fișierele-sursă ale convenției (citire sigură).
+
+    PR #60: fișierele vechi din afara convenției (Kotlin într-un proiect
+    Python-Android sau invers) nu intră în plase/audit."""
     sources: dict[str, str] = {}
-    for rel in list_project_files(project_dir, limit=300):
+    files, _ignored = _filter_convention_files(
+        list_project_files(project_dir, limit=300), project_dir, project_type)
+    for rel in files:
         if Path(rel).suffix.lower() not in _SOURCE_SUFFIXES:
             continue
         try:
@@ -1920,7 +2010,7 @@ def _unbound_capability_findings(project_dir: str, project_type: str = "") -> li
     proiectului, în afara liniei de declarație: apeluri, referințe ::nume,
     referințe de atribut (callback-uri înregistrate) contează. Coliziunile
     de nume maschează (ratăm, nu semnalăm fals) — plasa e conservatoare."""
-    sources = _read_project_sources(project_dir)
+    sources = _read_project_sources(project_dir, project_type)
     if not sources:
         return []
     providers = _capability_provider_files(list(sources), project_type)
@@ -1981,7 +2071,7 @@ def _double_progress_findings(project_dir: str, project_type: str = "") -> list[
     furnizor care invocă un callback de progres) își documentează unitatea;
     consumatorul (widget cu .progress/.max) o contrazice. Fără documentație
     de unitate, nu semnalăm (checklist-ul de review rămâne plasa)."""
-    sources = _read_project_sources(project_dir)
+    sources = _read_project_sources(project_dir, project_type)
     if not sources:
         return []
     providers = _capability_provider_files(list(sources), project_type)
@@ -2107,7 +2197,7 @@ def _wiring_requirement(finding: dict) -> str:
     return f"{action} Capability: `{sig}`. Do not delete the capability."
 
 
-def _web_overlap_findings(project_dir: str) -> list[dict]:
+def _web_overlap_findings(project_dir: str, project_type: str = "") -> list[dict]:
     """Secțiuni Web suprapuse: elemente comutate din JS, vizibile toate.
 
     Echivalentul Web al suprapunerii FrameLayout (PR #29): secțiunile
@@ -2115,7 +2205,9 @@ def _web_overlap_findings(project_dir: str) -> list[dict]:
     una vizibilă în HTML — celelalte cu hidden/display:none. Semnalăm
     doar id-urile dovedit comutate (getElementById/querySelector +
     style.display în același fișier JS)."""
-    sources = _read_project_sources(project_dir)
+    if _convention_kind(project_dir, project_type):
+        return []  # PR #60: nu e proiect Web, fișierele vechi nu contează
+    sources = _read_project_sources(project_dir, project_type)
     toggled: set[str] = set()
     for rel, text in sources.items():
         if Path(rel).suffix.lower() not in (".js", ".ts"):
@@ -2337,7 +2429,9 @@ def _reachability_findings(project_dir: str, project_type: str,
     # Handler-e numite din layout-uri (android:onClick) și HTML (onclick).
     xml_roots: set[str] = set()
     layout_texts: dict[str, str] = {}
-    for rel in list_project_files(project_dir, limit=300):
+    _layout_files, _ignored_layouts = _filter_convention_files(
+        list_project_files(project_dir, limit=300), project_dir, project_type)
+    for rel in _layout_files:
         suffix = Path(rel).suffix.lower()
         if suffix not in (".xml", ".html", ".htm"):
             continue
@@ -2489,7 +2583,12 @@ def _functional_net_tasks(project_dir: str, project_type: str,
             (Path(project_dir) / "main.py").is_file():
         journal += link_missing_actions(project_dir)
         journal += link_untriggered_actions(project_dir)
-    sources = _read_project_sources(project_dir)
+    _all_files = list_project_files(project_dir, limit=300)
+    _kept_files, _ignored_files = _filter_convention_files(
+        _all_files, project_dir, project_type)
+    if _ignored_files:
+        journal.append(_ignored_convention_line(_ignored_files))
+    sources = _read_project_sources(project_dir, project_type)
     if not sources:
         return tasks, journal
 
@@ -2581,7 +2680,7 @@ def _functional_net_tasks(project_dir: str, project_type: str,
             reqs, [finding["producer_rel"]]))
 
     # 4) Secțiuni Web suprapuse → task pe pagina HTML.
-    for finding in _web_overlap_findings(project_dir):
+    for finding in _web_overlap_findings(project_dir, project_type):
         rel = finding["rel"]
         names = ", ".join(finding["visible"])
         tasks.append(_net_task_contract(
@@ -3796,7 +3895,8 @@ class PipelineWorker(QThread):
     def _refresh_file_index(self) -> list[str]:
         """Reconstruiește harta numerotată din fișierele curente; returnează căile în ordinea hărții."""
         self._file_index = build_file_index(
-            list_project_files(self.project_dir), getattr(self, "project_type", ""))
+            self._convention_files(list_project_files(self.project_dir)),
+            getattr(self, "project_type", ""))
         return [path for _, path, _ in self._file_index]
 
     def _index_paths(self) -> list[str]:
@@ -6092,7 +6192,9 @@ class PipelineWorker(QThread):
         if not missing:
             return []
         known = known_paths or set()
-        return [s for s in plan_steps if s.get("path") in missing and s.get("path") not in known]
+        return self._drop_foreign_tasks(
+            [s for s in plan_steps
+             if s.get("path") in missing and s.get("path") not in known])
 
     def _merge_runtime_safety_tasks(self, tasks: list[dict],
                                     files: list[str]) -> list[dict]:
@@ -6105,6 +6207,8 @@ class PipelineWorker(QThread):
         plan dacă există, cu problemele adăugate la cerințe); dacă
         auditul Gemini are deja un task pe fișier, problemele se adaugă
         la cerințele lui."""
+        files = self._convention_files(files)
+        tasks = self._drop_foreign_tasks(tasks)
         state = load_state(self.project_dir)
         plan_by_path = {s.get("path"): s for s in (state or {}).get("steps") or []}
         by_path = {t["path"]: t for t in tasks}
@@ -6250,8 +6354,7 @@ class PipelineWorker(QThread):
         (cerințele se adaugă, fără duplicate), nu se dublează."""
         net_tasks, journal = _functional_net_tasks(
             self.project_dir, self.project_type, self.session.entry_file)
-        for line in journal:
-            self.agent_log.emit(line, "warn" if line.startswith("⚠") else "info")
+        self._emit_net_journal(journal)
         if net_tasks:
             # PR #55: aceleași constatări a doua oară = fără progres; frâna
             # oprește învârtirea audit->plase cu cauza numită.
@@ -6315,8 +6418,7 @@ class PipelineWorker(QThread):
         normal, ca fișierele lipsă din plan."""
         net_tasks, journal = _functional_net_tasks(
             self.project_dir, self.project_type, self.session.entry_file)
-        for line in journal:
-            self.agent_log.emit(line, "warn" if line.startswith("⚠") else "info")
+        self._emit_net_journal(journal)
         if not net_tasks:
             return steps, failed, blocked
         fp = _net_tasks_fingerprint(net_tasks)
@@ -6414,7 +6516,7 @@ class PipelineWorker(QThread):
             self.agent_log.emit(
                 f"🛠 Verificarea finală a picat — runda de reparație {round_idx}/{MAX_FINAL_REPAIR_ROUNDS} prin audit…",
                 "warn")
-            files = list_project_files(self.project_dir)
+            files = self._convention_files(list_project_files(self.project_dir))
             # PR #56 (designul lui Liviu): Gemini verifică din nou TOT
             # proiectul, cu erorile exacte, și spune PAS CU PAS (R1, R2...)
             # unde trebuie modificat; pașii devin cerințe pentru muncitor.
@@ -6437,7 +6539,8 @@ class PipelineWorker(QThread):
                     f"• {step_r['id']}: {step_r['file']}{where} — {step_r['change'][:140]}",
                     "info")
             self.chat_message.emit("Gemini (Verificare finală)", result["summary"])
-            tasks = self._inject_android_constraints_if_needed(result["tasks"])
+            tasks = self._drop_foreign_tasks(
+                self._inject_android_constraints_if_needed(result["tasks"]))
             if not tasks:
                 # Fără pași concreți, auditul clasic rămâne plasa de siguranță.
                 audit = architect.audit(
@@ -6551,6 +6654,7 @@ class PipelineWorker(QThread):
     def _gate_audit_tasks(self, tasks: list[dict], files: list[str],
                           audit: dict) -> list[dict]:
         """PR #57: poarta unică a auditului vag, jurnalizată."""
+        tasks = self._drop_foreign_tasks(tasks)
         kept, vague = _gate_vague_audit_tasks(
             tasks, files, (audit or {}).get("failed_contracts"))
         if vague:
@@ -6561,13 +6665,47 @@ class PipelineWorker(QThread):
                 "warn")
         return kept
 
+    def _convention_files(self, files: list[str]) -> list[str]:
+        """PR #60: doar fișierele convenției; vechile sunt ignorate o dată."""
+        kept, ignored = _filter_convention_files(
+            files, self.project_dir, getattr(self, "project_type", ""))
+        if ignored and not getattr(self, "_convention_ignored_logged", False):
+            self._convention_ignored_logged = True
+            self.agent_log.emit(_ignored_convention_line(ignored), "info")
+        return kept
+
+    def _drop_foreign_tasks(self, tasks: list[dict]) -> list[dict]:
+        """PR #60: auditul nu deschide muncă pe fișiere din afara convenției."""
+        kind = _convention_kind(
+            self.project_dir, getattr(self, "project_type", ""))
+        if not kind:
+            return tasks
+        kept = [t for t in tasks
+                if not _is_foreign_convention_file(str(t.get("path") or ""), kind)]
+        dropped = len(tasks) - len(kept)
+        if dropped and not getattr(self, "_convention_ignored_logged", False):
+            self._convention_ignored_logged = True
+            self.agent_log.emit(
+                f"ℹ Fișiere vechi în afara convenției ignorate: {dropped} "
+                "(nu deschid muncă pe ele).", "info")
+        return kept
+
+    def _emit_net_journal(self, journal: list[str]) -> None:
+        """Jurnalul plaselor; linia de ignorare a convenției, o singură dată."""
+        for line in journal:
+            if "în afara convenției ignorate" in line:
+                if getattr(self, "_convention_ignored_logged", False):
+                    continue
+                self._convention_ignored_logged = True
+            self.agent_log.emit(line, "warn" if line.startswith("⚠") else "info")
+
     def _final_audit(self) -> tuple[list[str], list[str], list[dict]]:
         """Auditul global pe contracte; aplică automat corecțiile. Returnează (failed, blocked, tasks)."""
         architect = self.session.architect
         assert architect is not None
         self._set_live(phase="audit")
         self._check()
-        files = list_project_files(self.project_dir)
+        files = self._convention_files(list_project_files(self.project_dir))
         self.agent_log.emit("🔎 Gemini face auditul final pe tot proiectul (contra fișelor-contract)…", "info")
         audit = architect.audit(self.text, self.project_type, files,
                                 self._read_files(files, 80000), self.cancel,
@@ -6740,7 +6878,7 @@ class PipelineWorker(QThread):
     def _feedback(self) -> tuple[bool, str]:
         architect = self.session.architect
         assert architect is not None
-        files = list_project_files(self.project_dir)
+        files = self._convention_files(list_project_files(self.project_dir))
         self.agent_log.emit("💬 Gemini analizează feedback-ul…", "info")
         result = architect.chat(self.text, self.project_type, files,
                                 self._read_files(files, 60000), self.cancel)
@@ -6777,9 +6915,38 @@ class PipelineWorker(QThread):
     def _audit(self) -> tuple[bool, str]:
         architect = self.session.architect
         assert architect is not None
-        files = list_project_files(self.project_dir)
+        files = self._convention_files(list_project_files(self.project_dir))
         if not files:
             return False, "Folderul proiectului este gol, nu există ce audita."
+
+        # PR #60: verificarea din nou pe un proiect terminat, cu
+        # verificările deterministe curate, nu redeschide muncă — trece
+        # direct la compilare/publicare. Auditul Gemini pe fișiere bune
+        # inventa corecții (player.py/main.py) după APK-ul compilat.
+        state = load_state(self.project_dir) or {}
+        if state.get("done") and not state.get("failed") \
+                and not state.get("blocked") \
+                and not self._missing_plan_steps():
+            net_tasks = self._merge_functional_net_tasks([])
+            safety_tasks = self._merge_runtime_safety_tasks([], files)
+            if not net_tasks and not safety_tasks:
+                self.agent_log.emit(
+                    "✔ Proiect terminat și verificări curate — nu redeschid "
+                    "muncă; trec direct la compilare/publicare.", "ok")
+                steps = list(state.get("steps")
+                             or [{"path": f} for f in files])
+                steps = self._drop_foreign_tasks(steps)
+                final, steps_done, failed, blocked = \
+                    self._run_final_check_and_report(steps, [], [])
+                ok = final.ok and not failed and not blocked
+                self._close_checkpoint(steps_done, failed, blocked, ok)
+                summary = "Proiect terminat, verificări curate."
+                summary += (f" Verificare finală: "
+                            f"{'✔' if final.ok else '✘'} {final.summary}")
+                summary += self._maybe_push(
+                    "AutoDev Studio: verificare prin audit încheiată",
+                    publish_apk=final.ok)
+                return ok, summary
 
         self.agent_log.emit("🔎 Gemini rulează auditul total pe toate fișierele proiectului…", "info")
         audit = architect.audit(
