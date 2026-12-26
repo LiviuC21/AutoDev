@@ -1026,6 +1026,64 @@ AUDIT_SCHEMA = """{
   ]
 }"""
 
+FINAL_STEPS_SCHEMA = """{
+  "summary": "scurt rezumat în română (1-3 propoziții)",
+  "steps": [
+    {"id": "R1", "file": "cale/fisier.ext", "location": "funcția/simbolul/linia exactă",
+     "change": "modificarea exactă, în engleză, pentru modelul local"}
+  ]
+}"""
+
+
+def parse_final_steps(data: Any, files: list[str]) -> list[dict[str, str]]:
+    """Pașii R1..Rn ai verificării finale, parsați determinist (PR #56).
+
+    Doar pași cu fișier din proiect și modificare concretă; numerotarea se
+    rescrie R1..Rn în ordinea primită, duplicatele exacte cad."""
+    known = {normalize_rel(f) for f in files}
+    steps: list[dict[str, str]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for item in (data.get("steps") if isinstance(data, dict) else None) or []:
+        if not isinstance(item, dict):
+            continue
+        rel = normalize_rel(str(item.get("file") or ""))
+        change = str(item.get("change") or "").strip()
+        location = str(item.get("location") or "").strip()
+        if not rel or rel not in known or not change:
+            continue
+        key = (rel, location.lower(), change.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        steps.append({"id": f"R{len(steps) + 1}", "file": rel,
+                      "location": location, "change": change})
+    return steps
+
+
+def final_steps_to_tasks(steps: list[dict[str, str]]) -> list[dict[str, Any]]:
+    """Pașii grupați pe fișier devin task-uri cu cerințe R# (PR #56).
+
+    Mecanismele existente le iau apoi cerință cu cerință, în grupuri mici
+    după înrudire, cu escaladare pe grup la blocaj."""
+    by_file: dict[str, list[dict[str, str]]] = {}
+    for step in steps:
+        by_file.setdefault(step["file"], []).append(step)
+    tasks: list[dict[str, Any]] = []
+    for rel, file_steps in by_file.items():
+        reqs = []
+        for step in file_steps:
+            where = f" at {step['location']}" if step["location"] else ""
+            reqs.append({"id": step["id"],
+                         "desc": f"Final-check step {step['id']} in {rel}{where}: {step['change']}"})
+        tasks.append({
+            "path": rel,
+            "description": "Final verification repair (Gemini step-by-step)",
+            "requirements": "\n".join(f"{r['id']}: {r['desc']}" for r in reqs),
+            "depends_on": [],
+            "contract": {"requirements": reqs, "depends_on": []},
+        })
+    return tasks
+
 REVIEW_SCHEMA = """{
   "verdict": "OK",
   "summary": "1 propoziție scurtă",
@@ -1525,6 +1583,56 @@ Răspunde DOAR cu JSON valid, exact în această schemă:
             if ok else "Auditul a identificat neconformități de contract sau integrare."
         )
         return {"ok": ok, "summary": summary, "tasks": tasks}
+
+
+    def final_repair_steps(self, goal: str, project_type: str, files: list[str],
+                           contents: Optional[dict[str, str]], errors: str,
+                           cancel: Optional[threading.Event] = None,
+                           contracts: Optional[dict[str, dict[str, Any]]] = None) -> dict[str, Any]:
+        """Designul lui Liviu (PR #56): la eșecul verificării finale sau al
+        compilării, Gemini verifică din nou TOT proiectul, cu erorile exacte
+        arătate de fabrică, și spune PAS CU PAS (R1, R2...) unde trebuie
+        modificat. Returnează {"summary", "steps", "tasks"}; pașii devin
+        cerințe pentru muncitorul local, pe toate limbajele fabricii."""
+        listing = "\n".join(f"- {f}" for f in files) or "(niciun fișier)"
+        contracts_block = ""
+        if contracts:
+            rendered = [format_contract_compact(c) for c in contracts.values() if c]
+            if rendered:
+                contracts_block = ("\n\nFișe-contract salvate:\n"
+                                   + "\n---\n".join(rendered))
+        prompt = f"""Proiectul ({project_type}) e terminat fișier cu fișier, dar VERIFICAREA FINALĂ / COMPILAREA a picat.
+Verifică din nou TOT proiectul, cu erorile exacte de mai jos, și spune PAS CU PAS unde trebuie modificat.
+
+Cerința inițială a utilizatorului:
+{goal}
+
+Fișierele proiectului:
+{listing}
+{contracts_block}
+
+Conținutul fișierelor (întregi cât încap; fișele-contract acoperă restul):
+{_format_files(contents)}
+
+ERORILE EXACTE arătate de fabrică (convenție / plase / compilare):
+{_clip(errors, 6000)}
+
+Reguli:
+- Fiecare pas R1, R2... numește UN fișier din listă, locul exact (funcție/simbol/linie) și modificarea exactă.
+- Pașii în ordinea în care trebuie aplicați; un pas = o modificare mică, verificabilă singură.
+- Doar reparații reale cerute de erori sau de integrarea dintre fișiere; nimic cosmetic.
+- Nu cere modificări în fișiere generate de șablonul fabricii (ex. .autodev/) — acelea sunt ale fabricii.
+- Aceleași principii pe toate limbajele: legături exacte între fișiere, siguranță la rulare, declanșator vizibil pentru acțiuni.
+- `summary` în ROMÂNĂ; `change` în ENGLEZĂ (pentru modelul local).
+- Dacă erorile nu cer nicio modificare în codul proiectului, `steps` rămâne gol.
+Răspunde DOAR cu JSON valid, exact în această schemă:
+{FINAL_STEPS_SCHEMA}"""
+        data = self._json_call(prompt, use_history=False, cancel=cancel)
+        steps = parse_final_steps(data, files)
+        summary = str(data.get("summary", "")).strip() or (
+            f"Gemini a verificat tot proiectul: {len(steps)} pași de reparație.")
+        return {"summary": summary, "steps": steps,
+                "tasks": final_steps_to_tasks(steps)}
 
     # ----- hint rapid pentru modelul local (ASK_GEMINI) -------------------- #
     def answer_hint(self, rel: str, question: str, requirements: str, project_type: str,
