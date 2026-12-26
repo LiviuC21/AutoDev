@@ -42,6 +42,7 @@ class RunResult:
     ok: bool
     summary: str
     output: str = ""
+    template_failure: bool = False
 
     def as_log(self, limit: int = 5000) -> str:
         out = self.output[-limit:] if len(self.output) > limit else self.output
@@ -1031,7 +1032,8 @@ def run_final_project_check(project_type: str, project_dir: str | Path, entry_fi
     if is_python_android(ptype):
         result = package_python_android(base, emit, template_dir=ANDROID_TEMPLATE_DIR,
                                         cancel=cancel)
-        return RunResult(result.ok, result.summary, result.output)
+        return RunResult(result.ok, result.summary, result.output,
+                         template_failure=result.template_failure)
 
     if is_native_android(ptype):
         local_problems = android_local_config_problems(base)
