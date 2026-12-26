@@ -62,7 +62,8 @@ from model_rules import SETTING_HELP, local_model_label, profile_for, supports_t
 from github_manager import push_project
 from python_android import (
     APP_TYPES, DEFAULT_APP_TYPE, DEFAULT_THEME, THEMES,
-    choice_prompt_block, is_python_android, save_choice,
+    choice_prompt_block, is_python_android, link_missing_actions,
+    link_untriggered_actions, save_choice,
 )
 from bibliotecar import Librarian
 from munca_usoara import (
@@ -2464,6 +2465,12 @@ def _reachability_findings(project_dir: str, project_type: str,
     return findings[:20]
 
 
+def _net_tasks_fingerprint(tasks: list[dict]) -> frozenset:
+    """Amprenta constatărilor plaselor: fișier + descriere, fără formulări."""
+    return frozenset((str(t.get("path") or ""), str(t.get("description") or ""))
+                     for t in tasks)
+
+
 def _functional_net_tasks(project_dir: str, project_type: str,
                           entry_file: str) -> tuple[list[dict], list[str]]:
     """Task-urile plaselor funcționale + liniile de jurnal (română).
@@ -2473,6 +2480,13 @@ def _functional_net_tasks(project_dir: str, project_type: str,
     progres dublu (task pe fișierul UI consumator)."""
     tasks: list[dict] = []
     journal: list[str] = []
+    # PR #55: legarea deterministă ui.json <-> main.py ÎNAINTE de plase.
+    # Altfel plasa cere muncitorului legarea imposibilă în main.py pentru
+    # acțiuni fără buton în ui.json și bucla audit->plase se învârte.
+    if (Path(project_dir) / "ui.json").is_file() and \
+            (Path(project_dir) / "main.py").is_file():
+        journal += link_missing_actions(project_dir)
+        journal += link_untriggered_actions(project_dir)
     sources = _read_project_sources(project_dir)
     if not sources:
         return tasks, journal
@@ -6184,7 +6198,22 @@ class PipelineWorker(QThread):
         net_tasks, journal = _functional_net_tasks(
             self.project_dir, self.project_type, self.session.entry_file)
         for line in journal:
-            self.agent_log.emit(line, "warn")
+            self.agent_log.emit(line, "warn" if line.startswith("⚠") else "info")
+        if net_tasks:
+            # PR #55: aceleași constatări a doua oară = fără progres; frâna
+            # oprește învârtirea audit->plase cu cauza numită.
+            fp = _net_tasks_fingerprint(net_tasks)
+            seen = getattr(self, "_net_fingerprints_seen", None)
+            if seen is None:
+                seen = self._net_fingerprints_seen = set()
+            if fp in seen:
+                self.agent_log.emit(
+                    "⛔ Plase funcționale: aceleași constatări de două ori, "
+                    "fără progres — opresc bucla de legare și raportez "
+                    "cauza, nu mă învârt. Progresul salvat rămâne; "
+                    "Continuă reia de la el.", "err")
+                return tasks
+            seen.add(fp)
         if not net_tasks:
             return tasks
         by_path = {t["path"]: t for t in tasks}
@@ -6233,10 +6262,22 @@ class PipelineWorker(QThread):
         normal, ca fișierele lipsă din plan."""
         net_tasks, journal = _functional_net_tasks(
             self.project_dir, self.project_type, self.session.entry_file)
+        for line in journal:
+            self.agent_log.emit(line, "warn" if line.startswith("⚠") else "info")
         if not net_tasks:
             return steps, failed, blocked
-        for line in journal:
-            self.agent_log.emit(line, "warn")
+        fp = _net_tasks_fingerprint(net_tasks)
+        seen = getattr(self, "_net_fingerprints_seen", None)
+        if seen is None:
+            seen = self._net_fingerprints_seen = set()
+        if fp in seen:
+            self.agent_log.emit(
+                "⛔ Plase funcționale: aceleași constatări de două ori, "
+                "fără progres — opresc bucla de legare și raportez cauza, "
+                "nu mă învârt. Progresul salvat rămâne; Continuă reia "
+                "de la el.", "err")
+            return steps, failed, blocked
+        seen.add(fp)
         self.agent_log.emit(
             "🛠 Plasele funcționale au găsit "
             + str(len(net_tasks)) + " fișier(e) de legat/reparat:\n"
@@ -6302,7 +6343,15 @@ class PipelineWorker(QThread):
         no_progress_counts: dict[str, int] = {}
         braked_files: set[str] = set()
         brake_notes: list[str] = []
-        while not final.ok and round_idx < MAX_FINAL_REPAIR_ROUNDS:
+        if not final.ok and getattr(final, "template_failure", False):
+            # PR #55: eșecul e în șablonul fabricii, nu în codul
+            # proiectului — auditul pe main.py ar repara cod bun.
+            self.agent_log.emit(
+                "⛔ Eșec de șablon al fabricii: opresc curat, fără rundă "
+                "de reparație pe main.py. Codul Python rămâne cum e; "
+                "cauza e în jurnalul Gradle de mai sus.", "err")
+        while not final.ok and not getattr(final, "template_failure", False) \
+                and round_idx < MAX_FINAL_REPAIR_ROUNDS:
             architect = self.session.architect
             if architect is None:
                 break

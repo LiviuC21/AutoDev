@@ -484,6 +484,87 @@ def link_missing_actions(project_dir: str | Path,
     return journal
 
 
+def _action_label(action: str) -> str:
+    words = action[len("action_"):] if action.startswith("action_") else action
+    return words.replace("_", " ").strip().capitalize() or action
+
+
+def link_untriggered_actions(project_dir: str | Path,
+                             emit: Optional[Callable[[str], None]] = None) -> list[str]:
+    """PR #55: acțiune definită în main.py, dar fără declanșator în ui.json.
+
+    Cazul real (2026-12-26 11:13, după PR #54): 5 acțiuni (download_selected,
+    forward_10, refresh_library, rewind_10, toggle_favorite) semnalate
+    neajungibile — corect, butonul lipsea din ui.json, deci muncitorul nu
+    avea cum să le lege din main.py și bucla audit->plase se învârtea.
+    Fabrica adaugă determinist butonul la finalul ecranului, jurnalizat.
+    Aliasul deja legat (action_forward -> action_forward_10) și acțiunile
+    chemate din alte acțiuni declanșate contează ca declanșator: fără
+    buton dublu. Idempotent."""
+    base = Path(project_dir)
+    journal: list[str] = []
+    problems: list[str] = []
+    ui = _read_json(base / "ui.json", "ui.json", problems)
+    if problems or not (base / "main.py").is_file():
+        return journal
+    elements = ui.get("elements")
+    if not isinstance(elements, list):
+        return journal
+    try:
+        tree = ast.parse((base / "main.py").read_text(encoding="utf-8"),
+                         filename="main.py")
+    except (OSError, SyntaxError):
+        return journal
+    funcs = {n.name: n for n in tree.body
+             if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    triggered = set(ui_action_names(ui))
+    # Aliasurile din ui.json acoperă ținta lor (action_forward_10 etc.).
+    for action in list(triggered):
+        if action not in funcs:
+            target = _alias_target(action, set(funcs))
+            if target:
+                triggered.add(target)
+    # Acțiuni chemate din acțiuni declanșate sunt ajungibile deja.
+    reachable = set(triggered) & set(funcs)
+    changed = True
+    while changed:
+        changed = False
+        for name in list(reachable):
+            for node in ast.walk(funcs[name]):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                    callee = node.func.id
+                    if callee in funcs and callee not in reachable:
+                        reachable.add(callee)
+                        changed = True
+    missing = [name for name in sorted(funcs)
+               if name.startswith("action_") and name not in reachable
+               and len(funcs[name].args.args) <= 1]
+    if not missing:
+        return journal
+    seen_ids = {str(e.get("id") or "") for e in elements if isinstance(e, dict)}
+    for action in missing:
+        eid = action + "_button"
+        n = 2
+        while eid in seen_ids:
+            eid = f"{action}_button{n}"; n += 1
+        seen_ids.add(eid)
+        elements.append({"type": "button", "id": eid,
+                         "text": _action_label(action), "action": action})
+        journal.append(
+            f"🔗 Buton adăugat în ui.json pentru acțiunea {action} — "
+            "funcția exista în main.py, dar niciun declanșator nu ajungea la ea.")
+    ui["elements"] = elements
+    try:
+        (base / "ui.json").write_text(
+            json.dumps(ui, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        return []
+    if emit is not None:
+        for line in journal:
+            emit(line)
+    return journal
+
+
 def validate_convention(project_dir: str | Path) -> ConventionResult:
     """Verifică determinist convenția; problemele sunt în română, pentru jurnal."""
     base = Path(project_dir)
@@ -1756,6 +1837,7 @@ class PackageResult:
     summary: str
     apk_path: Optional[Path] = None
     output: str = ""
+    template_failure: bool = False
 
     @property
     def ok(self) -> bool:
@@ -1807,6 +1889,26 @@ def _copy_wrapper(template_dir: Optional[Path], dest: Path) -> bool:
     return True
 
 
+def _main_activity_java(package: str, app_type: str) -> str:
+    """PR #55: MainActivity per tipul ales.
+
+    Cazul real (2026-12-26 11:15, tip Normală): șablonul comun referă
+    BubbleService în startBubble(), dar BubbleService.java se scrie doar
+    la tipul bulă -> «cannot find symbol BubbleService» la compilare.
+    La celelalte tipuri metoda și referința dispar complet; la bulă
+    rămân, cu fișierul generat alături."""
+    java = _MAIN_ACTIVITY_JAVA.replace("__PACKAGE__", package)
+    if app_type == "bula":
+        return java
+    java = java.replace("helper.setOnClickListener(v -> startBubble());",
+                        "helper.setOnClickListener(v -> {});")
+    start = java.find("    private void startBubble() {")
+    if start >= 0:
+        end = java.find("\n    @Override", start)
+        if end > start:
+            java = java[:start] + java[end + 1:]
+    return java
+
 def generate_template(project_dir: str | Path, convention: ConventionResult,
                       template_dir: Optional[Path] = None) -> Path:
     """Generează proiectul Android-șablon în .autodev/python-android/."""
@@ -1823,10 +1925,10 @@ def generate_template(project_dir: str | Path, convention: ConventionResult,
     _write(dest / "app" / "build.gradle.kts", _app_build_gradle(app, has_requirements))
     _write(dest / "app" / "src" / "main" / "AndroidManifest.xml", _manifest(app))
     java_dir = dest / "app" / "src" / "main" / "java" / Path(*package.split("."))
-    _write(java_dir / "MainActivity.java",
-           _MAIN_ACTIVITY_JAVA.replace("__PACKAGE__", package))
-    # Șablonul fix al tipului ales de Liviu (doar piesa tipului, nu toate).
     app_type = convention.app_type
+    _write(java_dir / "MainActivity.java",
+           _main_activity_java(package, app_type))
+    # Șablonul fix al tipului ales de Liviu (doar piesa tipului, nu toate).
     res_dir = dest / "app" / "src" / "main" / "res"
     if app_type == "bula":
         _write(java_dir / "BubbleService.java",
@@ -1915,6 +2017,7 @@ def package_python_android(project_dir: str | Path, emit: Emit,
          "(main.py + ui.json + app.json)…")
     # PR #54: întâi legăm acțiunile lipsă (alias/stub), apoi judecăm.
     link_missing_actions(base, emit)
+    link_untriggered_actions(base, emit)
     convention = validate_convention(base)
     if not convention.ok:
         for problem in convention.problems:
@@ -1978,6 +2081,22 @@ def package_python_android(project_dir: str | Path, emit: Emit,
     output = "\n".join(output_lines)[-4000:]
     apk = dest / "app" / "build" / "outputs" / "apk" / "debug" / "app-debug.apk"
     if rc != 0:
+        # PR #55: eroare de compilare în Java-ul ȘABLONULUI generat
+        # (MainActivity/BubbleService/...) nu e vina codului Python:
+        # se numește ca atare și oprește curat, fără audit pe main.py.
+        template_err = bool(re.search(
+            r"(MainActivity|BubbleService|PythonKeyboardService|"
+            r"WidgetProvider)\.java:\d+: error|cannot find symbol",
+            output))
+        if template_err:
+            emit("✘ Compilarea APK a eșuat în șablonul Android generat "
+                 "de fabrică (Java), nu în codul Python — opresc curat, "
+                 "fără reparație pe main.py.")
+            return PackageResult(
+                "failed",
+                "Eșec de compilare în șablonul Android al fabricii "
+                "(Java generat), nu în codul Python al proiectului.",
+                output=output, template_failure=True)
         emit("✘ Compilarea APK a eșuat — erorile Gradle sunt mai sus, în jurnal.")
         return PackageResult("failed", "Compilarea APK (Gradle) a eșuat.", output=output)
     if not apk.is_file():
