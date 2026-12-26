@@ -397,6 +397,93 @@ def _main_functions(project_dir: Path, problems: list[str]) -> set[str]:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
 
 
+def ui_action_names(ui: dict) -> list[str]:
+    """Acțiunile numite de ui.json (butoane/bife + on_start/on_key/widget_text)."""
+    names: list[str] = []
+    for element in ui.get("elements") or []:
+        if isinstance(element, dict):
+            action = str(element.get("action") or "").strip()
+            if action and _ACTION_RE.match(action) and action not in names:
+                names.append(action)
+    for key in ("on_start", "on_key", "widget_text"):
+        named = str(ui.get(key) or "").strip()
+        if named and _ACTION_RE.match(named) and named not in names:
+            names.append(named)
+    return names
+
+
+def _alias_target(missing: str, functions: set[str]) -> str:
+    """Alias evident: action_forward -> action_forward_10 (unic), altfel ''."""
+    cands = sorted(f for f in functions
+                   if f.startswith(missing + "_")
+                   and f[len(missing) + 1:].isdigit())
+    if len(cands) == 1:
+        return cands[0]
+    # action_shuffle -> toggle_shuffle: sufix unic după prefixul action_
+    if missing.startswith("action_"):
+        suffix = "_" + missing[len("action_"):]
+        cands = sorted(f for f in functions if f.endswith(suffix))
+        if len(cands) == 1:
+            return cands[0]
+    return ""
+
+
+def link_missing_actions(project_dir: str | Path,
+                         emit: Optional[Callable[[str], None]] = None) -> list[str]:
+    """PR #54: leagă determinist acțiunile din ui.json fără funcție în main.py.
+
+    Cazul real (2026-12-26): main.py scor 1000, dar ui.json numea
+    action_forward/action_mp3_toggle/... inexistente, iar verificarea
+    finală doar oprea rularea. Acum: nume apropiat evident -> alias
+    jurnalizat; altfel stub funcțional care întoarce JSON valid și spune
+    cinstit ce lipsește. Niciodată buton care apasă în gol la APK.
+    Întoarce liniile de jurnal (română)."""
+    base = Path(project_dir)
+    journal: list[str] = []
+    problems: list[str] = []
+    ui = _read_json(base / "ui.json", "ui.json", problems)
+    if problems or not (base / "main.py").is_file():
+        return journal
+    functions = _main_functions(base, problems)
+    if problems:
+        return journal
+    missing = [a for a in ui_action_names(ui) if a not in functions]
+    if not missing:
+        return journal
+    try:
+        code = (base / "main.py").read_text(encoding="utf-8")
+    except OSError:
+        return journal
+    blocks = ["", "", "# --- Legare deterministă PR #54: acțiuni din ui.json ---",
+              "import json as _autodev_json"]
+    for action in missing:
+        target = _alias_target(action, functions)
+        if target:
+            blocks += ["", f"def {action}(payload: str) -> str:",
+                       f"    return {target}(payload)"]
+            journal.append(
+                f"🔗 Acțiunea «{action}» din ui.json legată prin alias de "
+                f"funcția existentă {target}() din main.py.")
+        else:
+            blocks += ["", f"def {action}(payload: str) -> str:",
+                       "    return _autodev_json.dumps({\"toast\": "
+                       f"\"Funcția {action} nu e încă implementată.\"}})"]
+            journal.append(
+                f"🔗 Acțiunea «{action}» din ui.json nu avea funcție în "
+                "main.py — am generat un stub funcțional care arată un "
+                "mesaj cinstit, nu un buton în gol.")
+    new_code = code.rstrip() + "\n" + "\n".join(blocks) + "\n"
+    try:
+        ast.parse(new_code, filename="main.py")
+    except SyntaxError:
+        return []
+    (base / "main.py").write_text(new_code, encoding="utf-8")
+    if emit is not None:
+        for line in journal:
+            emit(line)
+    return journal
+
+
 def validate_convention(project_dir: str | Path) -> ConventionResult:
     """Verifică determinist convenția; problemele sunt în română, pentru jurnal."""
     base = Path(project_dir)
@@ -1826,6 +1913,8 @@ def package_python_android(project_dir: str | Path, emit: Emit,
     base = Path(project_dir)
     emit("🤖🐍 Robotul Android (Python -> APK): verific convenția "
          "(main.py + ui.json + app.json)…")
+    # PR #54: întâi legăm acțiunile lipsă (alias/stub), apoi judecăm.
+    link_missing_actions(base, emit)
     convention = validate_convention(base)
     if not convention.ok:
         for problem in convention.problems:

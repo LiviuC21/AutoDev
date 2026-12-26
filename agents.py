@@ -314,6 +314,23 @@ def resolve_need_request(request: str, index_paths: list[str]) -> Optional[tuple
         if head and re.fullmatch(r"[\w$]+", tail.strip()):
             path_part, symbol = head.strip(), tail.strip()
     paths = [p for p in (normalize_rel(p) for p in index_paths or []) if p]
+    # PR #54: «2:ui.json» e aceeași cerere canonică precum «2» (număr +
+    # numele fișierului) — se servește la fel, nu «nu poate fi citit».
+    # La fel «ui.json:ui.json» / «cale:fișier.ext» cu coada = numele fișierului.
+    if ":" in raw and not symbol:
+        head, _, tail = raw.rpartition(":")
+        head, tail = head.strip(), tail.strip()
+        if head.isdigit() and 1 <= int(head) <= len(paths):
+            if tail == paths[int(head) - 1].rsplit("/", 1)[-1]:
+                return paths[int(head) - 1], ""
+            # număr + alt nume de fișier cunoscut: numele decide
+            matches = [p for p in paths if p.rsplit("/", 1)[-1] == tail]
+            if len(matches) == 1:
+                return matches[0], ""
+        if tail and "." in tail:
+            matches = [p for p in paths if p.rsplit("/", 1)[-1] == tail]
+            if len(matches) == 1:
+                return matches[0], ""
     # 1) Cifră → index
     if path_part.isdigit():
         num = int(path_part)
@@ -1404,7 +1421,7 @@ Automated verification result (syntax / import / build / run):
 Strict review rules:
 - Check EVERY required export signature in `exports_check` (PASS or FAIL).
 - Check EVERY requirement R1..Rn in `requirements_check` (PASS or FAIL).
-- Peer signatures above are GROUND TRUTH for cross-file calls. If a requirement or contract names a peer method that is ABSENT from the peer signatures, do NOT demand that absent name: FAIL only when the code actually calls a non-existent peer method, and in `fixes` name the real peer method(s) that fulfill the intent.
+- Peer signatures above are GROUND TRUTH for cross-file calls. If a requirement or contract names a peer method that is ABSENT from the peer signatures, do NOT demand that absent name: FAIL only when the code actually calls a non-existent peer method, and in `fixes` name the real peer method(s) that fulfill the intent. Instantiating a peer class (e.g. `player.PlayerController()`) is a valid call, never a non-existent method.
 - If the automated verification failed, verdict MUST be `REFA`.
 - Set `"verdict": "OK"` ONLY if ALL exports are PASS, ALL requirements are PASS, and there are no runtime/syntax/integration bugs.
 - Runtime safety is part of the verdict, REFA on any of these (same principles in every language): an uncaught failure path (Kotlin/Java: suspend/method calling network/process/IO/library execute APIs without try/catch or runCatching returning Result/error state, a UI coroutine launch reaching a cross-file suspend call without try/catch or CoroutineExceptionHandler, a thread/executor task whose exception is never checked; Python: subprocess/requests/urllib or file writes outside try/except, Thread/asyncio targets without exception handling, success reported after a write without verifying the file; C++: system/popen/fopen/stream results used unchecked; Web JS: fetch/XHR without .catch/try-catch/onerror); a user-triggered async action with no visible loading state and no visible success/empty/error outcome; dependent actions active before an external engine/library is initialized AND updated on first start (UI must show preparation state and gate actions until ready); search without an explicit visible trigger as the main path (a magnifier search button next to the field, plus the IME search action on Android or a form submit on Web — debounce alone is not enough); mutually exclusive sections in one overlapping container starting with more than one visible (Android FrameLayout: all but one carry android:visibility="gone"; Web: JS-toggled sections start hidden in HTML/CSS except the first; initial visibility set at startup).
@@ -2998,6 +3015,14 @@ def sanity_problem(code: str, rel: str = "", allow_placeholders: bool = False) -
         return "Răspunsul conține fence-uri markdown (```)."
     if re.match(r"\s*(NEED_FILE|ASK_GEMINI|NEED_FUNC):", code):
         return "Răspunsul este o cerere, nu cod."
+    # PR #54: «No changes are required.» e un răspuns fără schimbări, nu
+    # cod — respins numit (ca ALREADY_IMPLEMENTED fără dovezi), nu
+    # SyntaxError linia 1 la îmbinare.
+    if re.match(r"\s*(?:\*\*)?no changes?(?: are)? (?:required|needed|necessary)\b",
+                code, re.I) or re.match(
+                r"\s*(?:\*\*)?nothing (?:to change|needs? changing)\b", code, re.I):
+        return ("Răspunsul spune că nu sunt necesare schimbări, fără dovezi "
+                "ALREADY_IMPLEMENTED — nu e cod și nu se salvează.")
     # PR #52: cererea scrisa in interiorul codului nu ajunge in fisier.
     for line in code.splitlines():
         if re.match(r"\s*NEED_(FILE|FUNC|FACT):", line):

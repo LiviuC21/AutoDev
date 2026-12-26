@@ -1460,7 +1460,8 @@ def _cross_file_call_problems(project_dir: str, rel: str,
                 methods.setdefault(spec_name, spec_list[0]["signature"])
         if not methods:
             continue
-        entry = {"rel": peer_rel, "methods": methods, "specs": specs}
+        entry = {"rel": peer_rel, "methods": methods, "specs": specs,
+                 "classes": set(class_names)}
         for name in class_names + [Path(peer_rel).stem]:
             peers.setdefault(name.lower(), {**entry, "display": name})
 
@@ -1533,7 +1534,8 @@ def _cross_file_call_problems(project_dir: str, rel: str,
     for vm in re.finditer(r"\b([A-Z]\w*)\s+(\w+)\s*=", scrubbed):
         if vm.group(1).lower() in peers:
             var_types.setdefault(vm.group(2).lower(), vm.group(1).lower())
-    for vm in re.finditer(r"\b(\w+)\s*=\s*(?:new\s+)?([A-Z]\w*)\s*\(", scrubbed):
+    for vm in re.finditer(
+            r"\b(\w+)\s*=\s*(?:new\s+)?(?:\w+\.)?([A-Z]\w*)\s*\(", scrubbed):
         if vm.group(2).lower() in peers:
             var_types.setdefault(vm.group(1).lower(), vm.group(2).lower())
 
@@ -1548,6 +1550,10 @@ def _cross_file_call_problems(project_dir: str, rel: str,
         peer = peers.get(receiver.lower()) or peers.get(
             var_types.get(receiver.lower(), ""))
         if peer is None:
+            continue
+        # PR #54: player.PlayerController() e instanțierea clasei vecine,
+        # chemare validă — nu metodă inexistentă.
+        if method in peer.get("classes", set()):
             continue
         if method in peer["methods"]:
             # PR #35: metoda există — verificăm numărul de argumente și
@@ -2346,6 +2352,23 @@ def _reachability_findings(project_dir: str, project_type: str,
             xml_roots.add(m.group(1))
         for m in re.finditer(r"addEventListener\s*\([^)]*?(\w+)\s*\)", text):
             xml_roots.add(m.group(1))
+
+    # PR #54: convenția Python-Android — butonul din ui.json e declanșator
+    # real; acțiunile numite acolo (plus on_start/on_key/widget_text) sunt
+    # rădăcini, altfel plasa semnalează fals toate acțiunile din main.py.
+    try:
+        ui_path = safe_join(project_dir, "ui.json")
+        if ui_path.is_file():
+            ui_data = json.loads(ui_path.read_text(encoding="utf-8"))
+            if isinstance(ui_data, dict):
+                for element in ui_data.get("elements") or []:
+                    if isinstance(element, dict) and element.get("action"):
+                        xml_roots.add(str(element["action"]).strip())
+                for key in ("on_start", "on_key", "widget_text"):
+                    if ui_data.get(key):
+                        xml_roots.add(str(ui_data[key]).strip())
+    except (OSError, ValueError):
+        pass
 
     reachable_by_glue: dict[str, set[str]] = {}
     bodies_by_glue: dict[str, dict[str, str]] = {}
