@@ -66,6 +66,7 @@ from python_android import (
     APP_TYPES, DEFAULT_APP_TYPE, DEFAULT_THEME, THEMES,
     choice_prompt_block, is_python_android, link_missing_actions,
     link_payload_keys, link_untriggered_actions, save_choice,
+    validate_convention,
 )
 from bibliotecar import Librarian
 from munca_usoara import (
@@ -6506,56 +6507,33 @@ class PipelineWorker(QThread):
                 "⛔ Eșec de șablon al fabricii: opresc curat, fără rundă "
                 "de reparație pe main.py. Codul Python rămâne cum e; "
                 "cauza e în jurnalul Gradle de mai sus.", "err")
-        while not final.ok and not getattr(final, "template_failure", False) \
+        # PR #63 (designul lui Liviu): verificarea deterministă rămâne
+        # prima, dar proiectul nu se mai declară curat doar pe plase.
+        # Bucla rulează și când compilarea e verde, până când verificarea
+        # completă Gemini (toate fișierele + semnalele fabricii) dă
+        # verdict curat pe codul curent; pașii R intră în aceeași buclă
+        # de aplicare + reverificare + recompilare, plafon ca până acum.
+        while not getattr(final, "template_failure", False) \
                 and round_idx < MAX_FINAL_REPAIR_ROUNDS:
+            if final.ok and self._full_verification_is_current():
+                self.agent_log.emit(
+                    "✔ Verificare completă deja curată pe codul curent — "
+                    "nu repet apelul Gemini.", "ok")
+                break
             architect = self.session.architect
             if architect is None:
                 break
             round_idx += 1
             self._check()
-            self._set_live(phase="reparație prin audit", repair_round=round_idx)
-            self.agent_log.emit(
-                f"🛠 Verificarea finală a picat — runda de reparație {round_idx}/{MAX_FINAL_REPAIR_ROUNDS} prin audit…",
-                "warn")
-            files = self._convention_files(list_project_files(self.project_dir))
-            # PR #56 (designul lui Liviu): Gemini verifică din nou TOT
-            # proiectul, cu erorile exacte, și spune PAS CU PAS (R1, R2...)
-            # unde trebuie modificat; pașii devin cerințe pentru muncitor.
-            errors_text = final.as_log(4000)
-            result = (architect.final_repair_steps(
-                self.text or "", self.project_type, files,
-                self._read_files(files, 80000), errors_text, self.cancel,
-                contracts=self._load_contracts_map(),
-            ) if hasattr(architect, "final_repair_steps")
-                else {"summary": "", "steps": [], "tasks": []})
-            steps_r = result["steps"]
-            self.agent_log.emit(
-                f"🔎 Gemini a verificat tot proiectul: {len(steps_r)} pași "
-                f"(R1..R{len(steps_r)})" if steps_r else
-                "🔎 Gemini a verificat tot proiectul: niciun pas de reparație în codul proiectului.",
-                "info")
-            for step_r in steps_r:
-                where = f" ({step_r['location']})" if step_r["location"] else ""
+            self._set_live(phase="verificare completă",
+                           repair_round=round_idx)
+            if not final.ok:
                 self.agent_log.emit(
-                    f"• {step_r['id']}: {step_r['file']}{where} — {step_r['change'][:140]}",
-                    "info")
-            self.chat_message.emit("Gemini (Verificare finală)", result["summary"])
-            tasks = self._drop_foreign_tasks(
-                self._inject_android_constraints_if_needed(result["tasks"]))
-            if not tasks:
-                # Fără pași concreți, auditul clasic rămâne plasa de siguranță.
-                audit = architect.audit(
-                    (self.text or "") + f"\n\nVerificarea finală cap-coadă a eșuat:\n{final.as_log(2000)}",
-                    self.project_type, files, self._read_files(files, 80000), self.cancel,
-                    contracts=self._load_contracts_map(),
-                )
-                self.chat_message.emit("Gemini (Audit)", audit["summary"])
-                # PR #57: nici auditul clasic de rezervă nu deschide muncă
-                # fără eroare concretă; eroarea finală există, dar task-ul
-                # trebuie s-o numească, nu doar să descrie fișierul.
-                tasks = self._gate_audit_tasks(
-                    self._inject_android_constraints_if_needed(audit["tasks"]),
-                    files, audit)
+                    f"🛠 Verificarea finală a picat — runda {round_idx}/"
+                    f"{MAX_FINAL_REPAIR_ROUNDS} de verificare completă…",
+                    "warn")
+            tasks, _summary = self._full_verification_tasks(
+                "" if final.ok else final.as_log(4000))
             known = {s["path"] for s in steps}
             tasks = tasks + [t for t in self._missing_plan_steps(known) if t["path"] not in {x["path"] for x in tasks}]
             tasks = self._merge_functional_net_tasks(tasks)
@@ -6586,9 +6564,14 @@ class PipelineWorker(QThread):
                         "⛔ Bucla de reparație s-a oprit pe frâna de progres: "
                         "fișierele rămase au aceleași constatări, fără progres măsurabil.",
                         "warn")
+                elif final.ok:
+                    self.agent_log.emit(
+                        "✔ Verificare completă curată și compilare verde — "
+                        "proiectul e legat cap-coadă.", "ok")
                 else:
                     self.agent_log.emit(
-                        "⚠ Auditul nu a produs task-uri concrete de reparație; opresc bucla.", "warn")
+                        "⚠ Verificarea completă nu a produs pași concreți "
+                        "de reparație; opresc bucla.", "warn")
                 break
             save_plan_contracts(self.project_dir, tasks)
             f2, b2 = self._run_steps(tasks)
@@ -6666,6 +6649,171 @@ class PipelineWorker(QThread):
                 "warn")
         return kept
 
+    # ----- PR #63: verificarea completă (designul lui Liviu) ------------- #
+    def _read_all_convention_files(
+            self, files: list[str]) -> tuple[dict[str, str], list[str]]:
+        """Conținutul INTEGRAL al tuturor fișierelor convenției.
+
+        Spre deosebire de `_read_files` (buget, taie pe tăcute), aici niciun
+        fișier text nu cade din pachet: gruparea pe apeluri o face
+        verificarea completă. Returnează (conținuturi, sărite_numite)."""
+        contents: dict[str, str] = {}
+        skipped: list[str] = []
+        for rel in files:
+            if Path(rel).name == STATE_FILENAME:
+                continue
+            if Path(rel).suffix.lower() not in TEXT_SUFFIXES:
+                skipped.append(rel)
+                continue
+            try:
+                contents[rel] = safe_join(
+                    self.project_dir, rel).read_text(
+                        encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                skipped.append(rel)
+        return contents, skipped
+
+    def _factory_signals(self, files: list[str],
+                         extra_errors: str = "") -> str:
+        """Erorile/semnalele fabricii pentru pachetul de verificare (PR #63).
+
+        Verificarea deterministă rămâne prima: legarea ui.json↔main.py,
+        plasele funcționale, siguranța la rulare, convenția și planul își
+        spun verdictul aici, ca Gemini să le primească odată cu codul —
+        «si cu ce erori spune fabrica ca are», în cuvintele lui Liviu."""
+        lines: list[str] = []
+        if extra_errors.strip():
+            lines.append("Verificarea finală/compilarea a arătat:\n"
+                         + extra_errors.strip())
+        net_tasks, journal = _functional_net_tasks(
+            self.project_dir, self.project_type, self.session.entry_file)
+        self._emit_net_journal(journal)
+        lines.extend(journal)
+        for task in net_tasks:
+            lines.append(f"Plasă funcțională pe {task['path']}: "
+                         f"{task.get('description', '')}")
+        if (Path(self.project_dir) / "ui.json").is_file() and \
+                (Path(self.project_dir) / "main.py").is_file():
+            convention = validate_convention(self.project_dir)
+            if convention.ok:
+                lines.append("Convenția Python-Android: bună (acțiuni "
+                             "legate, chei verificate determinist).")
+            else:
+                lines.extend(f"Convenție: {p}"
+                             for p in convention.problems)
+        for rel in files:
+            if not rel.endswith((".kt", ".xml", ".py", ".java", ".cpp",
+                                 ".cc", ".cxx", ".h", ".hpp", ".js",
+                                 ".ts", ".html", ".htm")):
+                continue
+            if _is_test_file(rel):
+                continue
+            try:
+                code = safe_join(self.project_dir, rel).read_text(
+                    encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                continue
+            for problem in (runtime_safety_problems(code, rel)
+                            + layout_overlap_problems(code, rel)):
+                lines.append(f"Siguranță la rulare {rel}: {problem}")
+        missing = [t["path"] for t in self._missing_plan_steps()]
+        if missing:
+            lines.append("Fișiere din plan lipsă pe disc: "
+                         + ", ".join(missing))
+        # Deduplicare păstrând ordinea; jurnalul rămâne lizibil.
+        seen: set[str] = set()
+        unique = [ln for ln in lines
+                  if ln.strip() and not (ln in seen or seen.add(ln))]
+        return "\n".join(unique)
+
+    def _full_verification_tasks(
+            self, extra_errors: str = "") -> tuple[list[dict], str]:
+        """O rundă de verificare completă Gemini (PR #63).
+
+        Trimite TOATE fișierele convenției (integral) + semnalele fabricii;
+        întoarce (task-uri din pașii R, rezumat). Verdictul curat se
+        memorează pe amprenta conținutului, ca verificarea finală să nu
+        repete același apel pe cod neschimbat."""
+        architect = self.session.architect
+        files = self._convention_files(list_project_files(self.project_dir))
+        contents, skipped = self._read_all_convention_files(files)
+        signals = self._factory_signals(files, extra_errors)
+        self._set_live(phase="verificare completă")
+        self.agent_log.emit(
+            f"📦 Verificare completă: trimit la Gemini toate cele "
+            f"{len(contents)} fișiere ale convenției (conținut integral)"
+            + (f", sărite numite: {', '.join(skipped)}" if skipped else "")
+            + ", împreună cu erorile/semnalele fabricii, ca legăturile "
+              "dintre fișiere să fie verificate cap-coadă.", "info")
+        if hasattr(architect, "full_verification"):
+            result = architect.full_verification(
+                self.text or "Verifică integritatea și funcționalitatea "
+                             "proiectului.",
+                self.project_type, files, contents,
+                factory_signals=signals, cancel=self.cancel,
+                contracts=self._load_contracts_map())
+            steps_r = result.get("steps") or []
+            if result.get("calls", 1) > 1:
+                self.agent_log.emit(
+                    f"📦 Fișierele au depășit bugetul unui apel: "
+                    f"{result['calls']} apeluri legate, harta completă în "
+                    "fiecare, niciun rezumat în loc de cod.", "info")
+            self.agent_log.emit(
+                f"🔎 Gemini a verificat toate fișierele și legăturile "
+                f"dintre ele: {len(steps_r)} pași (R1..R{len(steps_r)})"
+                if steps_r else
+                "🔎 Gemini a verificat toate fișierele și legăturile "
+                "dintre ele: niciun pas de reparație — legături corecte.",
+                "info")
+            for step_r in steps_r:
+                where = (f" ({step_r['location']})"
+                         if step_r.get("location") else "")
+                self.agent_log.emit(
+                    f"• {step_r['id']}: {step_r['file']}{where} — "
+                    f"{step_r['change'][:140]}", "info")
+            self.chat_message.emit("Gemini (Verificare completă)",
+                                   result.get("summary", ""))
+            tasks = result.get("tasks") or []
+        elif not hasattr(architect, "audit"):
+            self.agent_log.emit(
+                "⚠ Arhitectul nu oferă verificare completă; sar peste ea "
+                "numit, nu declar legăturile verificate.", "warn")
+            return [], ""
+        else:
+            # Arhitect vechi/mock fără verificarea completă: auditul clasic
+            # primește tot pachetul integral + semnalele, nu bugetul tăiat.
+            audit = architect.audit(
+                (self.text or "Verifică proiectul.")
+                + "\n\nErorile/semnalele fabricii:\n" + signals,
+                self.project_type, files, contents, self.cancel,
+                contracts=self._load_contracts_map())
+            self.chat_message.emit("Gemini (Audit)", audit["summary"])
+            tasks = self._gate_audit_tasks(
+                audit.get("tasks", []), files, audit)
+            result = {"summary": audit.get("summary", "")}
+        tasks = self._drop_foreign_tasks(
+            self._inject_android_constraints_if_needed(tasks))
+        if not tasks:
+            digest = hashlib.sha256()
+            for rel in sorted(contents):
+                digest.update(rel.encode())
+                digest.update(contents[rel].encode())
+            self._full_verified_fingerprint = digest.hexdigest()
+        return tasks, str(result.get("summary", ""))
+
+    def _full_verification_is_current(self) -> bool:
+        """Codul e neschimbat de la ultima verificare completă curată?"""
+        fingerprint = getattr(self, "_full_verified_fingerprint", "")
+        if not fingerprint:
+            return False
+        files = self._convention_files(list_project_files(self.project_dir))
+        contents, _skipped = self._read_all_convention_files(files)
+        digest = hashlib.sha256()
+        for rel in sorted(contents):
+            digest.update(rel.encode())
+            digest.update(contents[rel].encode())
+        return digest.hexdigest() == fingerprint
+
     def _convention_files(self, files: list[str]) -> list[str]:
         """PR #60: doar fișierele convenției; vechile sunt ignorate o dată."""
         kept, ignored = _filter_convention_files(
@@ -6701,28 +6849,19 @@ class PipelineWorker(QThread):
             self.agent_log.emit(line, "warn" if line.startswith("⚠") else "info")
 
     def _final_audit(self) -> tuple[list[str], list[str], list[dict]]:
-        """Auditul global pe contracte; aplică automat corecțiile. Returnează (failed, blocked, tasks)."""
+        """Verificarea completă pe tot proiectul; aplică pașii R.
+
+        PR #63 (designul lui Liviu): toate fișierele convenției ajung la
+        Gemini integral, cu semnalele fabricii, ca legăturile dintre ele
+        să fie verificate cap-coadă — nu doar fișele-contract.
+        Returnează (failed, blocked, tasks)."""
         architect = self.session.architect
         assert architect is not None
-        self._set_live(phase="audit")
         self._check()
-        files = self._convention_files(list_project_files(self.project_dir))
-        self.agent_log.emit("🔎 Gemini face auditul final pe tot proiectul (contra fișelor-contract)…", "info")
-        audit = architect.audit(self.text, self.project_type, files,
-                                self._read_files(files, 80000), self.cancel,
-                                contracts=self._load_contracts_map())
-        self.chat_message.emit("Gemini (Audit)", audit["summary"])
-        tasks = self._inject_android_constraints_if_needed(audit["tasks"])
-        # PR #56 (regula lui Liviu): verificările deterministe decid întâi.
-        # Auditul Gemini nu deschide reparație fără eroare concretă numită
-        # de fabrică sau pas R cu fișier+loc+modificare exactă; corecția
-        # vagă fără eroare se respinge jurnalizat și se trece direct la
-        # verificarea finală/compilare.
-        # PR #57: poarta se aplică mereu; plasele deterministe se adaugă
-        # separat mai jos și nu au nevoie de task-ul vag ca să existe.
-        tasks = self._gate_audit_tasks(tasks, files, audit)
-        # Auditul repară fișierele existente; fișierele din plan niciodată
-        # generate se adaugă aici, ca planul să se completeze singur.
+        tasks, summary = self._full_verification_tasks()
+        # Verificarea repară fișierele existente; fișierele din plan
+        # niciodată generate se adaugă aici, ca planul să se completeze
+        # singur.
         task_paths = {t["path"] for t in tasks}
         missing_steps = [t for t in self._missing_plan_steps() if t["path"] not in task_paths]
         if missing_steps:
@@ -6733,14 +6872,11 @@ class PipelineWorker(QThread):
         tasks = self._merge_functional_net_tasks(tasks)
         save_plan_contracts(self.project_dir, tasks)
         if not tasks:
-            if audit.get("ok"):
-                self.agent_log.emit(f"✔ Audit final OK: {audit['summary']}", "ok")
-            else:
-                self.agent_log.emit(
-                    f"⚠ Auditul semnalează neconformități fără task-uri concrete: {audit['summary']}", "warn")
+            self.agent_log.emit(
+                f"✔ Verificare completă OK: {summary}", "ok")
             return [], [], []
         self.agent_log.emit(
-            "🛠 Auditul a găsit corecții de integrare:\n"
+            "🛠 Verificarea completă a găsit corecții de integrare:\n"
             + "\n".join(f"• {t['path']} — {t['description']}" for t in tasks),
             "warn",
         )
@@ -6914,59 +7050,23 @@ class PipelineWorker(QThread):
         return ok, summary
 
     def _audit(self) -> tuple[bool, str]:
+        """Butonul «Verifică proiect»: verificarea completă a lui Liviu.
+
+        PR #63: TOATE fișierele convenției ajung la Gemini cu conținut
+        integral, împreună cu erorile/semnalele fabricii, ca legăturile
+        dintre ele să fie verificate cap-coadă. Proiectul terminat cu
+        plase curate nu mai sare verificarea — exact cazul aplicației de
+        muzică instalate, care compila dar nu căuta."""
         architect = self.session.architect
         assert architect is not None
         files = self._convention_files(list_project_files(self.project_dir))
         if not files:
             return False, "Folderul proiectului este gol, nu există ce audita."
-
-        # PR #60: verificarea din nou pe un proiect terminat, cu
-        # verificările deterministe curate, nu redeschide muncă — trece
-        # direct la compilare/publicare. Auditul Gemini pe fișiere bune
-        # inventa corecții (player.py/main.py) după APK-ul compilat.
-        state = load_state(self.project_dir) or {}
-        if state.get("done") and not state.get("failed") \
-                and not state.get("blocked") \
-                and not self._missing_plan_steps():
-            net_tasks = self._merge_functional_net_tasks([])
-            safety_tasks = self._merge_runtime_safety_tasks([], files)
-            if not net_tasks and not safety_tasks:
-                self.agent_log.emit(
-                    "✔ Proiect terminat și verificări curate — nu redeschid "
-                    "muncă; trec direct la compilare/publicare.", "ok")
-                steps = list(state.get("steps")
-                             or [{"path": f} for f in files])
-                steps = self._drop_foreign_tasks(steps)
-                final, steps_done, failed, blocked = \
-                    self._run_final_check_and_report(steps, [], [])
-                ok = final.ok and not failed and not blocked
-                self._close_checkpoint(steps_done, failed, blocked, ok)
-                summary = "Proiect terminat, verificări curate."
-                summary += (f" Verificare finală: "
-                            f"{'✔' if final.ok else '✘'} {final.summary}")
-                summary += self._maybe_push(
-                    "AutoDev Studio: verificare prin audit încheiată",
-                    publish_apk=final.ok)
-                return ok, summary
-
-        self.agent_log.emit("🔎 Gemini rulează auditul total pe toate fișierele proiectului…", "info")
-        audit = architect.audit(
-            self.text or "Verifică integritatea și funcționalitatea proiectului.",
-            self.project_type,
-            files,
-            self._read_files(files, 80000),
-            self.cancel,
-            contracts=self._load_contracts_map(),
-        )
-        self.chat_message.emit("Gemini (Audit)", audit["summary"])
-        # PR #57 (calea neacoperită din jurnalul 11:41): auditul total
-        # trecea pe lângă poarta din PR #56 și trimitea fișiere bune la
-        # muncitor doar cu descrierea lor. Aceeași poartă ca peste tot:
-        # fără eroare concretă, nicio muncă; verificările deterministe
-        # (plase, plan, siguranță) decid și merg spre compilare.
-        tasks = self._gate_audit_tasks(
-            self._inject_android_constraints_if_needed(audit.get("tasks", [])),
-            files, audit)
+        self.agent_log.emit(
+            "🔎 Verificare completă: toate fișierele proiectului ajung la "
+            "Gemini, cu erorile fabricii, pentru legăturile dintre ele…",
+            "info")
+        tasks, summary = self._full_verification_tasks()
         # Plasele funcționale locale (capacități nelegate, descărcare
         # necinstită, progres dublu) se îmbină peste task-urile auditului:
         # un audit „curat" nu mai trece peste funcționalitatea moartă.
@@ -6989,7 +7089,7 @@ class PipelineWorker(QThread):
         tasks = self._merge_runtime_safety_tasks(tasks, files)
         save_plan_contracts(self.project_dir, tasks)
         if not tasks:
-            self.agent_log.emit(f"✔ Audit finalizat: {audit['summary']}", "ok")
+            self.agent_log.emit(f"✔ Audit finalizat: {summary}", "ok")
             state = load_state(self.project_dir)
             steps = list((state or {}).get("steps") or [{"path": f} for f in files])
             final, steps_done, failed, blocked = self._run_final_check_and_report(steps, [], [])
