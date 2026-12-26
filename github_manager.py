@@ -103,6 +103,50 @@ def _untrack_internal_files(project: Path) -> None:
     _git_quiet(project, "rm", "-r", "--cached", "--ignore-unmatch", "--", *INTERNAL_PATHS)
 
 
+def _is_non_fast_forward(out: str) -> bool:
+    lowered = out.lower()
+    return "rejected" in lowered or "non-fast-forward" in lowered or "fetch first" in lowered
+
+
+def _conflicted_files(project: Path) -> list[str]:
+    result = _git_quiet(project, "diff", "--name-only", "--diff-filter=U")
+    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+
+
+def _push_with_rebase(project: Path, git, emit: Emit) -> tuple[int, str, list[str]]:
+    """Push; la respingere non-fast-forward, rebase automat și o singură reîncercare.
+
+    Returnează (cod, ieșire, fișiere în conflict). Succesul există doar după un
+    push confirmat; niciodată force push. La conflict de rebase, starea se
+    restaurează cu `rebase --abort` și fișierele în conflict sunt numite.
+    """
+    rc, out = git("push", "-u", "origin", "main", timeout=300)
+    if rc == 0 or not _is_non_fast_forward(out):
+        return rc, out, []
+
+    emit("⚠ Push respins: repo-ul de pe GitHub are commit-uri pe care nu le ai local. "
+         "Fac singur `git pull --rebase --autostash` și reîncerc push-ul o dată.")
+    rc_pull, out_pull = git("pull", "--rebase", "--autostash", "origin", "main", timeout=300)
+    if rc_pull != 0:
+        conflicts = _conflicted_files(project)
+        if (project / ".git" / "rebase-merge").exists() or (project / ".git" / "rebase-apply").exists():
+            git("rebase", "--abort")
+            emit("↩ Rebase oprit și starea restaurată (`git rebase --abort`); nimic nu s-a pierdut.")
+        if conflicts:
+            emit(f"✘ Conflict la rebase în: {', '.join(conflicts)}. "
+                 "Pasul manual exact: deschide fișierele, alege varianta bună, apoi "
+                 "`git add <fișier>`, `git rebase --continue`, `git push`. "
+                 "Nu fac force push fără aprobarea ta.")
+        else:
+            emit("✘ `git pull --rebase` a eșuat fără conflict numit; verifică jurnalul de mai sus. "
+                 "Nu fac force push fără aprobarea ta.")
+        return rc_pull, out + out_pull, conflicts
+
+    emit("✔ Rebase reușit; reîncerc push-ul.")
+    rc, out_retry = git("push", "-u", "origin", "main", timeout=300)
+    return rc, out + out_pull + out_retry, []
+
+
 def push_project(project_dir: str | Path, settings: Settings, emit: Emit,
                  cancel: Optional[threading.Event] = None,
                  commit_message: str = "AutoDev Studio: actualizare proiect") -> RunResult:
@@ -175,8 +219,9 @@ def push_project(project_dir: str | Path, settings: Settings, emit: Emit,
     if rc != 0:
         return RunResult(False, "Nu am putut seta remote-ul `origin`.", out)
 
+    conflicts: list[str] = []
     try:
-        rc, out = git("push", "-u", "origin", "main", timeout=300)
+        rc, out, conflicts = _push_with_rebase(project, git, emit)
     finally:
         # Token-ul nu rămâne scris în .git/config: revenim la URL-ul curat.
         try:
@@ -186,8 +231,12 @@ def push_project(project_dir: str | Path, settings: Settings, emit: Emit,
 
     if rc != 0:
         lowered = out.lower()
-        if "rejected" in lowered or "non-fast-forward" in lowered or "fetch first" in lowered:
-            hint = "Repo-ul de pe GitHub are commit-uri pe care nu le ai local; fă un `git pull --rebase` manual."
+        if conflicts:
+            hint = (f"Conflict la rebase în: {', '.join(conflicts)}; rezolvă manual fișierele, "
+                    "apoi `git add`, `git rebase --continue`, `git push`. Fără force push.")
+        elif _is_non_fast_forward(out):
+            hint = ("Push-ul a rămas respins și după rebase-ul automat; "
+                    "verifică jurnalul. Nu fac force push fără aprobarea ta.")
         elif "authentication" in lowered or "403" in lowered or "denied" in lowered:
             hint = "Autentificare refuzată; verifică token-ul (permisiunea `repo`) și username-ul."
         elif rc == 124:
