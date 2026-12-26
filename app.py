@@ -60,6 +60,7 @@ from config import (
     Cancelled, Settings, is_native_android, list_project_files, safe_join,
 )
 from model_rules import SETTING_HELP, local_model_label, profile_for, supports_thinking
+import github_manager
 from github_manager import push_project
 from python_android import (
     APP_TYPES, DEFAULT_APP_TYPE, DEFAULT_THEME, THEMES,
@@ -6521,14 +6522,31 @@ class PipelineWorker(QThread):
         self.chat_message.emit("AutoDev (Raport)", report)
         return final, steps, failed, blocked
 
-    def _maybe_push(self, commit_message: str) -> str:
+    def _maybe_push(self, commit_message: str, publish_apk: bool = False) -> str:
         if not self.auto_push:
             return ""
         self._check()
         self.console.emit("🚀 Upload pe GitHub…")
         result = push_project(self.project_dir, self.settings, self.console.emit, self.cancel, commit_message)
         self.console.emit(f"{'✔' if result.ok else '✘'} {result.summary}")
-        return f" GitHub: {result.summary}"
+        summary = f" GitHub: {result.summary}"
+        # PR #59 (cererea lui Liviu): după compilarea reușită și urcarea
+        # codului, APK-ul se publică descărcabil pe GitHub Releases, cu
+        # linkul în jurnal și în rezumatul din interfață. Eșecul
+        # publicării nu strică compilarea/urcarea codului.
+        if publish_apk and result.ok:
+            find_apk = getattr(github_manager, "find_project_apk", None)
+            apk = find_apk(self.project_dir) if find_apk else None
+            if apk is None:
+                self.console.emit(
+                    "ℹ Niciun APK compilat în proiect; nu public nimic pe "
+                    "GitHub Releases.")
+            else:
+                rel = github_manager.publish_apk_release(
+                    self.project_dir, self.settings, self.console.emit,
+                    apk_path=apk)
+                summary += f" {rel.summary}"
+        return summary
 
     def _gate_audit_tasks(self, tasks: list[dict], files: list[str],
                           audit: dict) -> list[dict]:
@@ -6661,7 +6679,7 @@ class PipelineWorker(QThread):
         if blocked:
             summary += " Omise (dependențe eșuate): " + ", ".join(blocked) + "."
         summary += f" Verificare finală: {'✔' if final.ok else '✘'} {final.summary}"
-        summary += self._maybe_push("AutoDev Studio: proiect generat")
+        summary += self._maybe_push("AutoDev Studio: proiect generat", publish_apk=final.ok)
         return ok, summary
 
     def _resume(self) -> tuple[bool, str]:
@@ -6716,7 +6734,7 @@ class PipelineWorker(QThread):
         if blocked:
             summary += " Omise (dependențe eșuate): " + ", ".join(blocked) + "."
         summary += f" Verificare finală: {'✔' if final.ok else '✘'} {final.summary}"
-        summary += self._maybe_push("AutoDev Studio: proiect finalizat din checkpoint")
+        summary += self._maybe_push("AutoDev Studio: proiect finalizat din checkpoint", publish_apk=final.ok)
         return ok, summary
 
     def _feedback(self) -> tuple[bool, str]:
@@ -6753,7 +6771,7 @@ class PipelineWorker(QThread):
         if blocked:
             summary += " Omise (dependențe eșuate): " + ", ".join(blocked) + "."
         summary += f" Verificare finală: {'✔' if final.ok else '✘'} {final.summary}"
-        summary += self._maybe_push("AutoDev Studio: modificări după feedback")
+        summary += self._maybe_push("AutoDev Studio: modificări după feedback", publish_apk=final.ok)
         return ok, summary
 
     def _audit(self) -> tuple[bool, str]:
@@ -6813,7 +6831,7 @@ class PipelineWorker(QThread):
             self._close_checkpoint(steps_done, failed, blocked, ok)
             summary = "Auditul nu a găsit probleme de integrare sau fișiere greșite."
             summary += f" Verificare finală: {'✔' if final.ok else '✘'} {final.summary}"
-            summary += self._maybe_push("AutoDev Studio: verificare prin audit încheiată")
+            summary += self._maybe_push("AutoDev Studio: verificare prin audit încheiată", publish_apk=final.ok)
             return ok, summary
 
         self.agent_log.emit(
@@ -6837,7 +6855,7 @@ class PipelineWorker(QThread):
         if blocked:
             summary += " Omise (dependențe eșuate): " + ", ".join(blocked) + "."
         summary += f" Verificare finală: {'✔' if final.ok else '✘'} {final.summary}"
-        summary += self._maybe_push("AutoDev Studio: reparații după auditul global")
+        summary += self._maybe_push("AutoDev Studio: reparații după auditul global", publish_apk=final.ok)
         return ok, summary
 
 # --------------------------------------------------------------------------- #
