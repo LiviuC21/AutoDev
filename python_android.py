@@ -313,9 +313,18 @@ def worker_instructions() -> str:
         "Element types: title, text, input, button, list, checkbox, "
         "progress, spacer. PAYLOAD KEYS ARE THE ELEMENT IDS, EXACTLY: the "
         "template sends every input and checkbox value under its ui.json "
-        "id and nothing else, e.g. for ids search_input and mp3_checkbox "
+        "id, e.g. for ids search_input and mp3_checkbox "
         "the payload is {\"search_input\": \"sweet dreams\", "
-        "\"mp3_checkbox\": true}. Read values ONLY by those exact ids "
+        "\"mp3_checkbox\": true}. When the screen has a list, tapping a "
+        "row also sends the canonical selection keys: selected_id and "
+        "selected_item/selected_text (the tapped row text), "
+        "selected_index and selected_list (the list element id), e.g. "
+        "{\"selected_id\": \"Sweet Dreams\", \"selected_index\": 0, "
+        "\"selected_list\": \"results\"}. Read the tapped row ONLY via "
+        "selected_id; internal state (playlist, tracks, shuffle, "
+        "repeat_mode) lives in module variables, never in the payload. "
+        "A list element may name an \"action\" that runs on row tap. "
+        "Read values ONLY by those exact ids "
         "(values.get(\"search_input\")); NEVER guess keys like \"query\", "
         "\"text\" or \"is_audio_only\" unless an element really has that "
         "id — a guessed key is always empty on the phone. Every "
@@ -362,7 +371,11 @@ def architect_instructions() -> str:
         "primesc un șir JSON cu valorile ecranului, cheile fiind EXACT "
         "id-urile elementelor input/checkbox din ui.json (ex. "
         "{\"search_input\": \"sweet dreams\", \"mp3_checkbox\": true}; "
-        "niciodată chei ghicite ca \"query\" dacă id-ul e altul) și "
+        "niciodată chei ghicite ca \"query\" dacă id-ul e altul; la liste, "
+        "atingerea unui rând trimite cheile canonice selected_id, "
+        "selected_item/selected_text, selected_index, selected_list, iar "
+        "starea internă playlist/tracks/shuffle/repeat_mode stă în "
+        "variabile de modul, nu în payload) și "
         "întorc un șir JSON "
         "{\"set_text\": {...}, \"set_list\": {...}, \"toast\": \"...\"}. "
         "entry_file este main.py."
@@ -581,6 +594,35 @@ def link_untriggered_actions(project_dir: str | Path,
 # --------------------------------------------------------------------------- #
 # Cheile payload-ului = id-urile din ui.json (PR #61)
 # --------------------------------------------------------------------------- #
+SELECTION_KEYS = ("selected_id", "selected_item", "selected_text",
+                  "selected_index", "selected_list")
+# Chei de stare internă citite greșit din payload (cazul real 2026-12-26):
+# playlistul/coada/modurile trăiesc în variabile de modul, nu pe ecran.
+_INTERNAL_STATE_KEYS = {"playlist", "tracks", "shuffle", "repeat_mode",
+                        "toggle_shuffle", "queue", "current_track",
+                        "is_playing", "position", "duration"}
+
+
+def ui_list_ids(ui: dict) -> list[str]:
+    """Id-urile listelor din ui.json (selecția lor intră în payload)."""
+    ids: list[str] = []
+    for element in ui.get("elements") or []:
+        if isinstance(element, dict) and \
+                str(element.get("type") or "").strip().lower() == "list":
+            eid = str(element.get("id") or "").strip()
+            if eid and eid not in ids:
+                ids.append(eid)
+    return ids
+
+
+def ui_payload_keys(ui: dict) -> list[str]:
+    """Toate cheile pe care șablonul le trimite: id-uri + selecția listei."""
+    keys = ui_value_ids(ui)
+    if ui_list_ids(ui):
+        keys += [k for k in SELECTION_KEYS if k not in keys]
+    return keys
+
+
 def ui_value_ids(ui: dict) -> list[str]:
     """Id-urile ale căror valori șablonul le trimite în payload (input+bifă)."""
     ids: list[str] = []
@@ -652,8 +694,14 @@ _SYNONYMS = {
 
 def _key_target(key: str, value_ids: list[str], ui: dict) -> str:
     """Id-ul real pentru o cheie ghicită, doar când potrivirea e unică."""
-    if key in value_ids:
+    if key in value_ids or key in SELECTION_KEYS:
         return ""
+    # PR #62: melodia selectată se citește prin cheia canonică selected_id,
+    # trimisă de șablon la atingerea rândului — track_id/id ghicite se
+    # leagă determinist de ea, dar numai când proiectul are o listă.
+    if key.lower() in ("track_id", "id", "song_id", "item_id",
+                       "selected_track", "current_id") and ui_list_ids(ui):
+        return "selected_id"
     key_tokens = set(key.lower().split("_"))
     scored: list[tuple[int, str]] = []
     for eid in value_ids:
@@ -696,7 +744,7 @@ def link_payload_keys(project_dir: str | Path,
     if problems or not (base / "main.py").is_file():
         return journal
     value_ids = ui_value_ids(ui)
-    if not value_ids:
+    if not value_ids and not ui_list_ids(ui):
         return journal
     try:
         code = (base / "main.py").read_text(encoding="utf-8")
@@ -727,7 +775,7 @@ def link_payload_keys(project_dir: str | Path,
             seen.add((func_name, key, target))
             journal.append(
                 f"🔗 Cheia «{key}» citită de {func_name}() nu există în "
-                f"ui.json — legată de id-ul real «{target}», cum o trimite "
+                f"ui.json — legată de cheia reală «{target}», cum o trimite "
                 "șablonul în payload.")
     new_code = "".join(lines)
     try:
@@ -818,7 +866,7 @@ def validate_convention(project_dir: str | Path) -> ConventionResult:
             elif eid in seen_ids:
                 problems.append(f"ui.json: id-ul «{eid}» apare de două ori; fiecare element are id unic.")
             seen_ids.add(eid)
-        if etype in ("button", "checkbox"):
+        if etype in ("button", "checkbox", "list"):
             action = str(element.get("action") or "").strip()
             if etype == "button" and not action:
                 problems.append(
@@ -844,7 +892,7 @@ def validate_convention(project_dir: str | Path) -> ConventionResult:
     # mereu gol pe telefon (cazul «No search query provided» cu câmpul
     # search_input plin). Eroare concretă cu pas de reparare, înainte de
     # compilare — nu ajunge pe telefon. Citirile cu default sunt opționale.
-    value_ids = ui_value_ids(ui)
+    value_ids = ui_payload_keys(ui)
     if value_ids and not problems:
         try:
             tree = ast.parse((base / "main.py").read_text(encoding="utf-8"),
@@ -864,12 +912,25 @@ def validate_convention(project_dir: str | Path) -> ConventionResult:
                     if k not in value_ids and not has_default))
                 if absent and not present:
                     step += 1
+                    state = [k for k in absent
+                             if k.lower() in _INTERNAL_STATE_KEYS]
+                    hint = ""
+                    if state:
+                        hint = (f" Cheile {', '.join(repr(k) for k in state)} "
+                                "sunt stare internă, nu payload: mută-le în "
+                                "variabile de modul.")
+                    if ui_list_ids(ui):
+                        hint += (" Rândul selectat din listă se citește prin "
+                                 "cheia canonică selected_id (plus "
+                                 "selected_item/selected_text/selected_index/"
+                                 "selected_list).")
                     problems.append(
                         f"R{step}: main.py {action}() citește din payload "
                         f"cheile {', '.join(repr(k) for k in absent)}, care "
                         f"nu există în ui.json — șablonul trimite doar "
-                        f"id-urile {', '.join(value_ids)}. Modifică "
-                        f"{action}() să citească id-ul exact din ui.json.")
+                        f"cheile {', '.join(value_ids)}. Modifică "
+                        f"{action}() să citească cheia exactă din ui.json."
+                        + hint)
     # Funcțiile opționale ale tipurilor: dacă ui.json le numește, trebuie să
     # existe; dacă tipul le folosește și există în main.py, sunt legate.
     for key in ("on_key", "widget_text"):
@@ -912,7 +973,11 @@ def normalize_plan_steps(steps: list[dict]) -> tuple[list[dict], list[str]]:
                     "Write main.py with one function per ui.json action. Each "
                     "action takes a JSON string of screen values whose keys "
                     "are EXACTLY the input/checkbox element ids from ui.json "
-                    "(read those ids, never guess keys like 'query') and "
+                    "plus, when a list exists, the canonical selection keys "
+                    "selected_id/selected_item/selected_text/selected_index/"
+                    "selected_list for the tapped row (read those ids, never "
+                    "guess keys like 'query' or 'track_id'; internal state "
+                    "stays in module variables) and "
                     "returns a JSON string with set_text/set_list/toast."),
     }
     for rel in ("app.json", "ui.json", "main.py"):
@@ -1161,6 +1226,13 @@ public class MainActivity extends Activity {
     private int titleSp = 24;
     private int textSp = 16;
     private int buttonSp = 16;
+    // Selecția din listă (PR #62): rândul atins călătorește în payload
+    // sub cheile canonice selected_id/selected_item/selected_text/
+    // selected_index/selected_list, alături de id-urile câmpurilor.
+    private String selectedId = "";
+    private String selectedText = "";
+    private String selectedList = "";
+    private int selectedIndex = -1;
     private String fontFamily = "sans";
     private String appType = "normal";
 
@@ -1360,6 +1432,18 @@ public class MainActivity extends Activity {
                 ArrayAdapter<String> adapter = new ArrayAdapter<>(
                         this, android.R.layout.simple_list_item_1, new ArrayList<>());
                 view.setAdapter(adapter);
+                view.setChoiceMode(ListView.CHOICE_MODE_SINGLE);
+                final String listId = id;
+                final String listAction = el.optString("action", "");
+                view.setOnItemClickListener((parent, row, position, rowId) -> {
+                    Object item = parent.getItemAtPosition(position);
+                    selectedText = item == null ? "" : item.toString();
+                    selectedId = selectedText;
+                    selectedIndex = position;
+                    selectedList = listId;
+                    view.setItemChecked(position, true);
+                    if (!listAction.isEmpty()) runAction(listAction);
+                });
                 LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT, dp(280));
                 p.setMargins(0, dp(6), 0, dp(6));
@@ -1416,6 +1500,13 @@ public class MainActivity extends Activity {
             }
             for (Map.Entry<String, CheckBox> e : checks.entrySet()) {
                 values.put(e.getKey(), e.getValue().isChecked());
+            }
+            if (!lists.isEmpty()) {
+                values.put("selected_id", selectedId);
+                values.put("selected_item", selectedText);
+                values.put("selected_text", selectedText);
+                values.put("selected_index", selectedIndex);
+                values.put("selected_list", selectedList);
             }
         } catch (Exception ignored) {
         }
