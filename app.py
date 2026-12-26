@@ -3617,28 +3617,54 @@ class Session:
 # Worker — toată logica rulează aici, comunică doar prin semnale
 # --------------------------------------------------------------------------- #
 _CONCRETE_AUDIT_MARKERS = (
-    "does not exist", "missing", "undefined", "not implemented", "todo",
-    "placeholder", "error", "fails", "crash", "exception", "unresolved",
-    "cannot find", "no such", "invalid", "broken", "never called",
-    "not called", "unreachable", "dead code",
+    "does not exist", "doesn't exist", "is not defined", "not defined",
+    "undefined", "not implemented", "todo", "placeholder", "stub",
+    "missing function", "missing method", "missing import", "missing export",
+    "missing requirement", "unmet requirement", "not wired", "not connected",
+    "no button", "no trigger", "never called", "not called", "unreachable",
+    "dead code", "cannot find", "no such", "unresolved", "nameerror",
+    "syntaxerror", "importerror", "attributeerror", "typeerror",
+    "valueerror", "keyerror", "indexerror", "exception", "crash",
+    "fails to", "fails", "broken", "invalid", "wrong argument", "empty body",
+    "missing", "error", "incomplete", "does not call", "never updates",
 )
 
 
-def _audit_task_is_concrete(task: dict, project_files: list[str]) -> bool:
-    """PR #56: un task de audit e concret doar dacă numește o eroare reală
-    (marker de eroare) sau un alt fișier exact din proiect. «Bridge module
-    connecting...» fără eroare numită = muncă inventată, respinsă."""
-    text = " ".join([
-        str(task.get("description") or ""),
-        str(task.get("requirements") or ""),
-        " ".join(str(r.get("desc") or "")
-                 for r in (task.get("contract") or {}).get("requirements") or []
-                 if isinstance(r, dict)),
-    ]).lower()
-    if any(marker in text for marker in _CONCRETE_AUDIT_MARKERS):
-        return True
-    return any(Path(f).name.lower() in text for f in project_files
-               if Path(f).name.lower() != Path(str(task.get("path") or "")).name.lower())
+def _audit_task_is_concrete(task: dict, project_files: list[str],
+                            failed_contracts: list | None = None) -> bool:
+    """PR #56+#57: un task de audit e concret doar dacă numește o eroare
+    reală în descriere sau contractul fișierului a picat cu exporturi /
+    cerințe lipsă numite. Descrierea fișierului («Pure-Python audio
+    playback queue...», «Bridge module mapping...») NU e corecție, iar
+    simpla pomenire a altui fișier în cerințe nu dovedește o eroare."""
+    path = str(task.get("path") or "")
+    for contract in failed_contracts or []:
+        if not isinstance(contract, dict):
+            continue
+        cpath = str(contract.get("path") or contract.get("file") or "")
+        if cpath and Path(cpath).name.lower() != Path(path).name.lower():
+            continue
+        if (contract.get("missing_exports")
+                or contract.get("unmet_requirements")):
+            return True
+    description = str(task.get("description") or "").lower()
+    return any(marker in description for marker in _CONCRETE_AUDIT_MARKERS)
+
+
+def _gate_vague_audit_tasks(tasks: list[dict], project_files: list[str],
+                            failed_contracts: list | None = None,
+                            ) -> tuple[list[dict], list[dict]]:
+    """PR #57: aceeași poartă pe TOATE căile de audit (total, final,
+    clasic de rezervă). Fără eroare concretă numită, task-ul de audit nu
+    deschide muncă; task-urile deterministe (plase, plan, siguranță) se
+    adaugă separat și nu trec prin poarta asta."""
+    kept, vague = [], []
+    for task in tasks or []:
+        if _audit_task_is_concrete(task, project_files, failed_contracts):
+            kept.append(task)
+        else:
+            vague.append(task)
+    return kept, vague
 
 
 class PipelineWorker(QThread):
@@ -6419,7 +6445,12 @@ class PipelineWorker(QThread):
                     contracts=self._load_contracts_map(),
                 )
                 self.chat_message.emit("Gemini (Audit)", audit["summary"])
-                tasks = self._inject_android_constraints_if_needed(audit["tasks"])
+                # PR #57: nici auditul clasic de rezervă nu deschide muncă
+                # fără eroare concretă; eroarea finală există, dar task-ul
+                # trebuie s-o numească, nu doar să descrie fișierul.
+                tasks = self._gate_audit_tasks(
+                    self._inject_android_constraints_if_needed(audit["tasks"]),
+                    files, audit)
             known = {s["path"] for s in steps}
             tasks = tasks + [t for t in self._missing_plan_steps(known) if t["path"] not in {x["path"] for x in tasks}]
             tasks = self._merge_functional_net_tasks(tasks)
@@ -6499,6 +6530,19 @@ class PipelineWorker(QThread):
         self.console.emit(f"{'✔' if result.ok else '✘'} {result.summary}")
         return f" GitHub: {result.summary}"
 
+    def _gate_audit_tasks(self, tasks: list[dict], files: list[str],
+                          audit: dict) -> list[dict]:
+        """PR #57: poarta unică a auditului vag, jurnalizată."""
+        kept, vague = _gate_vague_audit_tasks(
+            tasks, files, (audit or {}).get("failed_contracts"))
+        if vague:
+            self.agent_log.emit(
+                "⚠ Audit fără eroare concretă — ignorat, verificările "
+                "fabricii sunt curate: "
+                + "; ".join(f"{t['path']} — {t['description']}" for t in vague),
+                "warn")
+        return kept
+
     def _final_audit(self) -> tuple[list[str], list[str], list[dict]]:
         """Auditul global pe contracte; aplică automat corecțiile. Returnează (failed, blocked, tasks)."""
         architect = self.session.architect
@@ -6517,18 +6561,9 @@ class PipelineWorker(QThread):
         # de fabrică sau pas R cu fișier+loc+modificare exactă; corecția
         # vagă fără eroare se respinge jurnalizat și se trece direct la
         # verificarea finală/compilare.
-        net_tasks, _net_journal = _functional_net_tasks(
-            self.project_dir, self.project_type, self.session.entry_file)
-        if tasks and not net_tasks:
-            concrete = [t for t in tasks if _audit_task_is_concrete(t, files)]
-            vague = [t for t in tasks if t not in concrete]
-            if vague:
-                self.agent_log.emit(
-                    "⚠ Audit fără eroare concretă — ignorat, verificările "
-                    "fabricii sunt curate: "
-                    + "; ".join(f"{t['path']} — {t['description']}" for t in vague),
-                    "warn")
-            tasks = concrete
+        # PR #57: poarta se aplică mereu; plasele deterministe se adaugă
+        # separat mai jos și nu au nevoie de task-ul vag ca să existe.
+        tasks = self._gate_audit_tasks(tasks, files, audit)
         # Auditul repară fișierele existente; fișierele din plan niciodată
         # generate se adaugă aici, ca planul să se completeze singur.
         task_paths = {t["path"] for t in tasks}
@@ -6738,7 +6773,14 @@ class PipelineWorker(QThread):
             contracts=self._load_contracts_map(),
         )
         self.chat_message.emit("Gemini (Audit)", audit["summary"])
-        tasks = self._inject_android_constraints_if_needed(audit.get("tasks", []))
+        # PR #57 (calea neacoperită din jurnalul 11:41): auditul total
+        # trecea pe lângă poarta din PR #56 și trimitea fișiere bune la
+        # muncitor doar cu descrierea lor. Aceeași poartă ca peste tot:
+        # fără eroare concretă, nicio muncă; verificările deterministe
+        # (plase, plan, siguranță) decid și merg spre compilare.
+        tasks = self._gate_audit_tasks(
+            self._inject_android_constraints_if_needed(audit.get("tasks", [])),
+            files, audit)
         # Plasele funcționale locale (capacități nelegate, descărcare
         # necinstită, progres dublu) se îmbină peste task-urile auditului:
         # un audit „curat" nu mai trece peste funcționalitatea moartă.

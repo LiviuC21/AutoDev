@@ -1567,6 +1567,7 @@ Reguli:
 - Pune `"ok": true` și `"tasks": []` DOAR dacă toate contractele trec (toate PASS) și integrarea e corectă.
 - Pentru fiecare fișier picat pune în `tasks` un pas cu contractul COMPLET actualizat (în engleză).
 - Nu cere modificări cosmetice sau de stil. Pune în `tasks` DOAR reparații reale de integrare sau funcții lipsă.
+- `description` al fiecărui task numește EROAREA CONCRETĂ (ce lipsește / ce e rupt / ce nu e legat), niciodată doar descrierea fișierului; un fișier fără eroare concretă nu primește task.
 - Scrie `summary` în ROMÂNĂ, dar `description`, `requirements` și contractele din `tasks` în ENGLEZĂ (pentru modelul local).
 - Verifică și funcționalitatea legată: capacități publice (metode/funcții ale managerilor, serviciilor sau modelelor) nechemate de niciun fișier deși acțiunea UI corespunzătoare există (redare fără setarea listei și a indexului, ștergere fără eliminarea înregistrării stocate, filtrare fără capacitatea de filtrare), succes raportat pentru un fișier produs fără verificarea existenței lui pe disc sau descărcare care presupune extensia fără format cerut explicit, progres înmulțit de două ori cu 100 (procent tratat ca fracție) sau fracție trimisă direct într-un widget 0-100. Pentru fiecare, pune un task de legare/reparație pe fișierul care deține acțiunea sau operația — capacitatea se leagă, nu se șterge.
 Răspunde DOAR cu JSON valid, exact în această schemă:
@@ -1582,7 +1583,11 @@ Răspunde DOAR cu JSON valid, exact în această schemă:
             "Auditul global a confirmat conformitatea tuturor contractelor."
             if ok else "Auditul a identificat neconformități de contract sau integrare."
         )
-        return {"ok": ok, "summary": summary, "tasks": tasks}
+        # PR #57: contractele picate cu exporturi/cerințe lipsă numite
+        # sunt dovada concretă care lasă task-ul de audit să deschidă
+        # muncă; descrierea fișierului singură nu e.
+        return {"ok": ok, "summary": summary, "tasks": tasks,
+                "failed_contracts": failed_contracts}
 
 
     def final_repair_steps(self, goal: str, project_type: str, files: list[str],
