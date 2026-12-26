@@ -1084,6 +1084,111 @@ def final_steps_to_tasks(steps: list[dict[str, str]]) -> list[dict[str, Any]]:
         })
     return tasks
 
+# --------------------------------------------------------------------------- #
+# PR #63 (designul lui Liviu, 2026-12-26): verificarea completă.
+# La butonul de verificare și la final, TOATE fișierele convenției ajung la
+# Gemini cu conținut integral, împreună cu erorile/semnalele fabricii, ca
+# legăturile dintre fișiere să fie verificate cap-coadă. Niciodată rezumat
+# sau fișă în loc de cod; dacă nu încap într-un apel, apeluri legate pe
+# grupuri de fișiere înrudite, cu harta completă în fiecare apel.
+# --------------------------------------------------------------------------- #
+FULL_VERIFICATION_BUDGET = 70000  # caractere de cod per apel Gemini
+
+_WIRING_PRIORITY = ("ui.json", "app.json", "main.py", "requirements.txt")
+
+
+def group_verification_files(
+        contents: dict[str, str],
+        budget: int = FULL_VERIFICATION_BUDGET) -> list[dict[str, str]]:
+    """Grupează fișierele pentru apeluri legate, fără să piardă niciunul.
+
+    Fișierele de legătură (ui.json/app.json/main.py) merg primele, împreună;
+    restul în ordine alfabetică. Un fișier mai mare decât bugetul se împarte
+    în părți etichetate `cale (partea i/n)` — conținutul ajunge integral,
+    niciodată rezumat."""
+    def sort_key(rel: str) -> tuple[int, str]:
+        base = rel.rsplit("/", 1)[-1]
+        if base in _WIRING_PRIORITY:
+            return (_WIRING_PRIORITY.index(base), rel)
+        return (len(_WIRING_PRIORITY), rel)
+
+    groups: list[dict[str, str]] = []
+    current: dict[str, str] = {}
+    used = 0
+    for rel in sorted(contents, key=sort_key):
+        text = contents[rel] or ""
+        if len(text) > budget:
+            if current:
+                groups.append(current)
+                current, used = {}, 0
+            parts = [text[i:i + budget]
+                     for i in range(0, len(text), budget)] or [""]
+            for idx, part in enumerate(parts, 1):
+                groups.append({f"{rel} (partea {idx}/{len(parts)})": part})
+            continue
+        if current and used + len(text) > budget:
+            groups.append(current)
+            current, used = {}, 0
+        current[rel] = text
+        used += len(text)
+    if current:
+        groups.append(current)
+    return groups or [{}]
+
+
+def build_full_verification_prompt(
+        goal: str, project_type: str, files: list[str],
+        group: dict[str, str], group_idx: int, group_count: int,
+        factory_signals: str = "",
+        contracts: Optional[dict[str, dict[str, Any]]] = None) -> str:
+    """Promptul unui apel de verificare completă (PR #63).
+
+    Fiecare apel poartă harta completă a proiectului, semnalele fabricii și
+    conținutul integral al grupului curent de fișiere."""
+    listing = "\n".join(f"- {f}" for f in files) or "(niciun fișier)"
+    contracts_block = ""
+    if contracts:
+        rendered = [format_contract_compact(c)
+                    for c in contracts.values() if c]
+        if rendered:
+            contracts_block = ("\n\nFișe-contract salvate:\n"
+                               + "\n---\n".join(rendered))
+    signals = (factory_signals or "").strip() or (
+        "(fabrica nu a semnalat erori deterministe; verifică oricum "
+        "legăturile — curat pe plase nu înseamnă legat cap-coadă)")
+    return f"""VERIFICARE COMPLETĂ a proiectului ({project_type}) — apelul {group_idx}/{group_count}.
+Primești conținutul INTEGRAL al fișierelor din grupul curent, harta completă a proiectului și erorile/semnalele fabricii. Verifică LEGĂTURILE dintre fișiere cap-coadă, nu fiecare fișier izolat.
+
+Cerința inițială a utilizatorului:
+{goal}
+
+Harta completă a fișierelor convenției (toate ajung la tine, în apeluri legate):
+{listing}
+{contracts_block}
+
+ERORILE ȘI SEMNALELE FABRICII (plase deterministe, convenție, chei legate, verificare finală):
+{_clip(signals, 8000)}
+
+Conținutul integral al fișierelor din acest apel:
+{_format_files(group)}
+
+Verifică strict, urmărind fiecare drum de la utilizator până la rezultat:
+1. Fiecare element din ui.json (buton/listă/bifă) numește o acțiune care EXISTĂ în main.py și face ce spune eticheta ei — un buton «Search» care doar comută o setare sau arată un toast e o legătură ruptă, chiar dacă funcția există.
+2. Cheile payload citite de fiecare acțiune sunt EXACT id-urile elementelor din ui.json (sau cheile canonice de selecție selected_id/selected_item/selected_index/selected_list); starea internă (playlist, shuffle, repeat) stă în variabile de modul, nu se citește din payload.
+3. Returnurile acțiunilor folosesc doar cheile pe care șablonul le aplică (set_text/set_list/set_progress/toast) și id-uri de elemente care EXISTĂ în ui.json; rezultatele unei căutări ajung vizibil în listă, nu doar într-un toast.
+4. Apelurile între module (main.py ↔ downloader/player/storage etc.) se potrivesc exact: nume, argumente, tipul returnat folosit corect; importurile există și pachetele din requirements.txt acoperă importurile externe.
+5. Drumul principal cerut de utilizator funcționează cap-coadă pe hârtie: intrare → acțiune → modul → rezultat vizibil sau eroare arătată; niciun pas nu se oprește pe tăcute, niciun succes nu e raportat fără dovadă.
+6. Fiecare fișier își respectă fișa-contract și cerințele inițiale; fără placeholdere, TODO sau funcții goale pe drumul principal.
+
+Reguli:
+- Fiecare pas R1, R2... numește UN fișier din hartă, locul exact (funcție/simbol/linie) și modificarea exactă, în ordinea aplicării; un pas = o modificare mică, verificabilă singură.
+- Doar legături rupte sau funcții lipsă reale; nimic cosmetic, nicio descriere de fișier drept corecție.
+- Nu cere modificări în fișiere generate de șablonul fabricii (ex. .autodev/) — acelea sunt ale fabricii.
+- Dacă legăturile din acest grup sunt corecte, `steps` rămâne gol și summary spune ce drumuri ai verificat.
+- `summary` în ROMÂNĂ; `change` în ENGLEZĂ (pentru modelul local).
+Răspunde DOAR cu JSON valid, exact în această schemă:
+{FINAL_STEPS_SCHEMA}"""
+
 REVIEW_SCHEMA = """{
   "verdict": "OK",
   "summary": "1 propoziție scurtă",
@@ -1638,6 +1743,52 @@ Răspunde DOAR cu JSON valid, exact în această schemă:
             f"Gemini a verificat tot proiectul: {len(steps)} pași de reparație.")
         return {"summary": summary, "steps": steps,
                 "tasks": final_steps_to_tasks(steps)}
+
+
+    def full_verification(self, goal: str, project_type: str, files: list[str],
+                          contents: Optional[dict[str, str]],
+                          factory_signals: str = "",
+                          cancel: Optional[threading.Event] = None,
+                          contracts: Optional[dict[str, dict[str, Any]]] = None,
+                          budget: int = FULL_VERIFICATION_BUDGET) -> dict[str, Any]:
+        """Designul lui Liviu (PR #63): verificarea completă.
+
+        TOATE fișierele convenției ajung la Gemini cu conținut integral,
+        împreună cu erorile/semnalele fabricii; peste buget, apeluri legate
+        pe grupuri înrudite, harta completă în fiecare apel. Returnează
+        {"ok", "summary", "steps", "tasks", "calls", "files_sent"}; pașii
+        R1..Rn se renumerotează peste toate apelurile, duplicatele cad."""
+        contents = dict(contents or {})
+        groups = group_verification_files(contents, budget)
+        all_steps: list[dict[str, str]] = []
+        seen: set[tuple[str, str, str]] = set()
+        summaries: list[str] = []
+        for idx, group in enumerate(groups, 1):
+            prompt = build_full_verification_prompt(
+                goal, project_type, files, group, idx, len(groups),
+                factory_signals=factory_signals, contracts=contracts)
+            data = self._json_call(prompt, use_history=False, cancel=cancel)
+            summary = str((data or {}).get("summary", "")).strip()
+            if summary:
+                summaries.append(summary)
+            for step in parse_final_steps(data, files):
+                key = (step["file"], step["location"].lower(),
+                       step["change"].lower())
+                if key in seen:
+                    continue
+                seen.add(key)
+                step = dict(step)
+                step["id"] = f"R{len(all_steps) + 1}"
+                all_steps.append(step)
+        files_sent = sorted({rel.split(" (partea ")[0]
+                             for group in groups for rel in group})
+        summary = " ".join(summaries) or (
+            "Verificarea completă: legăturile dintre fișiere sunt corecte."
+            if not all_steps else
+            f"Verificarea completă a găsit {len(all_steps)} pași de reparație.")
+        return {"ok": not all_steps, "summary": summary,
+                "steps": all_steps, "tasks": final_steps_to_tasks(all_steps),
+                "calls": len(groups), "files_sent": files_sent}
 
     # ----- hint rapid pentru modelul local (ASK_GEMINI) -------------------- #
     def answer_hint(self, rel: str, question: str, requirements: str, project_type: str,
