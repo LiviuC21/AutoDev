@@ -65,7 +65,7 @@ from github_manager import push_project
 from python_android import (
     APP_TYPES, DEFAULT_APP_TYPE, DEFAULT_THEME, THEMES,
     choice_prompt_block, is_python_android, link_missing_actions,
-    link_untriggered_actions, save_choice,
+    link_payload_keys, link_untriggered_actions, save_choice,
 )
 from bibliotecar import Librarian
 from munca_usoara import (
@@ -2583,6 +2583,7 @@ def _functional_net_tasks(project_dir: str, project_type: str,
             (Path(project_dir) / "main.py").is_file():
         journal += link_missing_actions(project_dir)
         journal += link_untriggered_actions(project_dir)
+        journal += link_payload_keys(project_dir)
     _all_files = list_project_files(project_dir, limit=300)
     _kept_files, _ignored_files = _filter_convention_files(
         _all_files, project_dir, project_type)

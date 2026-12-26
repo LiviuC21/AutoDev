@@ -311,7 +311,15 @@ def worker_instructions() -> str:
         "{\"id\": \"go\", \"type\": \"button\", \"text\": \"Search\", \"action\": "
         "\"on_search\"}, {\"id\": \"result\", \"type\": \"text\", \"text\": \"\"}]}. "
         "Element types: title, text, input, button, list, checkbox, "
-        "progress, spacer. Every button/checkbox action MUST name a function "
+        "progress, spacer. PAYLOAD KEYS ARE THE ELEMENT IDS, EXACTLY: the "
+        "template sends every input and checkbox value under its ui.json "
+        "id and nothing else, e.g. for ids search_input and mp3_checkbox "
+        "the payload is {\"search_input\": \"sweet dreams\", "
+        "\"mp3_checkbox\": true}. Read values ONLY by those exact ids "
+        "(values.get(\"search_input\")); NEVER guess keys like \"query\", "
+        "\"text\" or \"is_audio_only\" unless an element really has that "
+        "id — a guessed key is always empty on the phone. Every "
+        "button/checkbox action MUST name a function "
         "that exists in main.py. Optional \"on_start\": \"function_name\" runs "
         "once when the app opens. \"theme\" is ONE word chosen by the user "
         "from: luminos, intunecat, colorat, elegant, cald — the factory "
@@ -351,7 +359,11 @@ def architect_instructions() -> str:
         "normal/bula/tastatura/widget, ales de Liviu). Tipul și designul le "
         "face șablonul fix al robotului, nu muncitorul. Pentru tastatura, "
         "main.py poate avea on_key; pentru widget, widget_text. Acțiunile "
-        "primesc un șir JSON cu valorile ecranului și întorc un șir JSON "
+        "primesc un șir JSON cu valorile ecranului, cheile fiind EXACT "
+        "id-urile elementelor input/checkbox din ui.json (ex. "
+        "{\"search_input\": \"sweet dreams\", \"mp3_checkbox\": true}; "
+        "niciodată chei ghicite ca \"query\" dacă id-ul e altul) și "
+        "întorc un șir JSON "
         "{\"set_text\": {...}, \"set_list\": {...}, \"toast\": \"...\"}. "
         "entry_file este main.py."
     )
@@ -565,6 +577,171 @@ def link_untriggered_actions(project_dir: str | Path,
     return journal
 
 
+
+# --------------------------------------------------------------------------- #
+# Cheile payload-ului = id-urile din ui.json (PR #61)
+# --------------------------------------------------------------------------- #
+def ui_value_ids(ui: dict) -> list[str]:
+    """Id-urile ale căror valori șablonul le trimite în payload (input+bifă)."""
+    ids: list[str] = []
+    for element in ui.get("elements") or []:
+        if isinstance(element, dict) and \
+                str(element.get("type") or "").strip().lower() in ("input", "checkbox"):
+            eid = str(element.get("id") or "").strip()
+            if eid and eid not in ids:
+                ids.append(eid)
+    return ids
+
+
+def _payload_reads(tree: ast.Module) -> dict[str, list[tuple[str, ast.Constant, bool]]]:
+    """Per funcție: citirile literale din dict-ul payload (cheie, nod, are_default).
+
+    Dict-ul payload = variabila din json.loads(<parametru>) plus aliasurile ei.
+    """
+    out: dict[str, list[tuple[str, ast.Constant, bool]]] = {}
+    for func in tree.body:
+        if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        params = {a.arg for a in func.args.args}
+        dict_vars: set[str] = set()
+        for node in ast.walk(func):
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and \
+                    isinstance(node.targets[0], ast.Name):
+                value = node.value
+                # data = json.loads(payload) / json.loads(payload) if payload else {}
+                call = value.body if isinstance(value, ast.IfExp) else value
+                if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) \
+                        and call.func.attr == "loads" and call.args and \
+                        isinstance(call.args[0], ast.Name) and \
+                        call.args[0].id in params:
+                    dict_vars.add(node.targets[0].id)
+                elif isinstance(value, ast.Name) and value.id in dict_vars:
+                    dict_vars.add(node.targets[0].id)
+        reads: list[tuple[str, ast.Constant, bool]] = []
+        for node in ast.walk(func):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+                    and node.func.attr == "get" and \
+                    isinstance(node.func.value, ast.Name) and \
+                    node.func.value.id in dict_vars and node.args and \
+                    isinstance(node.args[0], ast.Constant) and \
+                    isinstance(node.args[0].value, str):
+                reads.append((node.args[0].value, node.args[0],
+                              len(node.args) > 1 or bool(node.keywords)))
+            elif isinstance(node, ast.Subscript) and \
+                    isinstance(node.value, ast.Name) and \
+                    node.value.id in dict_vars and \
+                    isinstance(node.slice, ast.Constant) and \
+                    isinstance(node.slice.value, str):
+                reads.append((node.slice.value, node.slice, False))
+        if reads:
+            out[func.name] = reads
+    return out
+
+
+_SYNONYMS = {
+    "query": {"search", "input", "text", "field"},
+    "search_query": {"search", "input", "text", "field"},
+    "text": {"search", "input", "field"},
+    "is_audio_only": {"mp3", "audio"},
+    "audio_only": {"mp3", "audio"},
+    "is_mp3": {"mp3"},
+    "is_mp4": {"mp4"},
+    "high_quality": {"quality"},
+}
+
+
+def _key_target(key: str, value_ids: list[str], ui: dict) -> str:
+    """Id-ul real pentru o cheie ghicită, doar când potrivirea e unică."""
+    if key in value_ids:
+        return ""
+    key_tokens = set(key.lower().split("_"))
+    scored: list[tuple[int, str]] = []
+    for eid in value_ids:
+        id_tokens = set(eid.lower().split("_"))
+        score = len(key_tokens & id_tokens) * 2
+        score += len(_SYNONYMS.get(key.lower(), set()) & id_tokens)
+        if key.lower() in eid.lower() or eid.lower() in key.lower():
+            score += 2
+        if score:
+            scored.append((score, eid))
+    if scored:
+        scored.sort(reverse=True)
+        if len(scored) == 1 or scored[0][0] > scored[1][0]:
+            return scored[0][1]
+        return ""
+    # Cheie de căutare + un singur câmp de text: acela e câmpul, sigur.
+    inputs = [str(e.get("id")) for e in ui.get("elements") or []
+              if isinstance(e, dict)
+              and str(e.get("type") or "").lower() == "input"]
+    if key.lower() in ("query", "search_query", "text", "search", "input") \
+            and len(inputs) == 1:
+        return inputs[0]
+    return ""
+
+
+def link_payload_keys(project_dir: str | Path,
+                      emit: Optional[Callable[[str], None]] = None) -> list[str]:
+    """PR #61: leagă determinist cheile ghicite din main.py la id-urile reale.
+
+    Cazul real (2026-12-26, pe telefon): câmpul avea id-ul search_input,
+    șablonul trimitea {"search_input": "sweet dreams"}, dar action_search
+    citea data.get("query") — toast «No search query provided». Cheia
+    ghicită cu potrivire unică se rescrie la id-ul exact, jurnalizat;
+    ce nu se poate lega sigur rămâne pentru validare (pas R), nu ghicim.
+    Idempotent."""
+    base = Path(project_dir)
+    journal: list[str] = []
+    problems: list[str] = []
+    ui = _read_json(base / "ui.json", "ui.json", problems)
+    if problems or not (base / "main.py").is_file():
+        return journal
+    value_ids = ui_value_ids(ui)
+    if not value_ids:
+        return journal
+    try:
+        code = (base / "main.py").read_text(encoding="utf-8")
+        tree = ast.parse(code, filename="main.py")
+    except (OSError, SyntaxError):
+        return journal
+    actions = set(ui_action_names(ui))
+    edits: list[tuple[int, int, int, int, str, str, str]] = []
+    for func_name, reads in _payload_reads(tree).items():
+        if func_name not in actions:
+            continue
+        for key, node, _has_default in reads:
+            target = _key_target(key, value_ids, ui)
+            if target:
+                edits.append((node.lineno, node.col_offset, node.end_lineno,
+                              node.end_col_offset, key, target, func_name))
+    if not edits:
+        return journal
+    lines = code.splitlines(keepends=True)
+    seen: set[tuple[str, str, str]] = set()
+    for lineno, col, end_lineno, end_col, key, target, func_name in \
+            sorted(edits, reverse=True):
+        if lineno != end_lineno:
+            continue
+        line = lines[lineno - 1]
+        lines[lineno - 1] = line[:col] + json.dumps(target) + line[end_col:]
+        if (func_name, key, target) not in seen:
+            seen.add((func_name, key, target))
+            journal.append(
+                f"🔗 Cheia «{key}» citită de {func_name}() nu există în "
+                f"ui.json — legată de id-ul real «{target}», cum o trimite "
+                "șablonul în payload.")
+    new_code = "".join(lines)
+    try:
+        ast.parse(new_code, filename="main.py")
+    except SyntaxError:
+        return []
+    (base / "main.py").write_text(new_code, encoding="utf-8")
+    journal.reverse()
+    if emit is not None:
+        for line in journal:
+            emit(line)
+    return journal
+
+
 def validate_convention(project_dir: str | Path) -> ConventionResult:
     """Verifică determinist convenția; problemele sunt în română, pentru jurnal."""
     base = Path(project_dir)
@@ -663,6 +840,36 @@ def validate_convention(project_dir: str | Path) -> ConventionResult:
                 f"ui.json: \"on_start\" numește funcția «{on_start}», care nu există în main.py.")
         else:
             actions.append(on_start)
+    # PR #61: acțiunea care citește doar chei absente din ui.json primește
+    # mereu gol pe telefon (cazul «No search query provided» cu câmpul
+    # search_input plin). Eroare concretă cu pas de reparare, înainte de
+    # compilare — nu ajunge pe telefon. Citirile cu default sunt opționale.
+    value_ids = ui_value_ids(ui)
+    if value_ids and not problems:
+        try:
+            tree = ast.parse((base / "main.py").read_text(encoding="utf-8"),
+                             filename="main.py")
+        except (OSError, SyntaxError):
+            tree = None
+        if tree is not None:
+            reads_by_func = _payload_reads(tree)
+            step = 0
+            for action in dict.fromkeys(actions):
+                if action in ("on_key", "widget_text"):
+                    continue
+                reads = reads_by_func.get(action) or []
+                present = [k for k, _n, _d in reads if k in value_ids]
+                absent = list(dict.fromkeys(
+                    k for k, _n, has_default in reads
+                    if k not in value_ids and not has_default))
+                if absent and not present:
+                    step += 1
+                    problems.append(
+                        f"R{step}: main.py {action}() citește din payload "
+                        f"cheile {', '.join(repr(k) for k in absent)}, care "
+                        f"nu există în ui.json — șablonul trimite doar "
+                        f"id-urile {', '.join(value_ids)}. Modifică "
+                        f"{action}() să citească id-ul exact din ui.json.")
     # Funcțiile opționale ale tipurilor: dacă ui.json le numește, trebuie să
     # existe; dacă tipul le folosește și există în main.py, sunt legate.
     for key in ("on_key", "widget_text"):
@@ -703,8 +910,10 @@ def normalize_plan_steps(steps: list[dict]) -> tuple[list[dict], list[str]]:
                     "function in main.py."),
         "main.py": ("Python entry point with the action functions",
                     "Write main.py with one function per ui.json action. Each "
-                    "action takes a JSON string of screen values and returns "
-                    "a JSON string with set_text/set_list/toast."),
+                    "action takes a JSON string of screen values whose keys "
+                    "are EXACTLY the input/checkbox element ids from ui.json "
+                    "(read those ids, never guess keys like 'query') and "
+                    "returns a JSON string with set_text/set_list/toast."),
     }
     for rel in ("app.json", "ui.json", "main.py"):
         if rel not in have:
@@ -2018,6 +2227,7 @@ def package_python_android(project_dir: str | Path, emit: Emit,
     # PR #54: întâi legăm acțiunile lipsă (alias/stub), apoi judecăm.
     link_missing_actions(base, emit)
     link_untriggered_actions(base, emit)
+    link_payload_keys(base, emit)
     convention = validate_convention(base)
     if not convention.ok:
         for problem in convention.problems:
