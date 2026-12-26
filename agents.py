@@ -2998,6 +2998,11 @@ def sanity_problem(code: str, rel: str = "", allow_placeholders: bool = False) -
         return "Răspunsul conține fence-uri markdown (```)."
     if re.match(r"\s*(NEED_FILE|ASK_GEMINI|NEED_FUNC):", code):
         return "Răspunsul este o cerere, nu cod."
+    # PR #52: cererea scrisa in interiorul codului nu ajunge in fisier.
+    for line in code.splitlines():
+        if re.match(r"\s*NEED_(FILE|FUNC|FACT):", line):
+            return ("Codul contine o cerere NEED_ in interior — cererea "
+                    "se serveste, nu se salveaza ca cod.")
     if rel.endswith((".kt", ".java", ".kts", ".gradle")) and code.count("{") != code.count("}"):
         return "Acolade neechilibrate: fișierul pare tăiat."
     if rel.endswith((".kts", ".gradle")):
@@ -3452,8 +3457,39 @@ def strip_harmony_markers(text: str) -> str:
     cereri; cererea lipită de marcaj se deslipește pe linie proprie.
     """
     cleaned = _HARMONY_MARKER_RE.sub("\n", text or "")
+    # «player.pyNEED_FILE» lipit: cererea e pentru player.py.
+    cleaned = re.sub(r"([\w./-]+\.[A-Za-z]{1,5})NEED_FILE\b",
+                     r"NEED_FILE: \1", cleaned)
     cleaned = re.sub(r"(?<=[^\s])(NEED_(?:FILE|FUNC|FACT):)", r"\n\1", cleaned)
     return cleaned
+
+
+def extract_embedded_requests(text: str) -> tuple[str, list[str]]:
+    """Scoate cererile NEED_* din interiorul răspunsului (PR #52).
+
+    Cazul real (2026-12-26): NEED_FILE scris în cod ajungea la sanity
+    ca SyntaxError și incrementul era respins/restaurat. Cererile se
+    extrag și se servesc înainte de îmbinare, niciodată salvate ca cod.
+    Întoarce (text fără liniile de cerere, cereri deduplicate canonic).
+    """
+    cleaned = strip_harmony_markers(text or "")
+    kept: list[str] = []
+    requests: list[str] = []
+    seen: set[str] = set()
+    for line in cleaned.splitlines():
+        match = re.match(r"\s*NEED_(?:FILE|FUNC|FACT):\s*([^\n\r`]+)", line)
+        if match:
+            value = match.group(1).strip().strip(" ?`'\"")
+            value = re.sub(r"\s+\d+-\d+$", "", value)
+            if value.lower().endswith(":full_file"):
+                value = value[:-len(":full_file")]
+            key = canonical_request_key(value)
+            if value and key not in seen:
+                seen.add(key)
+                requests.append(value)
+            continue
+        kept.append(line)
+    return "\n".join(kept), requests
 
 
 def detect_repetition(text: str) -> bool:
@@ -4625,12 +4661,18 @@ class QwenWorker:
                       "(SEARCH exact, cereri, ritm, ALREADY_IMPLEMENTED) "
                       "păstrate întregi.")
             if trimmed.get("overflow") and self.on_log is not None:
-                self.on_log(
-                    "⚠ Buget context: blocurile obligatorii singure "
-                    "depășesc plafonul în secțiunea "
-                    + ", ".join(trimmed["overflow"])
-                    + " — le păstrez întregi (muncitorul fără ele "
-                      "răspunde gol); mărește contextul dacă se repetă.")
+                # PR #52: o singura data per rulare, cu numerele.
+                warn_key = tuple(trimmed["overflow"])
+                if getattr(self, "_overflow_warned", None) != warn_key:
+                    self._overflow_warned = warn_key
+                    sizes = ", ".join(
+                        f"{n} {trimmed['per_section'].get(n, '?')} tokeni"
+                        for n in trimmed["overflow"])
+                    self.on_log(
+                        "⚠ Buget context: blocurile obligatorii singure "
+                        f"depășesc plafonul ({sizes} peste 2500) — le "
+                        "păstrez întregi (muncitorul fără ele răspunde "
+                        "gol). Avertismentul nu se repetă la fiecare apel.")
         audit = context_budget_audit(
             {"system": system, "task": prompt}, num_ctx, num_predict)
         self.last_context_audit = audit
@@ -5677,11 +5719,21 @@ CURRENT FILE (re-read it carefully before writing — implement only the CURRENT
             # PR #52: muncitorul cere fișierul/simbolul curent (chiar din
             # buclă) — cererea se onorează o dată cu excerptul exact al
             # stub-ului curent, apoi ritmul cerere→cod se impune.
-            requested = parse_need_files(raw)
+            _clean_raw, requested = extract_embedded_requests(raw)
             asks_current = any(
                 canonical_request_key(r) == canonical_request_key(rel)
                 for r in requested)
-            if asks_current and not _served:
+            # Cerere pentru alt fisier din context (ex. 2:ui.json,
+            # player.py): excerptul exact intra in promptul urmator.
+            other_excerpts = []
+            for req in requested:
+                key = canonical_request_key(req)
+                for ctx_rel, ctx_text in (context or {}).items():
+                    if canonical_request_key(ctx_rel) == key:
+                        other_excerpts.append(
+                            f"Exact excerpt of {ctx_rel}:\n```\n"
+                            f"{ctx_text[:6000]}\n```")
+            if (asks_current or other_excerpts) and not _served:
                 stub_text = ""
                 for name, body, _start in _function_bodies(current_code, rel):
                     if name == current_symbol:
@@ -5693,11 +5745,12 @@ CURRENT FILE (re-read it carefully before writing — implement only the CURRENT
                            "acum scrie codul.")
                 served_prompt = (
                     full_prompt
-                    + "\nYou asked for the current file. Exact current text "
+                    + "\nYou asked for a file. Exact current text "
                       "of the CURRENT SYMBOL placeholder:\n```\n"
                     + (stub_text or _increment_file_view(
                         rel, current_code, current_symbol))
-                    + "\n```\nRequest limit reached for this task. "
+                    + "\n```\n" + "\n".join(other_excerpts)
+                    + "\nRequest limit reached for this task. "
                       "Write the code now with what you already received.\n")
                 return _generate_checked(served_prompt, _served=True)
             if self.last_looped or self.last_truncated:
@@ -5709,6 +5762,7 @@ CURRENT FILE (re-read it carefully before writing — implement only the CURRENT
         raw = _generate_checked(prompt + final_instruction)
 
         def _apply_candidate(candidate_raw: str) -> str:
+            candidate_raw, _reqs = extract_embedded_requests(candidate_raw)
             applied = apply_patches(current_code, candidate_raw, rel=rel)
             if sanitize_code_output(applied, rel) == sanitize_code_output(current_code, rel):
                 return applied

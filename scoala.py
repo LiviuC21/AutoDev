@@ -296,7 +296,23 @@ def _trim_text_to_tokens(text: str, cap_tokens: int,
         return "", False
     if len(blocks) == 1 and len(blocks[0]) > limit:
         if mandatory and _is_mandatory_block(blocks[0]):
-            return blocks[0], True
+            # PR #52: system-ul e un singur bloc (~4000 tokeni) cu
+            # regulile obligatorii printre cele optionale. Pastram
+            # liniile obligatorii + capul, optionalele intrau cat incap:
+            # regulile obligatorii nu se taie, dar incap in plafon.
+            lines = blocks[0].splitlines()
+            keep_idx = {i for i, ln in enumerate(lines)
+                        if _is_mandatory_block(ln)}
+            keep_idx.update(range(min(3, len(lines))))
+            size = sum(len(lines[i]) + 1 for i in keep_idx)
+            for i, ln in enumerate(lines):
+                if i in keep_idx:
+                    continue
+                if size + len(ln) + 1 <= limit:
+                    keep_idx.add(i)
+                    size += len(ln) + 1
+            out = "\n".join(lines[i] for i in sorted(keep_idx))
+            return out, len(out) > limit
         marker = "\n[... trimmed by the context budget ...]\n"
         keep = max(0, limit - len(marker))
         head = keep * 2 // 3
