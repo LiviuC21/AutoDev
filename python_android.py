@@ -328,6 +328,17 @@ def worker_instructions() -> str:
         "(values.get(\"search_input\")); NEVER guess keys like \"query\", "
         "\"text\" or \"is_audio_only\" unless an element really has that "
         "id — a guessed key is always empty on the phone. Every "
+        "RETURN KEYS ARE ELEMENT IDS, EXACTLY: set_text keys must be "
+        "ids of text/title/input elements, set_list keys ids of list "
+        "elements, set_progress keys ids of progress elements, e.g. "
+        "return json.dumps({\"set_list\": {\"search_results\": rows}, "
+        "\"set_text\": {\"search_status\": \"Done\"}}) only when "
+        "search_results is a list element and search_status a text "
+        "element in ui.json. A return key with no matching element is "
+        "silently lost on the phone: results written to 'results' never "
+        "appear when the list id is 'search_results'. If you need a "
+        "status line, declare a text element for it in ui.json first. "
+        "Every "
         "button/checkbox action MUST name a function "
         "that exists in main.py. Optional \"on_start\": \"function_name\" runs "
         "once when the app opens. \"theme\" is ONE word chosen by the user "
@@ -377,7 +388,11 @@ def architect_instructions() -> str:
         "starea internă playlist/tracks/shuffle/repeat_mode stă în "
         "variabile de modul, nu în payload) și "
         "întorc un șir JSON "
-        "{\"set_text\": {...}, \"set_list\": {...}, \"toast\": \"...\"}. "
+        "{\"set_text\": {...}, \"set_list\": {...}, \"toast\": \"...\"}, "
+        "unde cheile set_text sunt id-uri de elemente text/title/input, "
+        "cheile set_list id-uri de liste și cheile set_progress id-uri de "
+        "progress din ui.json, exact (ex. set_list spre search_results, "
+        "nu spre results; statusul cere element text declarat în ui.json). "
         "entry_file este main.py."
     )
 
@@ -700,7 +715,9 @@ def _key_target(key: str, value_ids: list[str], ui: dict) -> str:
     # trimisă de șablon la atingerea rândului — track_id/id ghicite se
     # leagă determinist de ea, dar numai când proiectul are o listă.
     if key.lower() in ("track_id", "id", "song_id", "item_id",
-                       "selected_track", "current_id") and ui_list_ids(ui):
+                       "selected_track", "current_id",
+                       "url", "track_url", "selected_url", "song_url",
+                       "video_url", "link") and ui_list_ids(ui):
         return "selected_id"
     key_tokens = set(key.lower().split("_"))
     scored: list[tuple[int, str]] = []
@@ -784,6 +801,174 @@ def link_payload_keys(project_dir: str | Path,
         return []
     (base / "main.py").write_text(new_code, encoding="utf-8")
     journal.reverse()
+    if emit is not None:
+        for line in journal:
+            emit(line)
+    return journal
+
+
+
+# --------------------------------------------------------------------------- #
+# Cheile de return = id-urile elementelor (PR #64)
+# --------------------------------------------------------------------------- #
+_RETURN_KINDS = ("set_text", "set_list", "set_progress")
+_RETURN_TYPES = {"set_text": ("text", "title", "input"),
+                 "set_list": ("list",),
+                 "set_progress": ("progress",)}
+
+
+def ui_return_ids(ui: dict, kind: str) -> list[str]:
+    """Id-urile spre care șablonul poate aplica un return de tipul kind."""
+    types = _RETURN_TYPES.get(kind, ())
+    ids: list[str] = []
+    for element in ui.get("elements") or []:
+        if isinstance(element, dict) and \
+                str(element.get("type") or "").strip().lower() in types:
+            eid = str(element.get("id") or "").strip()
+            if eid and eid not in ids:
+                ids.append(eid)
+    return ids
+
+
+def _return_writes(tree: ast.Module) -> list[tuple[str, str, ast.Constant, str]]:
+    """Scrierile literale set_text/set_list/set_progress din main.py.
+
+    Forme recunoscute: dict de return {"set_list": {"results": rows}} și
+    apel ajutător _to_json(..., set_list={"results": rows}). Întoarce
+    (kind, cheie, nod, funcție)."""
+    out: list[tuple[str, str, ast.Constant, str]] = []
+    for func in tree.body:
+        if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if func.name == "widget_text":
+            continue  # cheia widget_text e canonică, fără element
+        for node in ast.walk(func):
+            inner = None
+            kind = ""
+            if isinstance(node, ast.Dict):
+                for k, v in zip(node.keys, node.values):
+                    if isinstance(k, ast.Constant) and k.value in _RETURN_KINDS \
+                            and isinstance(v, ast.Dict):
+                        kind, inner = str(k.value), v
+                        for kk in inner.keys:
+                            if isinstance(kk, ast.Constant) and \
+                                    isinstance(kk.value, str):
+                                out.append((kind, kk.value, kk, func.name))
+            elif isinstance(node, ast.Call):
+                for kw in node.keywords:
+                    if kw.arg in _RETURN_KINDS and isinstance(kw.value, ast.Dict):
+                        for kk in kw.value.keys:
+                            if isinstance(kk, ast.Constant) and \
+                                    isinstance(kk.value, str):
+                                out.append((kw.arg, kk.value, kk, func.name))
+    return out
+
+
+def _return_target(key: str, ids: list[str]) -> str:
+    """Id-ul real pentru o cheie de return ghicită, doar potrivire unică."""
+    if key in ids:
+        return ""
+    key_tokens = set(key.lower().split("_"))
+    scored: list[tuple[int, str]] = []
+    for eid in ids:
+        id_tokens = set(eid.lower().split("_"))
+        score = len(key_tokens & id_tokens) * 2
+        if key.lower() in eid.lower() or eid.lower() in key.lower():
+            score += 2
+        if score:
+            scored.append((score, eid))
+    if scored:
+        scored.sort(reverse=True)
+        if len(scored) == 1 or scored[0][0] > scored[1][0]:
+            return scored[0][1]
+    return ""
+
+
+def link_return_keys(project_dir: str | Path,
+                     emit: Optional[Callable[[str], None]] = None) -> list[str]:
+    """PR #64: leagă determinist cheile de return la elementele reale.
+
+    Cazul real (2026-12-26, pe telefon): action_search întorcea
+    set_list={"results": items}, dar lista din ui.json avea id-ul
+    search_results — rezultatele se pierdeau tăcut, iar set_text spre
+    search_status/player_status/... nu avea niciun element. Cheia cu
+    potrivire unică evidentă se rescrie la id-ul real, jurnalizat 🔗;
+    statusul fără element primește determinist un element text în
+    ui.json; lista/progresul fără potrivire rămâne eroare R în
+    validate_convention. Nicio pierdere tăcută. Idempotent."""
+    base = Path(project_dir)
+    journal: list[str] = []
+    problems: list[str] = []
+    ui = _read_json(base / "ui.json", "ui.json", problems)
+    if problems or not (base / "main.py").is_file():
+        return journal
+    try:
+        code = (base / "main.py").read_text(encoding="utf-8")
+        tree = ast.parse(code, filename="main.py")
+    except (OSError, SyntaxError):
+        return journal
+    writes = _return_writes(tree)
+    if not writes or not isinstance(ui.get("elements"), list) \
+            or not ui["elements"]:
+        # ui.json fără elemente e convenție stricată, nu o reparăm în validă.
+        return journal
+    edits: list[tuple[int, int, int, int, str, str, str, str]] = []
+    added: list[str] = []
+    # Potrivirea se face doar spre elementele originale din ui.json:
+    # statusurile adăugate de noi nu atrag alte statusuri spre ele.
+    original_text_ids = [str(e.get("id")) for e in ui.get("elements") or []
+                         if isinstance(e, dict)
+                         and str(e.get("type") or "").lower() in ("text", "title")
+                         and str(e.get("id") or "").strip()]
+    elements = ui.get("elements")
+    if not isinstance(elements, list):
+        elements = []
+        ui["elements"] = elements
+    for kind, key, node, func_name in writes:
+        ids = ui_return_ids(ui, kind)
+        if key in ids or key in added:
+            continue
+        # set_text se leagă doar spre text/title: un status nu se scrie
+        # peste câmpul de căutare (search_status != search_input).
+        match_ids = ids if kind != "set_text" else original_text_ids
+        target = _return_target(key, match_ids)
+        if target:
+            edits.append((node.lineno, node.col_offset, node.end_lineno,
+                          node.end_col_offset, kind, key, target, func_name))
+        elif kind == "set_text" and _ID_RE.match(key):
+            elements.append({"id": key, "type": "text", "text": ""})
+            added.append(key)
+            journal.append(
+                f"🔗 Statusul «{key}» scris de {func_name}() nu avea element "
+                "în ui.json — adăugat determinist ca element text, ca "
+                "mesajul să se vadă pe telefon.")
+    if edits:
+        lines = code.splitlines(keepends=True)
+        seen: set[tuple[str, str, str]] = set()
+        for lineno, col, end_lineno, end_col, kind, key, target, func_name in \
+                sorted(edits, reverse=True):
+            if lineno != end_lineno:
+                continue
+            line = lines[lineno - 1]
+            lines[lineno - 1] = line[:col] + json.dumps(target) + line[end_col:]
+            if (kind, key, target) not in seen:
+                seen.add((kind, key, target))
+                journal.append(
+                    f"🔗 Cheia de return «{key}» ({kind}) scrisă de "
+                    f"{func_name}() nu există în ui.json — legată de "
+                    f"elementul real «{target}».")
+        new_code = "".join(lines)
+        try:
+            ast.parse(new_code, filename="main.py")
+        except SyntaxError:
+            return []
+        (base / "main.py").write_text(new_code, encoding="utf-8")
+    if added:
+        try:
+            (base / "ui.json").write_text(
+                json.dumps(ui, ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError:
+            return []
     if emit is not None:
         for line in journal:
             emit(line)
@@ -931,6 +1116,31 @@ def validate_convention(project_dir: str | Path) -> ConventionResult:
                         f"cheile {', '.join(value_ids)}. Modifică "
                         f"{action}() să citească cheia exactă din ui.json."
                         + hint)
+    # PR #64: cheia de return fără element se pierde tăcut pe telefon
+    # (set_list spre «results» când lista e «search_results»). După
+    # legarea deterministă rămâne doar ce nu s-a putut lega sigur:
+    # eroare concretă cu pas R, înainte de compilare.
+    try:
+        rtree = ast.parse((base / "main.py").read_text(encoding="utf-8"),
+                          filename="main.py")
+    except (OSError, SyntaxError):
+        rtree = None
+    if rtree is not None:
+        seen_writes: set[tuple[str, str]] = set()
+        rstep = 0
+        for kind, key, _node, func_name in _return_writes(rtree):
+            ids = ui_return_ids(ui, kind)
+            if key in ids or (kind, key) in seen_writes:
+                continue
+            seen_writes.add((kind, key))
+            rstep += 1
+            problems.append(
+                f"R{rstep}: main.py {func_name}() scrie {kind} spre "
+                f"cheia «{key}», care nu e id-ul niciunui element "
+                f"potrivit din ui.json — șablonul aplică {kind} doar "
+                f"spre {', '.join(ids) or 'niciun element de tipul cerut'}. "
+                f"Modifică {func_name}() să scrie spre id-ul exact din "
+                "ui.json sau adaugă elementul în ui.json.")
     # Funcțiile opționale ale tipurilor: dacă ui.json le numește, trebuie să
     # existe; dacă tipul le folosește și există în main.py, sunt legate.
     for key in ("on_key", "widget_text"):
@@ -978,7 +1188,11 @@ def normalize_plan_steps(steps: list[dict]) -> tuple[list[dict], list[str]]:
                     "selected_list for the tapped row (read those ids, never "
                     "guess keys like 'query' or 'track_id'; internal state "
                     "stays in module variables) and "
-                    "returns a JSON string with set_text/set_list/toast."),
+                    "returns a JSON string with set_text/set_list/toast "
+                    "whose keys are EXACTLY element ids from ui.json "
+                    "(set_text -> text/title/input id, set_list -> list "
+                    "id, e.g. search_results not results; a status line "
+                    "needs a declared text element)."),
     }
     for rel in ("app.json", "ui.json", "main.py"):
         if rel not in have:
@@ -2319,6 +2533,7 @@ def package_python_android(project_dir: str | Path, emit: Emit,
     link_missing_actions(base, emit)
     link_untriggered_actions(base, emit)
     link_payload_keys(base, emit)
+    link_return_keys(base, emit)
     convention = validate_convention(base)
     if not convention.ok:
         for problem in convention.problems:
