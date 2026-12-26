@@ -3616,6 +3616,31 @@ class Session:
 # --------------------------------------------------------------------------- #
 # Worker — toată logica rulează aici, comunică doar prin semnale
 # --------------------------------------------------------------------------- #
+_CONCRETE_AUDIT_MARKERS = (
+    "does not exist", "missing", "undefined", "not implemented", "todo",
+    "placeholder", "error", "fails", "crash", "exception", "unresolved",
+    "cannot find", "no such", "invalid", "broken", "never called",
+    "not called", "unreachable", "dead code",
+)
+
+
+def _audit_task_is_concrete(task: dict, project_files: list[str]) -> bool:
+    """PR #56: un task de audit e concret doar dacă numește o eroare reală
+    (marker de eroare) sau un alt fișier exact din proiect. «Bridge module
+    connecting...» fără eroare numită = muncă inventată, respinsă."""
+    text = " ".join([
+        str(task.get("description") or ""),
+        str(task.get("requirements") or ""),
+        " ".join(str(r.get("desc") or "")
+                 for r in (task.get("contract") or {}).get("requirements") or []
+                 if isinstance(r, dict)),
+    ]).lower()
+    if any(marker in text for marker in _CONCRETE_AUDIT_MARKERS):
+        return True
+    return any(Path(f).name.lower() in text for f in project_files
+               if Path(f).name.lower() != Path(str(task.get("path") or "")).name.lower())
+
+
 class PipelineWorker(QThread):
     chat_message = pyqtSignal(str, str)   # (autor, text) -> panoul 1
     agent_log = pyqtSignal(str, str)      # (text, tip) -> panoul 2
@@ -6487,6 +6512,23 @@ class PipelineWorker(QThread):
                                 contracts=self._load_contracts_map())
         self.chat_message.emit("Gemini (Audit)", audit["summary"])
         tasks = self._inject_android_constraints_if_needed(audit["tasks"])
+        # PR #56 (regula lui Liviu): verificările deterministe decid întâi.
+        # Auditul Gemini nu deschide reparație fără eroare concretă numită
+        # de fabrică sau pas R cu fișier+loc+modificare exactă; corecția
+        # vagă fără eroare se respinge jurnalizat și se trece direct la
+        # verificarea finală/compilare.
+        net_tasks, _net_journal = _functional_net_tasks(
+            self.project_dir, self.project_type, self.session.entry_file)
+        if tasks and not net_tasks:
+            concrete = [t for t in tasks if _audit_task_is_concrete(t, files)]
+            vague = [t for t in tasks if t not in concrete]
+            if vague:
+                self.agent_log.emit(
+                    "⚠ Audit fără eroare concretă — ignorat, verificările "
+                    "fabricii sunt curate: "
+                    + "; ".join(f"{t['path']} — {t['description']}" for t in vague),
+                    "warn")
+            tasks = concrete
         # Auditul repară fișierele existente; fișierele din plan niciodată
         # generate se adaugă aici, ca planul să se completeze singur.
         task_paths = {t["path"] for t in tasks}
